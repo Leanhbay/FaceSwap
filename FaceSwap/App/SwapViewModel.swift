@@ -39,6 +39,15 @@ enum SourceAngleSlot: String, CaseIterable, Identifiable {
     }
 }
 
+struct ExtractedPhotoFace: Identifiable {
+    let id = UUID()
+    let thumb: UIImage
+    let embedding: [Float]
+    let yawDeg: Double
+    let pitchDeg: Double
+    let geometry: FaceGeometryMetrics
+}
+
 struct SourceSlotState {
     var thumb: UIImage?
     var embedding: [Float]?
@@ -84,6 +93,9 @@ final class SwapViewModel: ObservableObject {
     @Published var backgroundEnabled: Bool = true
     @Published var savedVideos: [SavedSwapVideo] = []
     @Published var savedFaces: [SavedFaceProfile] = []
+    @Published var pendingPhotoFaces: [ExtractedPhotoFace] = []
+    @Published var pendingAssignmentTargetID: UUID? = nil
+    @Published var pendingAssignmentSlot: SourceAngleSlot? = nil
 
     init() {
         reloadVault()
@@ -260,6 +272,137 @@ final class SwapViewModel: ObservableObject {
 
     func clearCustomSource(for targetID: UUID) {
         customSources.removeValue(forKey: targetID)
+    }
+
+
+    /// Scans ALL faces inside a source photo. If 1 face is found, applies immediately;
+    /// if multiple faces are found in the photo, populates `pendingPhotoFaces` so the user picks which face to map.
+    func loadPhotoForMapping(_ image: UIImage, targetFaceID: UUID?, slot: SourceAngleSlot?) {
+        hint = "Đang quét tất cả khuôn mặt trong ảnh…"
+        Task { [weak self] in
+            guard let self = self else { return }
+            do {
+                let faces = try await SwapViewModel.extractAllSources(from: image)
+                guard !faces.isEmpty else {
+                    await MainActor.run { self.hint = "Không thấy khuôn mặt rõ trong ảnh này" }
+                    return
+                }
+                await MainActor.run {
+                    if faces.count == 1 {
+                        self.applyExtractedPhotoFace(faces[0], targetFaceID: targetFaceID, slot: slot)
+                    } else {
+                        self.pendingAssignmentTargetID = targetFaceID
+                        self.pendingAssignmentSlot = slot
+                        self.pendingPhotoFaces = faces
+                        self.hint = "Ảnh có \(faces.count) người — hãy chọn đúng khuôn mặt cần ghép"
+                    }
+                }
+            } catch {
+                await MainActor.run { self.hint = "Không trích xuất được khuôn mặt từ ảnh" }
+            }
+        }
+    }
+
+    func applyExtractedPhotoFace(_ picked: ExtractedPhotoFace, targetFaceID: UUID?, slot: SourceAngleSlot?) {
+        pendingPhotoFaces = []
+        if let tid = targetFaceID {
+            customSources[tid] = SourceSlotState(
+                thumb: picked.thumb,
+                embedding: picked.embedding,
+                detectedYaw: picked.yawDeg,
+                detectedPitch: picked.pitchDeg,
+                geometry: picked.geometry,
+                statusText: "Đã ghép",
+                isValid: true
+            )
+            selectedIDs.insert(tid)
+            LocalVaultStore.shared.saveSingleFace(name: "", thumb: picked.thumb, embedding: picked.embedding, yaw: picked.yawDeg, pitch: picked.pitchDeg, geometry: picked.geometry)
+            savedFaces = LocalVaultStore.shared.loadFaces()
+            hint = "Đã chỉ định khuôn mặt nguồn cho người trong video ✔"
+        } else if let sl = slot {
+            let yawErr = abs(picked.yawDeg - sl.targetYaw)
+            let pitchErr = abs(picked.pitchDeg - sl.targetPitch)
+            let note = (sl == .front && yawErr > 22) ? "Hơi nghiêng" : (yawErr > 35 || pitchErr > 30 ? "Lệch nhẹ" : "Đạt chuẩn")
+            slots[sl] = SourceSlotState(
+                thumb: picked.thumb,
+                embedding: picked.embedding,
+                detectedYaw: picked.yawDeg,
+                detectedPitch: picked.pitchDeg,
+                geometry: picked.geometry,
+                statusText: note,
+                isValid: true
+            )
+            LocalVaultStore.shared.saveFaceProfile(name: "", slots: slots)
+            savedFaces = LocalVaultStore.shared.loadFaces()
+            hint = "Đã chọn góc \(sl.rawValue) · 3D: \(accuracyPercent)%"
+        }
+    }
+
+    static func extractAllSources(from image: UIImage) async throws -> [ExtractedPhotoFace] {
+        guard let cg = normalizedUpCGImage(from: image) else { throw ModelError.badIO("source image") }
+        guard let recognizerURL = FaceModels.recognizer else { throw ModelError.missing("w600k_r50") }
+        let buffer = try FaceScanner.pixelBuffer(from: cg)
+        let detector = FaceDetector()
+        let faces = try detector.detect(in: buffer, deepSmallFaceScan: true)
+        guard !faces.isEmpty else { return [] }
+
+        let recognizer = try ArcFace(url: recognizerURL)
+        let sz = ArcFace.inputSize
+        let plane = sz * sz
+        let cx = Double(sz) * 0.5, cy = Double(sz) * 0.5
+        let baseTpl = FaceAlign.template(size: sz)
+        let zoomInTpl = baseTpl.map { CGPoint(x: cx + (Double($0.x) - cx) * 1.07, y: cy + (Double($0.y) - cy) * 1.07) }
+        let zoomOutTpl = baseTpl.map { CGPoint(x: cx + (Double($0.x) - cx) * 0.93, y: cy + (Double($0.y) - cy) * 0.93) }
+
+        var results: [ExtractedPhotoFace] = []
+        for face in faces.prefix(6) {
+            guard let toFace = FaceAlign.similarity(from: face.points, to: baseTpl) else { continue }
+            let toFaceIn = FaceAlign.similarity(from: face.points, to: zoomInTpl) ?? toFace
+            let toFaceOut = FaceAlign.similarity(from: face.points, to: zoomOutTpl) ?? toFace
+
+            var crop1 = [Float](repeating: 0, count: plane * 3)
+            var crop2 = [Float](repeating: 0, count: plane * 3)
+            var crop3 = [Float](repeating: 0, count: plane * 3)
+            CVPixelBufferLockBaseAddress(buffer, .readOnly)
+            if let base = CVPixelBufferGetBaseAddress(buffer) {
+                let bpr = CVPixelBufferGetBytesPerRow(buffer)
+                let ptr = base.bindMemory(to: UInt8.self, capacity: bpr * cg.height)
+                ImageOps.warpToFace(base: UnsafePointer(ptr), srcWidth: cg.width, srcHeight: cg.height, srcBPR: bpr, dstToSrc: toFace.inverse(), size: sz, out: &crop1)
+                ImageOps.warpToFace(base: UnsafePointer(ptr), srcWidth: cg.width, srcHeight: cg.height, srcBPR: bpr, dstToSrc: toFaceIn.inverse(), size: sz, out: &crop2)
+                ImageOps.warpToFace(base: UnsafePointer(ptr), srcWidth: cg.width, srcHeight: cg.height, srcBPR: bpr, dstToSrc: toFaceOut.inverse(), size: sz, out: &crop3)
+            }
+            CVPixelBufferUnlockBaseAddress(buffer, .readOnly)
+
+            ImageOps.delightFaceCrop(&crop1, size: sz, strength: 0.35)
+            ImageOps.delightFaceCrop(&crop2, size: sz, strength: 0.35)
+            ImageOps.delightFaceCrop(&crop3, size: sz, strength: 0.35)
+
+            var cropFlip = [Float](repeating: 0, count: plane * 3)
+            for c in 0..<3 {
+                let off = c * plane
+                for y in 0..<sz {
+                    let row = off + y * sz
+                    for x in 0..<sz { cropFlip[row + (sz - 1 - x)] = crop1[row + x] }
+                }
+            }
+            guard let e1 = try? recognizer.embedding(planarRGB: crop1) else { continue }
+            let e2 = (try? recognizer.embedding(planarRGB: crop2)) ?? e1
+            let e3 = (try? recognizer.embedding(planarRGB: crop3)) ?? e1
+            let e4 = (try? recognizer.embedding(planarRGB: cropFlip)) ?? e1
+            var emb = [Float](repeating: 0, count: e1.count)
+            var normSq: Float = 0
+            for i in 0..<e1.count {
+                let v = e1[i] * 0.42 + e2[i] * 0.24 + e3[i] * 0.16 + e4[i] * 0.18
+                emb[i] = v
+                normSq += v * v
+            }
+            let inv = normSq > 1e-12 ? 1.0 / sqrt(normSq) : 1.0
+            for i in 0..<emb.count { emb[i] *= inv }
+
+            let thumb = FrameImage.thumbnail(from: buffer, face: face.box, size: 220) ?? image
+            results.append(ExtractedPhotoFace(thumb: thumb, embedding: emb, yawDeg: face.yawDeg, pitchDeg: face.pitchDeg, geometry: face.geometry))
+        }
+        return results
     }
 
     static func normalizedUpCGImage(from image: UIImage) -> CGImage? {
