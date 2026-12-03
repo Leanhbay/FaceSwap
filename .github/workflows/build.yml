@@ -72,7 +72,7 @@ jobs:
 
       - name: Build unsigned iOS app (Swift + C++17 + Metal + CoreML)
         run: |
-          set -euo pipefail
+          set -o pipefail
           xcodebuild \
             -project FaceSwap.xcodeproj \
             -target FaceSwap \
@@ -84,7 +84,14 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
-            build
+            build 2>&1 | tee xcodebuild.log
+          STATUS=${PIPESTATUS[0]}
+          if [ "$STATUS" -ne 0 ]; then
+            grep -E "error:|fatal error:" xcodebuild.log | head -n 15 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit "$STATUS"
+          fi
 
       - name: Package & verify unsigned .ipa
         run: |
