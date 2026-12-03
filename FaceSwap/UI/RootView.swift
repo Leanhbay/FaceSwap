@@ -468,6 +468,50 @@ struct RootView: View {
                     }
                 }
 
+                // Safe Face Proportion Adjuster (Width/Length +-10%, zero background distortion)
+                VStack(spacing: 6) {
+                    HStack {
+                        Text("Tỷ lệ mặt").font(.system(size: 11, weight: .semibold)).foregroundStyle(.white.opacity(0.8))
+                        Spacer()
+                        if abs(vm.options.faceWidthScale - 1.0) > 0.005 || abs(vm.options.faceHeightScale - 1.0) > 0.005 {
+                            Button {
+                                vm.options.faceWidthScale = 1.0
+                                vm.options.faceHeightScale = 1.0
+                            } label: {
+                                Text("Mặc định")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(.cyan)
+                                    .padding(.horizontal, 8).padding(.vertical, 3)
+                                    .liquidGlassPill(isActive: false)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack {
+                                Text("Rộng / Hẹp").font(.caption2).foregroundStyle(.white.opacity(0.7))
+                                Spacer()
+                                Text(String(format: "%+.0f%%", (vm.options.faceWidthScale - 1.0) * 100))
+                                    .font(.caption2.monospacedDigit().bold()).foregroundStyle(.cyan)
+                            }
+                            Slider(value: $vm.options.faceWidthScale, in: 0.90...1.10).tint(.cyan)
+                        }
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack {
+                                Text("Dài / Ngắn").font(.caption2).foregroundStyle(.white.opacity(0.7))
+                                Spacer()
+                                Text(String(format: "%+.0f%%", (vm.options.faceHeightScale - 1.0) * 100))
+                                    .font(.caption2.monospacedDigit().bold()).foregroundStyle(.cyan)
+                            }
+                            Slider(value: $vm.options.faceHeightScale, in: 0.90...1.10).tint(.cyan)
+                        }
+                    }
+                }
+                .padding(10)
+                .background(Color.white.opacity(0.04))
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+
                 let cols = [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)]
                 LazyVGrid(columns: cols, spacing: 8) {
                     glassToggle("Màu da", icon: .color, isOn: $vm.options.colorMatch)
