@@ -299,6 +299,10 @@ final class SwapViewModel: ObservableObject {
             throw ModelError.badIO("lock source pixel buffer")
         }
 
+        // De-lighting: gently remove uneven one-sided shadows on source photo for lighting-invariant identity
+        ImageOps.delightFaceCrop(&crop1, size: sz, strength: 0.35)
+        ImageOps.delightFaceCrop(&crop2, size: sz, strength: 0.35)
+
         // Pass 3 horizontal-flip TTA crop (InsightFace standard for angle-invariant identity stability)
         var cropFlip = [Float](repeating: 0, count: plane * 3)
         for c in 0..<3 {
