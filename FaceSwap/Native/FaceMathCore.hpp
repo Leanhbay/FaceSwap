@@ -60,7 +60,7 @@ std::vector<float> interpolatePoseEmbedding(
     const std::vector<PoseEmbedding>& refs,
     double targetYawDeg,
     double targetPitchDeg,
-    double sigmaDeg = 28.0
+    double sigmaDeg = 22.0
 );
 
 } // namespace fs_math
