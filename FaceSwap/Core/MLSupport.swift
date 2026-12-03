@@ -1,0 +1,118 @@
+import Foundation
+import CoreML
+import UIKit
+
+enum ModelError: LocalizedError {
+    case missing(String)
+    case badIO(String)
+    case loadFailed(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .missing(let n): return "Thiếu model: \(n)"
+        case .badIO(let n): return "Model \(n) có input/output không như mong đợi"
+        case .loadFailed(let n): return "Không nạp được \(n)"
+        }
+    }
+}
+
+/// Locates the converted Core ML models inside the app bundle.
+enum FaceModels {
+    static func url(_ name: String) -> URL? {
+        Bundle.main.url(forResource: name, withExtension: "mlmodelc")
+            ?? Bundle.main.url(forResource: name, withExtension: "mlmodel")
+    }
+
+    static var swapper: URL? { url("inswapper") }
+    static var recognizer: URL? { url("w600k_r50") }
+    static var enhancer: URL? { url("gfpgan") }
+    static var emap: URL? { Bundle.main.url(forResource: "emap", withExtension: "bin") }
+
+    static var isReady: Bool { swapper != nil && recognizer != nil && emap != nil }
+
+    static var missingList: [String] {
+        var m: [String] = []
+        if swapper == nil { m.append("inswapper.mlmodelc") }
+        if recognizer == nil { m.append("w600k_r50.mlmodelc") }
+        if emap == nil { m.append("emap.bin") }
+        return m
+    }
+}
+
+// MARK: - MLMultiArray helpers
+
+enum MLUtil {
+
+    static func makeInput(shape: [NSNumber]) throws -> MLMultiArray {
+        try MLMultiArray(shape: shape, dataType: .float32)
+    }
+
+    static func fill(_ arr: MLMultiArray, with values: [Float]) {
+        let n = min(values.count, arr.count)
+        guard n > 0 else { return }
+        let dst = arr.dataPointer.bindMemory(to: Float.self, capacity: arr.count)
+        values.withUnsafeBufferPointer { src in
+            dst.update(from: src.baseAddress!, count: n)
+        }
+    }
+
+    /// Reads an MLMultiArray into a flat [Float], tolerating float16 and non-contiguous strides.
+    static func readFloats(_ arr: MLMultiArray) -> [Float] {
+        let count = arr.count
+        guard count > 0 else { return [] }
+
+        if arr.dataType == .float32, isContiguous(arr) {
+            var out = [Float](repeating: 0, count: count)
+            let p = arr.dataPointer.bindMemory(to: Float.self, capacity: count)
+            out.withUnsafeMutableBufferPointer { dst in
+                dst.baseAddress!.update(from: p, count: count)
+            }
+            return out
+        }
+
+        switch arr.dataType {
+        case .float16:
+            return MLShapedArray<Float16>(converting: arr).scalars.map { Float($0) }
+        case .double:
+            return MLShapedArray<Double>(converting: arr).scalars.map { Float($0) }
+        default:
+            return MLShapedArray<Float32>(converting: arr).scalars.map { Float($0) }
+        }
+    }
+
+    static func isContiguous(_ arr: MLMultiArray) -> Bool {
+        let dims = arr.shape.map { $0.intValue }
+        guard !dims.isEmpty else { return true }
+        var expected = [Int](repeating: 1, count: dims.count)
+        var acc = 1
+        for i in Swift.stride(from: dims.count - 1, through: 0, by: -1) {
+            expected[i] = acc
+            acc *= dims[i]
+        }
+        for i in 0..<dims.count where arr.strides[i].intValue != expected[i] {
+            return false
+        }
+        return true
+    }
+
+    /// Softmax-free L2 normalisation (in place).
+    static func l2Normalize(_ v: inout [Float]) {
+        var sum: Float = 0
+        for x in v { sum += x * x }
+        let n = sum.squareRoot()
+        guard n > 1e-8 else { return }
+        for i in 0..<v.count { v[i] /= n }
+    }
+
+    static func cosine(_ a: [Float], _ b: [Float]) -> Float {
+        let n = min(a.count, b.count)
+        var dot: Float = 0, na: Float = 0, nb: Float = 0
+        for i in 0..<n {
+            dot += a[i] * b[i]
+            na += a[i] * a[i]
+            nb += b[i] * b[i]
+        }
+        let d = (na.squareRoot() * nb.squareRoot())
+        return d > 1e-8 ? dot / d : 0
+    }
+}

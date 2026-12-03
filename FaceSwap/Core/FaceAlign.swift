@@ -1,0 +1,103 @@
+import Foundation
+import CoreGraphics
+
+/// Affine similarity transform:  q = R*p + t  where R = [[a, -b], [b, a]].
+/// Used to map "frame pixel coords (top-left origin)" -> "aligned face coords".
+struct Similarity {
+    var a: Double
+    var b: Double
+    var tx: Double
+    var ty: Double
+
+    static let identity = Similarity(a: 1, b: 0, tx: 0, ty: 0)
+
+    @inline(__always)
+    func apply(_ x: Double, _ y: Double) -> (Double, Double) {
+        return (a * x - b * y + tx, b * x + a * y + ty)
+    }
+
+    @inline(__always)
+    func apply(_ p: CGPoint) -> CGPoint {
+        let (x, y) = apply(Double(p.x), Double(p.y))
+        return CGPoint(x: x, y: y)
+    }
+
+    /// a^2 + b^2  (the squared scale factor)
+    var det: Double { a * a + b * b }
+
+    var scale: Double { det.squareRoot() }
+
+    func inverse() -> Similarity {
+        let d = det
+        guard d > 1e-12 else { return .identity }
+        let na = a / d
+        let nb = -b / d
+        // t' = -R' * t
+        let ntx = -(na * tx - nb * ty)
+        let nty = -(nb * tx + na * ty)
+        return Similarity(a: na, b: nb, tx: ntx, ty: nty)
+    }
+}
+
+enum FaceAlign {
+    /// Standard ArcFace 5-point template for a 112x112 crop.
+    /// Order: left eye, right eye, nose tip, left mouth corner, right mouth corner
+    /// ("left" = smaller x in the image, i.e. viewer's left).
+    static let template112: [(Double, Double)] = [
+        (38.2946, 51.6963),
+        (73.5318, 51.5014),
+        (56.0252, 71.7366),
+        (41.5493, 92.3655),
+        (70.7299, 92.2041)
+    ]
+
+    static func template(size: Int) -> [CGPoint] {
+        let s = Double(size) / 112.0
+        return template112.map { CGPoint(x: $0.0 * s, y: $0.1 * s) }
+    }
+
+    /// Least-squares similarity transform mapping `src` -> `dst` (Umeyama, 2D, no reflection).
+    static func similarity(from src: [CGPoint], to dst: [CGPoint]) -> Similarity? {
+        guard src.count == dst.count, src.count >= 2 else { return nil }
+        let n = Double(src.count)
+
+        var sx = 0.0, sy = 0.0, dx = 0.0, dy = 0.0
+        for i in 0..<src.count {
+            sx += Double(src[i].x); sy += Double(src[i].y)
+            dx += Double(dst[i].x); dy += Double(dst[i].y)
+        }
+        sx /= n; sy /= n; dx /= n; dy /= n
+
+        var numA = 0.0, numB = 0.0, den = 0.0
+        for i in 0..<src.count {
+            let px = Double(src[i].x) - sx
+            let py = Double(src[i].y) - sy
+            let qx = Double(dst[i].x) - dx
+            let qy = Double(dst[i].y) - dy
+            numA += px * qx + py * qy
+            numB += px * qy - py * qx
+            den += px * px + py * py
+        }
+        guard den > 1e-9 else { return nil }
+
+        let a = numA / den
+        let b = numB / den
+        let tx = dx - (a * sx - b * sy)
+        let ty = dy - (b * sx + a * sy)
+
+        guard a.isFinite, b.isFinite, tx.isFinite, ty.isFinite else { return nil }
+        let s = (a * a + b * b).squareRoot()
+        guard s > 1e-4 && s < 1e4 else { return nil }
+        return Similarity(a: a, b: b, tx: tx, ty: ty)
+    }
+}
+
+extension CGRect {
+    func expanded(by factor: CGFloat, clampedTo bounds: CGRect) -> CGRect {
+        let w = width * factor
+        let h = height * factor
+        let cx = midX, cy = midY
+        let r = CGRect(x: cx - w / 2, y: cy - h / 2, width: w, height: h)
+        return r.intersection(bounds)
+    }
+}
