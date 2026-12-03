@@ -8,6 +8,8 @@ struct SavedFaceAngle: Codable, Hashable {
     let pitchDeg: Double
     let embedding: [Float]
     let thumbFileName: String
+    let jawWidthRatio: Float?
+    let faceLengthRatio: Float?
 }
 
 struct SavedFaceProfile: Codable, Identifiable, Hashable {
@@ -170,7 +172,9 @@ final class LocalVaultStore {
                 yawDeg: st.detectedYaw,
                 pitchDeg: st.detectedPitch,
                 embedding: emb,
-                thumbFileName: fName
+                thumbFileName: fName,
+                jawWidthRatio: st.geometry.jawWidthRatio,
+                faceLengthRatio: st.geometry.faceLengthRatio
             ))
         }
         guard !savedAngles.isEmpty else { return nil }
@@ -198,8 +202,8 @@ final class LocalVaultStore {
     }
 
     @discardableResult
-    func saveSingleFace(name: String, thumb: UIImage, embedding: [Float], yaw: Double, pitch: Double) -> SavedFaceProfile? {
-        let state = SourceSlotState(thumb: thumb, embedding: embedding, detectedYaw: yaw, detectedPitch: pitch, statusText: "Đã lưu", isValid: true)
+    func saveSingleFace(name: String, thumb: UIImage, embedding: [Float], yaw: Double, pitch: Double, geometry: FaceGeometryMetrics = .neutral) -> SavedFaceProfile? {
+        let state = SourceSlotState(thumb: thumb, embedding: embedding, detectedYaw: yaw, detectedPitch: pitch, geometry: geometry, statusText: "Đã lưu", isValid: true)
         return saveFaceProfile(name: name, slots: [.front: state])
     }
 

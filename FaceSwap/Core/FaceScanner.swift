@@ -88,10 +88,13 @@ final class FaceScanner {
                 }
                 if let mIdx = matchedIdx {
                     var avgEmb = found[mIdx].embedding
+                    // Quality-weighted embedding consolidation (front-facing sharp sightings carry higher weight)
+                    let frontScore = max(0.25, 1.0 - min(abs(Float(face.yawDeg)), 60.0) / 80.0)
+                    let qWeight = min(max(0.18 + 0.22 * frontScore * face.score, 0.15), 0.38)
                     if avgEmb.count == emb.count {
                         var nSq: Float = 0
                         for k in 0..<avgEmb.count {
-                            avgEmb[k] = avgEmb[k] * 0.72 + emb[k] * 0.28
+                            avgEmb[k] = avgEmb[k] * (1.0 - qWeight) + emb[k] * qWeight
                             nSq += avgEmb[k] * avgEmb[k]
                         }
                         let inv = nSq > 1e-12 ? 1.0 / sqrt(nSq) : 1.0

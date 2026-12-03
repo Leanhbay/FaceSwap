@@ -31,6 +31,14 @@ struct PoseReferenceFace {
     let yawDeg: Double
     let pitchDeg: Double
     let embedding: [Float]
+    let geometry: FaceGeometryMetrics
+
+    init(yawDeg: Double, pitchDeg: Double, embedding: [Float], geometry: FaceGeometryMetrics = .neutral) {
+        self.yawDeg = yawDeg
+        self.pitchDeg = pitchDeg
+        self.embedding = embedding
+        self.geometry = geometry
+    }
 }
 
 struct SwapOptions {
@@ -41,6 +49,8 @@ struct SwapOptions {
     var vfxRealism: Bool = true
     var faceWidthScale: Float = 1.0    // 0.90 (hẹp) .. 1.10 (rộng)
     var faceHeightScale: Float = 1.0   // 0.90 (ngắn) .. 1.10 (dài)
+    var autoProportionMatch: Bool = true
+    var highIdentityBoost: Bool = true
     var sharpenStrength: Float = 0.65
     var enhancerBlend: Float = 0.70
     var blendStrength: Double = 0.96
@@ -345,6 +355,7 @@ final class VideoPipeline {
         let tracker = TargetTracker(targets: targets)
         var prevFaceCache: [Int: [Float]] = [:]
         var prevCenterCache: [Int: CGPoint] = [:]
+        var smoothRatioCache: [Int: SIMD2<Float>] = [:]
         let totalFrames = max(1, Int((clipDuration * Double(nominalFPS)).rounded()))
         let nominalDt = 1.0 / Double(nominalFPS)
         var frameIndex = 0
@@ -442,7 +453,28 @@ final class VideoPipeline {
                             }
                             prevCenterCache[m.targetIndex] = currCenter
 
-                            if let swapped128 = try? swapper.swap(target: origBuf128) {
+                            // Auto Anthropometric Ratio Matching: compares source photo vs video face width/length
+                            var effWidthScale = options.faceWidthScale
+                            var effHeightScale = options.faceHeightScale
+                            if options.autoProportionMatch, let srcGeom = srcInfo.poses.first?.geometry {
+                                let rawW = min(max(srcGeom.jawWidthRatio / max(m.face.geometry.jawWidthRatio, 0.5), 0.92), 1.08)
+                                let rawH = min(max(srcGeom.faceLengthRatio / max(m.face.geometry.faceLengthRatio, 0.5), 0.92), 1.08)
+                                let prevR = smoothRatioCache[m.targetIndex] ?? SIMD2<Float>(rawW, rawH)
+                                let smR = SIMD2<Float>(prevR.x * 0.80 + rawW * 0.20, prevR.y * 0.80 + rawH * 0.20)
+                                smoothRatioCache[m.targetIndex] = smR
+                                effWidthScale = min(max(smR.x * options.faceWidthScale, 0.88), 1.12)
+                                effHeightScale = min(max(smR.y * options.faceHeightScale, 0.88), 1.12)
+                            }
+
+                            if var swapped128 = try? swapper.swap(target: origBuf128) {
+                                // Dual-Pass Identity Refinement: boosts resemblance to source photo while preserving live video expression
+                                if options.highIdentityBoost, options.blendStrength >= 0.88,
+                                   let refined = try? swapper.swap(target: swapped128),
+                                   refined.count == swapped128.count {
+                                    for idxR in 0..<swapped128.count {
+                                        swapped128[idxR] = swapped128[idxR] * 0.72 + refined[idxR] * 0.28
+                                    }
+                                }
                                 // Optional 512x512 GFPGAN Enhancer + 512x512 GPU Occlusion Shield
                                 if let enh = enhancer,
                                    let res = try? enh.enhance(face128: swapped128, weight: options.enhancerBlend),
@@ -482,8 +514,8 @@ final class VideoPipeline {
                                         expression: m.face.expression,
                                         motionBlur: motionVec,
                                         vfxRealism: options.vfxRealism,
-                                        faceWidthScale: options.faceWidthScale,
-                                        faceHeightScale: options.faceHeightScale
+                                        faceWidthScale: effWidthScale,
+                                        faceHeightScale: effHeightScale
                                     )
                                     if let prev = prevFaceCache[m.targetIndex], prev.count == enhanced512.count {
                                         ImageOps.temporalStabilize(current: &enhanced512, previous: prev, alpha: 0.84)
@@ -533,8 +565,8 @@ final class VideoPipeline {
                                         expression: m.face.expression,
                                         motionBlur: motionVec,
                                         vfxRealism: options.vfxRealism,
-                                        faceWidthScale: options.faceWidthScale,
-                                        faceHeightScale: options.faceHeightScale
+                                        faceWidthScale: effWidthScale,
+                                        faceHeightScale: effHeightScale
                                     )
                                     if let prev = prevFaceCache[m.targetIndex], prev.count == faceBufDense.count {
                                         ImageOps.temporalStabilize(current: &faceBufDense, previous: prev, alpha: 0.84)

@@ -5,6 +5,13 @@ import CoreImage
 import CoreGraphics
 import UIKit
 
+struct FaceGeometryMetrics: Codable, Hashable {
+    let jawWidthRatio: Float    // cheek/jaw contour width divided by inter-eye distance (~2.0..2.7)
+    let faceLengthRatio: Float  // eye-mid to chin vertical length divided by inter-eye distance (~1.5..2.3)
+
+    static let neutral = FaceGeometryMetrics(jawWidthRatio: 2.25, faceLengthRatio: 1.85)
+}
+
 struct FaceExpressionMetrics {
     let smileIntensity: Float   // 0..1 (smile width + mouth corner lift)
     let mouthOpenRatio: Float   // 0..1 (inner lips vertical opening)
@@ -30,6 +37,7 @@ struct DetectedFace {
     /// Inner mouth cavity polygon (for preserving real teeth, tongue, and crisp lip-sync).
     let innerMouthPoints: [CGPoint]
     let expression: FaceExpressionMetrics
+    let geometry: FaceGeometryMetrics
     let score: Float
     let yawDeg: Double
     let pitchDeg: Double
@@ -76,6 +84,7 @@ final class FaceDetector {
             let contour = facePolygon(obs, width: width, height: height)
             let innerMouth = innerMouthPolygon(obs, width: width, height: height)
             let expr = computeExpression(obs, points: pts, width: width, height: height)
+            let geom = computeGeometry(points: pts, contour: contour)
 
             let yawDeg: Double
             if let y = obs.yaw?.doubleValue {
@@ -101,6 +110,7 @@ final class FaceDetector {
                 contourPoints: contour,
                 innerMouthPoints: innerMouth,
                 expression: expr,
+                geometry: geom,
                 score: obs.confidence,
                 yawDeg: yawDeg,
                 pitchDeg: pitchDeg
@@ -115,6 +125,19 @@ final class FaceDetector {
         return CGPoint(x: nx * CGFloat(width), y: (1 - ny) * CGFloat(height))
     }
 
+
+
+    private static func computeGeometry(points pts: [CGPoint], contour: [CGPoint]) -> FaceGeometryMetrics {
+        guard pts.count == 5, contour.count >= 5 else { return .neutral }
+        let eyeDist = max(1.0, hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y))
+        let eyeMidY = (pts[0].y + pts[1].y) * 0.5
+        let minX = contour.map(\.x).min() ?? pts[0].x
+        let maxX = contour.map(\.x).max() ?? pts[1].x
+        let maxY = contour.map(\.y).max() ?? pts[3].y
+        let wRatio = min(max(Float((maxX - minX) / eyeDist), 1.60), 3.10)
+        let lRatio = min(max(Float((maxY - eyeMidY) / eyeDist), 1.25), 2.65)
+        return FaceGeometryMetrics(jawWidthRatio: wRatio, faceLengthRatio: lRatio)
+    }
 
     private static func computeExpression(_ obs: VNFaceObservation,
                                           points pts: [CGPoint],
