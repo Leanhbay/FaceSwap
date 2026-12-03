@@ -6,6 +6,7 @@ struct RootView: View {
     @StateObject private var vm = SwapViewModel()
     @State private var showVideoPicker = false
     @State private var showImagePicker = false
+    @State private var showCustomFacePicker = false
     @State private var showShare = false
     @State private var splitRatio: CGFloat = 0.5
     @State private var showOriginalPreview = false
@@ -41,6 +42,13 @@ struct RootView: View {
         }
         .sheet(isPresented: $showImagePicker) {
             ImagePicker { img in vm.loadSource(img, for: vm.activePickerSlot) }.ignoresSafeArea()
+        }
+        .sheet(isPresented: $showCustomFacePicker) {
+            ImagePicker { img in
+                if let tid = vm.activeTargetFaceID {
+                    vm.loadCustomSource(img, for: tid)
+                }
+            }.ignoresSafeArea()
         }
         .sheet(isPresented: $showShare) {
             if let url = vm.outputURL { ShareSheet(items: [url]) }
@@ -156,7 +164,7 @@ struct RootView: View {
     // MARK: - Section 2: Target Video + Trimmer
 
     private var stepVideoAndTrimmer: some View {
-        card(index: "2", title: "Video đích & Cắt đoạn", subtitle: vm.videoMetaSummary.isEmpty ? "Hỗ trợ 30s–60s+, tự giữ nguyên âm thanh gốc" : vm.videoMetaSummary) {
+        card(index: "2", title: "Video đích & Cắt đoạn", subtitle: vm.videoMetaSummary.isEmpty ? "Hỗ trợ tối đa 5 phút (300s), giữ nguyên âm thanh gốc" : vm.videoMetaSummary) {
             VStack(spacing: 10) {
                 Button {
                     showVideoPicker = true
@@ -212,33 +220,85 @@ struct RootView: View {
     // MARK: - Section 3: Multi-Face Target Picker
 
     private var stepFaces: some View {
-        card(index: "3", title: "Chọn người cần đổi mặt", subtitle: "Bấm chọn / bỏ chọn · bám mặt cả khi chuyển cảnh") {
+        card(index: "3",
+             title: "Khuôn mặt trong video (\(vm.candidates.count) người)",
+             subtitle: "Bấm chọn từng người · có thể gắn ảnh mặt khác nhau cho mỗi người") {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 12) {
-                    ForEach(vm.candidates) { face in
+                    ForEach(Array(vm.candidates.enumerated()), id: \.element.id) { idx, face in
                         let on = vm.selectedIDs.contains(face.id)
-                        Button {
-                            vm.toggle(face.id)
-                        } label: {
-                            ZStack(alignment: .topTrailing) {
-                                Image(uiImage: face.image)
-                                    .resizable()
-                                    .scaledToFill()
-                                    .frame(width: 86, height: 86)
-                                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                            .stroke(on ? Color.cyan : .white.opacity(0.1), lineWidth: on ? 3 : 1)
-                                    )
-                                if on {
-                                    Image(systemName: "checkmark.circle.fill")
-                                        .font(.system(size: 18))
-                                        .foregroundStyle(.cyan)
-                                        .padding(5)
+                        let custom = vm.customSources[face.id]
+                        VStack(spacing: 6) {
+                            Button {
+                                vm.toggle(face.id)
+                            } label: {
+                                ZStack(alignment: .topTrailing) {
+                                    Image(uiImage: face.image)
+                                        .resizable()
+                                        .scaledToFill()
+                                        .frame(width: 86, height: 86)
+                                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                                .stroke(on ? Color.cyan : .white.opacity(0.12), lineWidth: on ? 3 : 1)
+                                        )
+                                    if on {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .font(.system(size: 18))
+                                            .foregroundStyle(.cyan)
+                                            .background(Circle().fill(.black.opacity(0.6)))
+                                            .padding(4)
+                                    }
+                                    if let cImg = custom?.thumb {
+                                        Image(uiImage: cImg)
+                                            .resizable()
+                                            .scaledToFill()
+                                            .frame(width: 30, height: 30)
+                                            .clipShape(Circle())
+                                            .overlay(Circle().stroke(Color.green, lineWidth: 1.5))
+                                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+                                            .padding(4)
+                                    }
+                                }
+                                .frame(width: 86, height: 86)
+                            }
+                            .buttonStyle(.plain)
+
+                            Text("Người #\(idx + 1)")
+                                .font(.caption2.bold())
+                                .foregroundStyle(.white.opacity(0.9))
+
+                            HStack(spacing: 4) {
+                                Button {
+                                    vm.activeTargetFaceID = face.id
+                                    showCustomFacePicker = true
+                                } label: {
+                                    Label(custom?.isValid == true ? "Đổi ảnh" : "+ Ảnh riêng",
+                                          systemImage: "person.crop.circle.badge.plus")
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 4)
+                                        .background(custom?.isValid == true ? Color.green.opacity(0.25) : Color.cyan.opacity(0.20))
+                                        .foregroundStyle(custom?.isValid == true ? .green : .cyan)
+                                        .clipShape(Capsule())
+                                }
+                                .buttonStyle(.plain)
+
+                                if custom?.isValid == true {
+                                    Button {
+                                        vm.clearCustomSource(for: face.id)
+                                    } label: {
+                                        Image(systemName: "xmark.circle.fill")
+                                            .font(.system(size: 14))
+                                            .foregroundStyle(.white.opacity(0.6))
+                                    }
+                                    .buttonStyle(.plain)
                                 }
                             }
                         }
-                        .buttonStyle(.plain)
+                        .padding(6)
+                        .background(Color.white.opacity(on ? 0.06 : 0.02))
+                        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                     }
                 }
             }
