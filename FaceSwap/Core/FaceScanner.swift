@@ -13,6 +13,7 @@ struct FaceCandidate: Identifiable {
     let normalizedBox: CGRect
     let time: CMTime
     let embedding: [Float]
+    let geometry: FaceGeometryMetrics
 }
 
 /// Scans a handful of frames spread across the video and collects up to `maxFaces`
@@ -112,7 +113,8 @@ final class FaceScanner {
                                                 box: bestBox,
                                                 normalizedBox: bestNorm,
                                                 time: bestTime,
-                                                embedding: avgEmb)
+                                                embedding: avgEmb,
+                                                geometry: betterFrame ? face.geometry : found[mIdx].geometry)
                     continue
                 }
 
@@ -126,7 +128,8 @@ final class FaceScanner {
                                            box: face.box,
                                            normalizedBox: normBox,
                                            time: time,
-                                           embedding: emb))
+                                           embedding: emb,
+                                           geometry: face.geometry))
             }
         }
 
