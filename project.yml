@@ -33,10 +33,6 @@ targets:
         type: file
         buildPhase: resources
         optional: true
-      - path: FaceSwap/Resources/Models/gfpgan.mlpackage
-        type: file
-        buildPhase: resources
-        optional: true
       - path: FaceSwap/Resources/Models/emap.bin
         type: file
         buildPhase: resources
