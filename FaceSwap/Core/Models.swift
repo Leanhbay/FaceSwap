@@ -111,7 +111,7 @@ final class FaceSwapper {
                     latName = name
                 } else if shape.count == 4 {
                     imgName = name
-                    imgShape = c.shape.map { NSNumber(value: $0) }
+                    imgShape = shape.map { NSNumber(value: $0) }
                 }
             }
         }
