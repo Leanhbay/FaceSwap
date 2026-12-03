@@ -66,9 +66,12 @@ final class SwapViewModel: ObservableObject {
     @Published var candidates: [FaceCandidate] = []
     @Published var selectedIDs: Set<UUID> = []
 
-    // 5-Angle Multi-Angle Source Face Slots
+    // 5-Angle Multi-Angle Source Face Slots (default source)
     @Published var slots: [SourceAngleSlot: SourceSlotState] = [:]
     @Published var activePickerSlot: SourceAngleSlot = .front
+    // Per-person custom source photos mapped by detected FaceCandidate.id
+    @Published var customSources: [UUID: SourceSlotState] = [:]
+    @Published var activeTargetFaceID: UUID? = nil
 
     @Published var options = SwapOptions()
     @Published var phase: Phase = .idle
@@ -102,8 +105,12 @@ final class SwapViewModel: ObservableObject {
     }
 
     var canStart: Bool {
-        videoURL != nil && slots[.front]?.isValid == true && !selectedIDs.isEmpty
-            && phase != .processing && phase != .scanning
+        guard videoURL != nil, !selectedIDs.isEmpty,
+              phase != .processing, phase != .scanning else { return false }
+        let hasDefault = slots[.front]?.isValid == true
+        return selectedIDs.allSatisfy { id in
+            (customSources[id]?.isValid == true) || hasDefault
+        }
     }
 
     // MARK: - Video
@@ -113,6 +120,7 @@ final class SwapViewModel: ObservableObject {
         videoName = url.lastPathComponent
         candidates = []
         selectedIDs = []
+        customSources = [:]
         outputURL = nil
         videoMetaSummary = ""
 
@@ -139,7 +147,7 @@ final class SwapViewModel: ObservableObject {
 
                 let maxAllowedDuration = 300.0 // Tối đa 5 phút (300 giây)
                 let adaptiveSamples = min(30, max(12, Int(min(dur, maxAllowedDuration) / 10.0)))
-                let faces = try await FaceScanner().scan(url: url, maxFaces: 5, sampleCount: adaptiveSamples)
+                let faces = try await FaceScanner().scan(url: url, maxFaces: 8, sampleCount: adaptiveSamples)
                 await MainActor.run {
                     self.videoDuration = dur
                     self.videoMetaSummary = dur > maxAllowedDuration ? "\(meta) · Cắt tối đa 5p" : meta
@@ -152,7 +160,7 @@ final class SwapViewModel: ObservableObject {
                         self.hint = "Thử clip có khuôn mặt rõ sáng hơn"
                     } else {
                         self.phase = .ready
-                        self.hint = "Chọn người cần đổi mặt (chọn được tối đa 5 người)"
+                        self.hint = "Phát hiện \(faces.count) khuôn mặt — bấm chọn hoặc gắn ảnh riêng cho từng người"
                     }
                 }
             } catch {
@@ -201,6 +209,37 @@ final class SwapViewModel: ObservableObject {
                 }
             }
         }
+    }
+
+
+    func loadCustomSource(_ image: UIImage, for targetID: UUID) {
+        hint = "Đang trích xuất khuôn mặt ảnh riêng…"
+        Task { [weak self] in
+            guard let self = self else { return }
+            do {
+                let (emb, thumb, yaw, pitch) = try await SwapViewModel.extractSource(from: image)
+                await MainActor.run {
+                    self.customSources[targetID] = SourceSlotState(
+                        thumb: thumb,
+                        embedding: emb,
+                        detectedYaw: yaw,
+                        detectedPitch: pitch,
+                        statusText: "Ảnh riêng",
+                        isValid: true
+                    )
+                    self.selectedIDs.insert(targetID)
+                    self.hint = "Đã gắn ảnh khuôn mặt riêng cho người được chọn ✔"
+                }
+            } catch {
+                await MainActor.run {
+                    self.hint = "Ảnh riêng không có khuôn mặt rõ — hãy chọn ảnh sáng hơn"
+                }
+            }
+        }
+    }
+
+    func clearCustomSource(for targetID: UUID) {
+        customSources.removeValue(forKey: targetID)
     }
 
     static func normalizedUpCGImage(from image: UIImage) -> CGImage? {
@@ -256,13 +295,12 @@ final class SwapViewModel: ObservableObject {
         let chosen = candidates.filter { selectedIDs.contains($0.id) }
         guard !chosen.isEmpty else { return }
 
-        var poseRefs: [PoseReferenceFace] = []
+        var defaultPoseRefs: [PoseReferenceFace] = []
         for slot in SourceAngleSlot.allCases {
             if let st = slots[slot], st.isValid, let emb = st.embedding {
-                poseRefs.append(PoseReferenceFace(yawDeg: st.detectedYaw, pitchDeg: st.detectedPitch, embedding: emb))
+                defaultPoseRefs.append(PoseReferenceFace(yawDeg: st.detectedYaw, pitchDeg: st.detectedPitch, embedding: emb))
             }
         }
-        guard !poseRefs.isEmpty else { return }
 
         phase = .processing
         progress = 0
@@ -280,12 +318,26 @@ final class SwapViewModel: ObservableObject {
                 await MainActor.run { UIApplication.shared.isIdleTimerDisabled = true }
                 let pipe = VideoPipeline()
                 await MainActor.run { self.pipeline = pipe }
-                let targets = chosen.map { FaceTarget(startTime: $0.time, normalizedBox: $0.normalizedBox, embedding: $0.embedding) }
+                let customMap = await MainActor.run { self.customSources }
+                let targets: [FaceTarget] = chosen.compactMap { cand in
+                    let poses: [PoseReferenceFace]
+                    if let cst = customMap[cand.id], cst.isValid, let emb = cst.embedding {
+                        poses = [PoseReferenceFace(yawDeg: cst.detectedYaw, pitchDeg: cst.detectedPitch, embedding: emb)]
+                    } else {
+                        poses = defaultPoseRefs
+                    }
+                    guard !poses.isEmpty else { return nil }
+                    return FaceTarget(startTime: cand.time,
+                                      normalizedBox: cand.normalizedBox,
+                                      embedding: cand.embedding,
+                                      sourcePoses: poses)
+                }
+                guard !targets.isEmpty else { throw ModelError.badIO("no valid source face") }
                 let opts = await MainActor.run { self.options }
 
                 try await pipe.process(inputURL: url,
                                        outputURL: outURL,
-                                       sourcePoses: poseRefs,
+                                       sourcePoses: defaultPoseRefs,
                                        targets: targets,
                                        options: opts) { p in
                     Task { @MainActor in
@@ -331,7 +383,7 @@ final class SwapViewModel: ObservableObject {
     func toggle(_ id: UUID) {
         if selectedIDs.contains(id) {
             selectedIDs.remove(id)
-        } else if selectedIDs.count < 5 {
+        } else if selectedIDs.count < 8 {
             selectedIDs.insert(id)
         }
     }
@@ -364,6 +416,7 @@ final class SwapViewModel: ObservableObject {
         candidates = []
         selectedIDs = []
         slots = [:]
+        customSources = [:]
         outputURL = nil
         phase = .idle
         progress = 0
