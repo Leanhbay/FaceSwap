@@ -39,6 +39,8 @@ struct SwapOptions {
     var occlusionShield: Bool = true
     var expressionRelief: Bool = true
     var vfxRealism: Bool = true
+    var faceWidthScale: Float = 1.0    // 0.90 (hẹp) .. 1.10 (rộng)
+    var faceHeightScale: Float = 1.0   // 0.90 (ngắn) .. 1.10 (dài)
     var sharpenStrength: Float = 0.65
     var enhancerBlend: Float = 0.70
     var blendStrength: Double = 0.96
@@ -479,7 +481,9 @@ final class VideoPipeline {
                                         expressionRelief: options.expressionRelief,
                                         expression: m.face.expression,
                                         motionBlur: motionVec,
-                                        vfxRealism: options.vfxRealism
+                                        vfxRealism: options.vfxRealism,
+                                        faceWidthScale: options.faceWidthScale,
+                                        faceHeightScale: options.faceHeightScale
                                     )
                                     if let prev = prevFaceCache[m.targetIndex], prev.count == enhanced512.count {
                                         ImageOps.temporalStabilize(current: &enhanced512, previous: prev, alpha: 0.84)
@@ -528,7 +532,9 @@ final class VideoPipeline {
                                         expressionRelief: options.expressionRelief,
                                         expression: m.face.expression,
                                         motionBlur: motionVec,
-                                        vfxRealism: options.vfxRealism
+                                        vfxRealism: options.vfxRealism,
+                                        faceWidthScale: options.faceWidthScale,
+                                        faceHeightScale: options.faceHeightScale
                                     )
                                     if let prev = prevFaceCache[m.targetIndex], prev.count == faceBufDense.count {
                                         ImageOps.temporalStabilize(current: &faceBufDense, previous: prev, alpha: 0.84)

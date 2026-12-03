@@ -19,6 +19,10 @@ private struct FacePostParamsSwift {
     var motionBlurY: Float
     var vfxRealismEnabled: Float
     var _pad0: Float = 0.0
+    var leftBrowDeltaY: Float
+    var rightBrowDeltaY: Float
+    var faceWidthScale: Float
+    var faceHeightScale: Float
     var origLabMean: SIMD3<Float>
     var origLabStd: SIMD3<Float>
     var genLabMean: SIMD3<Float>
@@ -79,7 +83,9 @@ final class MetalFaceProcessor {
                       expressionRelief: Bool = true,
                       expression: FaceExpressionMetrics = .neutral,
                       motionBlur: SIMD2<Float> = .zero,
-                      vfxRealism: Bool = true) {
+                      vfxRealism: Bool = true,
+                      faceWidthScale: Float = 1.0,
+                      faceHeightScale: Float = 1.0) {
         let plane = size * size
         guard orig.count == plane * 3, gen.count == plane * 3, baseMask.count == plane else { return }
         if outMask.count != plane { outMask = baseMask }
@@ -115,6 +121,10 @@ final class MetalFaceProcessor {
             motionBlurX: motionBlur.x,
             motionBlurY: motionBlur.y,
             vfxRealismEnabled: vfxRealism ? 1.0 : 0.0,
+            leftBrowDeltaY: expression.leftBrowDeltaY,
+            rightBrowDeltaY: expression.rightBrowDeltaY,
+            faceWidthScale: faceWidthScale,
+            faceHeightScale: faceHeightScale,
             origLabMean: oMean,
             origLabStd: oStd,
             genLabMean: gMean,
