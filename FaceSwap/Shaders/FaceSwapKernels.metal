@@ -9,6 +9,10 @@ struct FacePostParams {
     float hairProtectEnabled;
     float occlusionEnabled;
     float shadingMatchAmount;
+    float expressionReliefEnabled;
+    float smileIntensity;
+    float mouthOpenRatio;
+    float eyeOpenRatio;
     float _pad0;
     float3 origLabMean;
     float3 origLabStd;
@@ -71,6 +75,37 @@ static inline float3 loadRGB(device const float* planar, uint plane, uint idx) {
 
 /// Stage 1 GPU Kernel: Per-Pixel Occlusion Scanner (Glasses, Masks, Scarves, Hands, Hair, Objects).
 /// Computes continuous visibility mask in [0, 1] where 0 = occluded (keep original object), 1 = exposed face skin.
+/// Computes per-part anatomical blend weights in InsightFace 128-template space:
+/// Sculpting Eyes/Brows (1.00), Nose (0.96), Outer Lips (0.92), Cheeks/Chin (0.74 -> 0.00 smooth taper)
+/// so facial parts fuse organically into the video's real skin instead of pasting a flat mask.
+static inline float anatomicalPartWeight(float2 uv) {
+    // Eyes + Eyebrows
+    float dEyeL = length(float2((uv.x - 0.362f) / 0.145f, (uv.y - 0.375f) / 0.095f));
+    float dEyeR = length(float2((uv.x - 0.637f) / 0.145f, (uv.y - 0.375f) / 0.095f));
+    float wEyes = max(1.0f - smoothstep(0.55f, 1.25f, dEyeL),
+                      1.0f - smoothstep(0.55f, 1.25f, dEyeR));
+
+    // Nose bridge + tip + nostrils
+    float dNose = length(float2((uv.x - 0.500f) / 0.115f, (uv.y - 0.535f) / 0.145f));
+    float wNose = (1.0f - smoothstep(0.50f, 1.20f, dNose)) * 0.96f;
+
+    // Outer lips + philtrum
+    float dLips = length(float2((uv.x - 0.500f) / 0.175f, (uv.y - 0.720f) / 0.095f));
+    float wLips = (1.0f - smoothstep(0.52f, 1.22f, dLips)) * 0.92f;
+
+    // Cheekbones & chin soft structural support (smoothly tapers into real skin — zero sticker edge)
+    float dCore = length(float2((uv.x - 0.500f) / 0.320f, (uv.y - 0.515f) / 0.365f));
+    float wSkin = (1.0f - smoothstep(0.45f, 1.05f, dCore)) * 0.76f;
+
+    return clamp(max(max(wEyes, wNose), max(wLips, wSkin)), 0.0f, 1.0f);
+}
+
+static inline float distToSegment(float2 p, float2 a, float2 b) {
+    float2 pa = p - a, ba = b - a;
+    float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6f), 0.0f, 1.0f);
+    return length(pa - ba * h);
+}
+
 kernel void occlusionDetectKernel(
     device const float* origPlanar [[buffer(0)]],
     device const float* genPlanar  [[buffer(1)]],
@@ -294,6 +329,34 @@ kernel void facePostProcessKernel(
             float gLowL = rgbToLab(gLow).x;
             float shadeDelta = clamp((oLowL - p.origLabMean.x) - (gLowL - p.genLabMean.x), -14.0f, 14.0f);
             matchedLab.x = clamp(matchedLab.x + shadeDelta * p.shadingMatchAmount * m, 0.0f, 100.0f);
+
+            // 2b. Nasolabial Fold ("Rãnh cười") & Micro-Expression Pure-L* Relief Transfer (zero chroma bleed!)
+            if (p.expressionReliefEnabled > 0.5f) {
+                float2 uv = float2((float(gid.x) + 0.5f) / float(p.size), (float(gid.y) + 0.5f) / float(p.size));
+                // Anatomical left/right nasolabial folds (wings of nose -> mouth corners) in InsightFace 128 space
+                float dNasoL = distToSegment(uv, float2(0.415f, 0.565f), float2(0.325f, 0.745f));
+                float dNasoR = distToSegment(uv, float2(0.585f, 0.565f), float2(0.675f, 0.745f));
+                float nasoW  = max(1.0f - smoothstep(0.015f, 0.068f, dNasoL),
+                                   1.0f - smoothstep(0.015f, 0.068f, dNasoR));
+                // Under-eye smile creases & crow's feet (eye corners)
+                float dEyeCreaseL = length(float2((uv.x - 0.335f) / 0.095f, (uv.y - 0.445f) / 0.045f));
+                float dEyeCreaseR = length(float2((uv.x - 0.665f) / 0.095f, (uv.y - 0.445f) / 0.045f));
+                float eyeCreaseW  = max(1.0f - smoothstep(0.40f, 1.05f, dEyeCreaseL),
+                                        1.0f - smoothstep(0.40f, 1.05f, dEyeCreaseR));
+
+                float smileBoost = 0.35f + 0.65f * clamp(p.smileIntensity, 0.0f, 1.0f);
+                float squintBoost = max(p.smileIntensity, 1.0f - clamp(p.eyeOpenRatio, 0.0f, 1.0f));
+                float exprZoneW = clamp(max(nasoW * smileBoost, eyeCreaseW * (0.28f + 0.55f * squintBoost)), 0.0f, 1.0f);
+
+                if (exprZoneW > 0.01f) {
+                    float origL = rgbToLab(orig).x;
+                    float genL  = rgbToLab(gen).x;
+                    float origDetailL = origL - oLowL;
+                    float genDetailL  = genL - gLowL;
+                    float reliefDelta = clamp(origDetailL - genDetailL, -9.5f, 9.5f);
+                    matchedLab.x = clamp(matchedLab.x + reliefDelta * (0.58f * exprZoneW * m), 4.0f, 97.0f);
+                }
+            }
         }
         gen = labToRgb(matchedLab);
     }
@@ -305,6 +368,27 @@ kernel void facePostProcessKernel(
                       + loadRGB(origPlanar, plane, iU) + loadRGB(origPlanar, plane, iD)) * 0.25f;
         float3 highFreq = orig - oBlur;
         gen = clamp(gen + highFreq * (p.grainAmount * m), 0.0f, 1.0f);
+    }
+
+    // 4. Per-Part Anatomical Sculpting & 2-Band Seamless Fusion (eliminates flat "pasted mask" look)
+    {
+        float2 uv = float2((float(gid.x) + 0.5f) / float(p.size), (float(gid.y) + 0.5f) / float(p.size));
+        float partW = anatomicalPartWeight(uv);
+        // Keep full sculpted identity on eyes/brows/nose/lips, taper smoothly into real skin on cheeks/jaw/forehead
+        float organMix = clamp(partW * m, 0.0f, 1.0f);
+        if (gid.x > 1 && gid.y > 1 && gid.x + 2 < p.size && gid.y + 2 < p.size) {
+            uint off2 = 2 * p.size;
+            float3 oLow = (loadRGB(origPlanar, plane, idx - 2) + loadRGB(origPlanar, plane, idx + 2)
+                         + loadRGB(origPlanar, plane, idx - off2) + loadRGB(origPlanar, plane, idx + off2)) * 0.25f;
+            float3 gLow = (loadRGB(genPlanar,  plane, idx - 2) + loadRGB(genPlanar,  plane, idx + 2)
+                         + loadRGB(genPlanar,  plane, idx - off2) + loadRGB(genPlanar,  plane, idx + off2)) * 0.25f;
+            // Outer transition band fuses real skin ambient shading with sculpted high-frequency features
+            float borderBand = clamp((1.0f - partW) * m, 0.0f, 0.55f);
+            float3 seamless = clamp(gen + (oLow - gLow) * (borderBand * 0.45f), 0.0f, 1.0f);
+            gen = mix(orig, seamless, organMix);
+        } else {
+            gen = mix(orig, gen, organMix);
+        }
     }
 
     outPlanar[idx] = gen.r;
