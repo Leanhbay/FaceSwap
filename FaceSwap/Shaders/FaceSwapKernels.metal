@@ -113,15 +113,15 @@ static inline float anatomicalPartWeight(float2 uv) {
 
     // Nose bridge + tip + nostrils
     float dNose = length(float2((uv.x - 0.500f) / 0.115f, (uv.y - 0.535f) / 0.145f));
-    float wNose = (1.0f - smoothstep(0.50f, 1.20f, dNose)) * 0.96f;
+    float wNose = (1.0f - smoothstep(0.50f, 1.20f, dNose)) * 0.98f;
 
     // Outer lips + philtrum
     float dLips = length(float2((uv.x - 0.500f) / 0.175f, (uv.y - 0.720f) / 0.095f));
-    float wLips = (1.0f - smoothstep(0.52f, 1.22f, dLips)) * 0.92f;
+    float wLips = (1.0f - smoothstep(0.52f, 1.22f, dLips)) * 0.95f;
 
     // Cheekbones & chin soft structural support (smoothly tapers into real skin — zero sticker edge)
     float dCore = length(float2((uv.x - 0.500f) / 0.320f, (uv.y - 0.515f) / 0.365f));
-    float wSkin = (1.0f - smoothstep(0.45f, 1.05f, dCore)) * 0.76f;
+    float wSkin = (1.0f - smoothstep(0.45f, 1.05f, dCore)) * 0.82f;
 
     return clamp(max(max(wEyes, wNose), max(wLips, wSkin)), 0.0f, 1.0f);
 }
@@ -300,8 +300,8 @@ kernel void facePostProcessKernel(
     // + Dynamic Eyebrow Vertical Lock (keeps swapped brows locked onto real brow ridge during expressions)
     float2 pxUV = float2((float(gid.x) + 0.5f) / float(p.size), (float(gid.y) + 0.5f) / float(p.size));
     float2 sampleUV = pxUV;
-    float wScale = clamp(p.faceWidthScale, 0.90f, 1.10f);
-    float hScale = clamp(p.faceHeightScale, 0.90f, 1.10f);
+    float wScale = clamp(p.faceWidthScale, 0.88f, 1.12f);
+    float hScale = clamp(p.faceHeightScale, 0.88f, 1.12f);
     if (abs(wScale - 1.0f) > 0.002f || abs(hScale - 1.0f) > 0.002f) {
         float2 pivot = float2(0.50f, 0.48f);
         float2 rel = pxUV - pivot;
