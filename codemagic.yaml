@@ -1,0 +1,60 @@
+workflows:
+  faceswap-ios-ipa:
+    name: Build FaceSwap Pro Unsigned IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    cache:
+      cache_paths:
+        - FaceSwap/Resources/Models
+    scripts:
+      - name: Clean stray placeholder files
+        script: |
+          set -euo pipefail
+          find FaceSwap -type f \( -name "H" -o -name "F" -o -name "G" \) -size -10c -print -delete
+          rm -rf tools/__pycache__
+      - name: Download ONNX & Convert to Core ML
+        script: |
+          set -euo pipefail
+          mkdir -p FaceSwap/Resources/Models
+          if [ -f FaceSwap/Resources/Models/inswapper.mlpackage/Manifest.json ] && \
+             [ -f FaceSwap/Resources/Models/w600k_r50.mlpackage/Manifest.json ] && \
+             [ -f FaceSwap/Resources/Models/emap.bin ]; then
+            echo "== Core ML models loaded from cache =="
+          else
+            python3 -m pip install --upgrade pip
+            python3 -m pip install -r tools/requirements.txt
+            python3 tools/convert_models.py --out FaceSwap/Resources/Models --with-enhancer
+          fi
+      - name: Install XcodeGen & Generate Project
+        script: |
+          set -euo pipefail
+          HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install xcodegen
+          xcodegen generate --spec project.yml
+      - name: Build unsigned iOS app & package IPA
+        script: |
+          set -euo pipefail
+          xcodebuild \
+            -project FaceSwap.xcodeproj \
+            -target FaceSwap \
+            -configuration Release \
+            -sdk iphoneos \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=NO \
+            SYMROOT="$PWD/build" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+          APP=$(find build -name "FaceSwap.app" -maxdepth 5 -print -quit)
+          test -d "$APP"
+          if [ -f FaceSwap/Resources/Models/gfpgan.mlpackage/Manifest.json ]; then
+            xcrun coremlc compile FaceSwap/Resources/Models/gfpgan.mlpackage "$APP/"
+          fi
+          rm -rf out && mkdir -p out/Payload
+          cp -R "$APP" out/Payload/
+          cd out
+          zip -qry FaceSwap-Pro-unsigned.ipa Payload
+          unzip -tq FaceSwap-Pro-unsigned.ipa
+          ls -lh FaceSwap-Pro-unsigned.ipa
+    artifacts:
+      - out/FaceSwap-Pro-unsigned.ipa
