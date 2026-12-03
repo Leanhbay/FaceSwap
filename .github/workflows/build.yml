@@ -72,6 +72,7 @@ jobs:
 
       - name: Build unsigned iOS app (Swift + C++17 + Metal + CoreML)
         run: |
+          set +e
           set -o pipefail
           xcodebuild \
             -project FaceSwap.xcodeproj \
@@ -87,7 +88,7 @@ jobs:
             build 2>&1 | tee xcodebuild.log
           STATUS=${PIPESTATUS[0]}
           if [ "$STATUS" -ne 0 ]; then
-            grep -E "error:|fatal error:" xcodebuild.log | head -n 15 | while IFS= read -r line; do
+            grep -E "error:|fatal error:|failed with exit code|Undefined symbols|Command .* failed" xcodebuild.log | head -n 20 | while IFS= read -r line; do
               echo "::error::$line"
             done
             exit "$STATUS"
