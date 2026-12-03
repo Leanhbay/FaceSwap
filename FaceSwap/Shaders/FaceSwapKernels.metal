@@ -159,28 +159,28 @@ kernel void occlusionDetectKernel(
         float lR = dot(loadRGB(origPlanar, plane, idx + 1), float3(0.299f, 0.587f, 0.114f));
         float lU = dot(loadRGB(origPlanar, plane, idx - p.size), float3(0.299f, 0.587f, 0.114f));
         float lD = dot(loadRGB(origPlanar, plane, idx + p.size), float3(0.299f, 0.587f, 0.114f));
-        gradMag = hypot(lR - lL, lD - lU);
+        gradMag = length(float2(lR - lL, lD - lU));
     }
 
     // 1. Skin chrominance distance (YCbCr + CIE LAB) relative to adaptive target face skin
     float dCb = (origYcc.y - p.skinYCbCrMean.y) / 0.055f;
     float dCr = (origYcc.z - p.skinYCbCrMean.z) / 0.055f;
-    float chromaDistYcc = hypot(dCb, dCr);
+    float chromaDistYcc = length(float2(dCb, dCr));
 
     float dA = (origLab.y - p.origLabMean.y) / max(p.origLabStd.y * 1.45f, 6.0f);
     float dB = (origLab.z - p.origLabMean.z) / max(p.origLabStd.z * 1.45f, 6.5f);
     float dL = (origLab.x - p.origLabMean.x) / max(p.origLabStd.x * 1.85f, 14.0f);
-    float labChromaDist = hypot(dA, dB);
+    float labChromaDist = length(float2(dA, dB));
 
     // Blue/green/cyan/white/black/bright-cloth mask or scarf or non-skin object score
     float nonSkinScore = smoothstep(2.15f, 3.65f, chromaDistYcc) * 0.65f
                        + smoothstep(2.10f, 3.60f, labChromaDist) * 0.55f;
 
     // Very white/gray cloth mask or bright plastic object (low chroma + high Luma)
-    float chromaMag = hypot(origLab.y, origLab.z);
-    float paleNonSkin = smoothstep(10.0f, 4.5f, chromaMag) * smoothstep(74.0f, 90.0f, origLab.x);
+    float chromaMag = length(float2(origLab.y, origLab.z));
+    float paleNonSkin = (1.0f - smoothstep(4.5f, 10.0f, chromaMag)) * smoothstep(74.0f, 90.0f, origLab.x);
     // Very dark/black mask, scarf, sunglasses lens, or dark object (much darker than skin & gen)
-    float darkNonSkin = smoothstep(0.18f, 0.36f, genLuma - origLuma) * smoothstep(0.42f, 0.16f, origLuma);
+    float darkNonSkin = smoothstep(0.18f, 0.36f, genLuma - origLuma) * (1.0f - smoothstep(0.16f, 0.42f, origLuma));
 
     // Lower-face mask & scarf zone (ny > 0.48): strong protection against surgical/cloth masks & scarves
     float lowerZone = smoothstep(0.45f, 0.56f, ny);
@@ -193,8 +193,8 @@ kernel void occlusionDetectKernel(
     float eyeBand = smoothstep(0.18f, 0.27f, ny) * (1.0f - smoothstep(0.49f, 0.57f, ny));
     // Strong rim edge + dark frame OR lens specular highlight OR dark tinted lens
     float frameEdgeOcc = eyeBand * smoothstep(0.11f, 0.25f, gradMag) * (1.0f - inEyeCore * 0.55f);
-    float lensGlareOcc = eyeBand * smoothstep(82.0f, 94.0f, origLab.x) * smoothstep(12.0f, 4.0f, chromaMag);
-    float sunglassTintOcc = eyeBand * smoothstep(0.20f, 0.38f, genLuma - origLuma) * smoothstep(0.36f, 0.14f, origLuma);
+    float lensGlareOcc = eyeBand * smoothstep(82.0f, 94.0f, origLab.x) * (1.0f - smoothstep(4.0f, 12.0f, chromaMag));
+    float sunglassTintOcc = eyeBand * smoothstep(0.20f, 0.38f, genLuma - origLuma) * (1.0f - smoothstep(0.14f, 0.36f, origLuma));
     float glassesOcc = clamp(max(max(frameEdgeOcc * 0.90f, lensGlareOcc * 0.92f), sunglassTintOcc * 0.95f), 0.0f, 1.0f);
 
     // 3. General foreign objects across any part of the face (cups, hands, microphones, phones)
