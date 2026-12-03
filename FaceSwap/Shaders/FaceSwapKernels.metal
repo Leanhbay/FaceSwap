@@ -405,8 +405,11 @@ kernel void facePostProcessKernel(
                 // Eyebrow hair-ridge luminance anchor (eliminates double-brow ghosting during frowns/raised brows)
                 float browZoneW = max(1.0f - smoothstep(0.45f, 1.05f, length(float2((uv.x - 0.355f) / 0.105f, (uv.y - 0.308f) / 0.042f))),
                                       1.0f - smoothstep(0.45f, 1.05f, length(float2((uv.x - 0.645f) / 0.105f, (uv.y - 0.308f) / 0.042f))));
-                float exprZoneW = clamp(max(max(nasoW * smileBoost, eyeCreaseW * (0.28f + 0.55f * squintBoost)),
-                                            max(foreheadW * 0.65f, browZoneW * 0.72f)), 0.0f, 1.0f);
+                // Philtrum, mouth-corner dimples & subtle lower-lip expression anchor
+                float dLipCorners = min(length(uv - float2(0.355f, 0.722f)), length(uv - float2(0.645f, 0.722f)));
+                float lipCornerW = (1.0f - smoothstep(0.015f, 0.060f, dLipCorners)) * (0.45f + 0.55f * max(p.smileIntensity, p.mouthOpenRatio));
+                float exprZoneW = clamp(max(max(nasoW * smileBoost, eyeCreaseW * (0.30f + 0.58f * squintBoost)),
+                                            max(max(foreheadW * 0.65f, browZoneW * 0.72f), lipCornerW * 0.80f)), 0.0f, 1.0f);
 
                 if (exprZoneW > 0.01f) {
                     float origL = rgbToLab(orig).x;
