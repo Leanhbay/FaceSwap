@@ -105,11 +105,12 @@ kernel void occlusionDetectKernel(
 
     // Normalized distances to key natural facial features (in ArcFace 128-template coords)
     // Left eye ~(0.30, 0.40), Right eye ~(0.70, 0.40), Mouth ~(0.50, 0.72)
-    float dEyeL = length(float2((nx - 0.305f) / 0.095f, (ny - 0.402f) / 0.055f));
-    float dEyeR = length(float2((nx - 0.695f) / 0.095f, (ny - 0.402f) / 0.055f));
+    // Exact InsightFace 128-template coordinates: EyeL=(0.362, 0.404), EyeR=(0.637, 0.402), Mouth=(0.500, 0.721)
+    float dEyeL = length(float2((nx - 0.362f) / 0.085f, (ny - 0.404f) / 0.050f));
+    float dEyeR = length(float2((nx - 0.637f) / 0.085f, (ny - 0.402f) / 0.050f));
     float inEyeCore = max(1.0f - smoothstep(0.65f, 1.15f, dEyeL),
                           1.0f - smoothstep(0.65f, 1.15f, dEyeR));
-    float dMouth = length(float2((nx - 0.500f) / 0.165f, (ny - 0.725f) / 0.075f));
+    float dMouth = length(float2((nx - 0.500f) / 0.145f, (ny - 0.721f) / 0.068f));
     float inMouthCore = 1.0f - smoothstep(0.70f, 1.15f, dMouth);
 
     // Local gradient magnitude (detects crisp rims of glasses, mask borders, fingers, objects)
@@ -247,7 +248,7 @@ kernel void facePostProcessKernel(
                 float3 nc = loadRGB(genPlanar, plane, nIdx);
                 float3 diff = nc - gen;
                 float dist2 = dot(diff, diff);
-                float rw = exp(-dist2 / 0.0045f);
+                float rw = exp(-dist2 / 0.0022f);
                 float sw = (dx == 0 || dy == 0) ? 0.85f : 0.60f;
                 float w = rw * sw;
                 bSum += nc * w;
@@ -274,11 +275,13 @@ kernel void facePostProcessKernel(
     // 2. Occlusion-Safe CIE LAB Skin Color & Directional Illumination Transfer (tight safe clamps = zero color blowout)
     if (p.colorMatchEnabled > 0.5f && m > 0.005f) {
         float3 lab = rgbToLab(gen);
-        float3 ratio = clamp(p.origLabStd / max(p.genLabStd, float3(1e-3f)), float3(0.76f), float3(1.24f));
-        float3 matchedLab = (lab - p.genLabMean) * ratio + p.origLabMean;
-        matchedLab.x = clamp(matchedLab.x, 4.0f, 97.0f);
-        matchedLab.y = clamp(matchedLab.y, -28.0f, 48.0f);
-        matchedLab.z = clamp(matchedLab.z, -24.0f, 52.0f);
+        // Tight anti-bleed LAB transfer: luminance matches video lighting, chrominance strictly guarded against color spill
+        float3 ratio = clamp(p.origLabStd / max(p.genLabStd, float3(1e-3f)), float3(0.82f, 0.84f, 0.84f), float3(1.20f, 1.16f, 1.16f));
+        float3 deltaMean = clamp(p.origLabMean - p.genLabMean, float3(-26.0f, -15.0f, -15.0f), float3(26.0f, 15.0f, 15.0f));
+        float3 matchedLab = (lab - p.genLabMean) * ratio + (p.genLabMean + deltaMean);
+        matchedLab.x = clamp(matchedLab.x, 5.0f, 96.0f);
+        matchedLab.y = clamp(matchedLab.y, -22.0f, 44.0f);
+        matchedLab.z = clamp(matchedLab.z, -18.0f, 48.0f);
 
         // Subtle local shading match (preserves directional light/shadow across head angles)
         if (p.shadingMatchAmount > 0.01f && gid.x > 2 && gid.y > 2 && gid.x + 2 < p.size && gid.y + 2 < p.size) {
