@@ -146,7 +146,7 @@ final class SwapViewModel: ObservableObject {
                 }
 
                 let maxAllowedDuration = 300.0 // Tối đa 5 phút (300 giây)
-                let adaptiveSamples = min(30, max(12, Int(min(dur, maxAllowedDuration) / 10.0)))
+                let adaptiveSamples = min(36, max(16, Int(min(dur, maxAllowedDuration) / 8.0)))
                 let faces = try await FaceScanner().scan(url: url, maxFaces: 8, sampleCount: adaptiveSamples)
                 await MainActor.run {
                     self.videoDuration = dur
@@ -267,7 +267,18 @@ final class SwapViewModel: ObservableObject {
         }
 
         let recognizer = try ArcFace(url: recognizerURL)
-        var crop = [Float](repeating: 0, count: ArcFace.inputSize * ArcFace.inputSize * 3)
+        let sz = ArcFace.inputSize
+        let plane = sz * sz
+        var crop1 = [Float](repeating: 0, count: plane * 3)
+        var crop2 = [Float](repeating: 0, count: plane * 3)
+
+        // Pass 2 micro-zoom template (1.05x around face center for crisp eye/nose/lip identity focus)
+        let cx = Double(sz) * 0.5, cy = Double(sz) * 0.5
+        let zoomTemplate = FaceAlign.template(size: sz).map { p in
+            CGPoint(x: cx + (Double(p.x) - cx) * 1.05, y: cy + (Double(p.y) - cy) * 1.05)
+        }
+        let toFaceZoom = FaceAlign.similarity(from: face.points, to: zoomTemplate) ?? toFace
+
         CVPixelBufferLockBaseAddress(buffer, .readOnly)
         if let base = CVPixelBufferGetBaseAddress(buffer) {
             let bpr = CVPixelBufferGetBytesPerRow(buffer)
@@ -275,15 +286,43 @@ final class SwapViewModel: ObservableObject {
             ImageOps.warpToFace(base: UnsafePointer(ptr),
                                 srcWidth: cg.width, srcHeight: cg.height, srcBPR: bpr,
                                 dstToSrc: toFace.inverse(),
-                                size: ArcFace.inputSize,
-                                out: &crop)
+                                size: sz,
+                                out: &crop1)
+            ImageOps.warpToFace(base: UnsafePointer(ptr),
+                                srcWidth: cg.width, srcHeight: cg.height, srcBPR: bpr,
+                                dstToSrc: toFaceZoom.inverse(),
+                                size: sz,
+                                out: &crop2)
             CVPixelBufferUnlockBaseAddress(buffer, .readOnly)
         } else {
             CVPixelBufferUnlockBaseAddress(buffer, .readOnly)
             throw ModelError.badIO("lock source pixel buffer")
         }
 
-        let emb = try recognizer.embedding(planarRGB: crop)
+        // Pass 3 horizontal-flip TTA crop (InsightFace standard for angle-invariant identity stability)
+        var cropFlip = [Float](repeating: 0, count: plane * 3)
+        for c in 0..<3 {
+            let off = c * plane
+            for y in 0..<sz {
+                let row = off + y * sz
+                for x in 0..<sz {
+                    cropFlip[row + (sz - 1 - x)] = crop1[row + x]
+                }
+            }
+        }
+
+        let e1 = try recognizer.embedding(planarRGB: crop1)
+        let e2 = (try? recognizer.embedding(planarRGB: crop2)) ?? e1
+        let e3 = (try? recognizer.embedding(planarRGB: cropFlip)) ?? e1
+        var emb = [Float](repeating: 0, count: e1.count)
+        var normSq: Float = 0
+        for i in 0..<e1.count {
+            let v = e1[i] * 0.50 + e2[i] * 0.30 + e3[i] * 0.20
+            emb[i] = v
+            normSq += v * v
+        }
+        let invNorm = normSq > 1e-12 ? 1.0 / sqrt(normSq) : 1.0
+        for i in 0..<emb.count { emb[i] *= invNorm }
         let thumb = FrameImage.thumbnail(from: buffer, face: face.box, size: 220) ?? image
         return (emb, thumb, face.yawDeg, face.pitchDeg)
     }
