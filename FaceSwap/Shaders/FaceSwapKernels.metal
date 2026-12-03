@@ -17,7 +17,7 @@ struct FacePostParams {
     float motionBlurX;
     float motionBlurY;
     float vfxRealismEnabled;
-    float _pad0;
+    float yawNorm;
     float leftBrowDeltaY;
     float rightBrowDeltaY;
     float faceWidthScale;
@@ -236,7 +236,17 @@ kernel void occlusionDetectKernel(
         hairOcc = hairRegion * clamp((genLuma - origLuma - 0.12f) * 3.8f, 0.0f, 1.0f) * (1.0f - inEyeCore * 0.85f);
     }
 
-    float occ = clamp(max(max(maskScarfOcc, glassesOcc), max(generalObjOcc, hairOcc)), 0.0f, 1.0f);
+    // 5. Extreme Profile (60°-90° Yaw) Far-Side Silhouette Protection (prevents far cheek bleeding onto background/ear)
+    float absYaw = abs(p.yawNorm);
+    float profileOcc = 0.0f;
+    if (absYaw > 0.48f) {
+        float yawStrength = smoothstep(0.48f, 1.05f, absYaw);
+        // If yawNorm > 0 (turned right), protect far-right edge (nx > 0.72); if < 0, protect far-left edge (nx < 0.28)
+        float farEdge = (p.yawNorm > 0.0f) ? smoothstep(0.68f, 0.88f, nx) : (1.0f - smoothstep(0.12f, 0.32f, nx));
+        profileOcc = farEdge * yawStrength * 0.92f;
+    }
+
+    float occ = clamp(max(max(maskScarfOcc, glassesOcc), max(max(generalObjOcc, hairOcc), profileOcc)), 0.0f, 1.0f);
     rawVisMask[idx] = m * (1.0f - occ);
 }
 
@@ -270,7 +280,11 @@ kernel void smoothOcclusionMaskKernel(
             uint nIdx = uint(ny * s + nx);
             float nL = dot(loadRGB(origPlanar, plane, nIdx), float3(0.299f, 0.587f, 0.114f));
             float spatialW = exp(-float(dx * dx + dy * dy) / 4.5f);
-            float rangeW   = exp(-((nL - centerL) * (nL - centerL)) / 0.008f);
+            float nx_s = (float(gid.x) + 0.5f) / float(p.size);
+            float ny_s = (float(gid.y) + 0.5f) / float(p.size);
+            bool onJawBorder = (ny_s > 0.66f || nx_s < 0.20f || nx_s > 0.80f);
+            float rangeSigma = onJawBorder ? 0.0042f : 0.0080f;
+            float rangeW   = exp(-((nL - centerL) * (nL - centerL)) / rangeSigma);
             float w = spatialW * rangeW;
             wSum += w;
             vSum += rawVisMask[nIdx] * w;
@@ -355,7 +369,12 @@ kernel void facePostProcessKernel(
         float3 mn = min(gen, min(min(cL, cR), min(cU, cD)));
         float3 mx = max(gen, max(max(cL, cR), max(cU, cD)));
         float3 amp = sqrt(clamp(min(mn, 1.0f - mx) / max(mx, float3(1e-4f)), 0.0f, 1.0f));
-        float3 w = -amp * (p.sharpenAmount * 0.24f);
+        // Boost crisp micro-contrast strictly inside eyes/lashes/brows for ultra-HD realism
+        float2 cUV = float2((float(gid.x) + 0.5f) / float(p.size), (float(gid.y) + 0.5f) / float(p.size));
+        float eyeBoost = max(1.0f - smoothstep(0.45f, 1.10f, length(float2((cUV.x - 0.362f) / 0.095f, (cUV.y - 0.395f) / 0.060f))),
+                             1.0f - smoothstep(0.45f, 1.10f, length(float2((cUV.x - 0.637f) / 0.095f, (cUV.y - 0.395f) / 0.060f))));
+        float localSharp = p.sharpenAmount * (0.24f + 0.14f * eyeBoost);
+        float3 w = -amp * localSharp;
         gen = clamp((gen + (cL + cR + cU + cD) * w) / (1.0f + 4.0f * w), 0.0f, 1.0f);
     }
 
