@@ -70,6 +70,11 @@ jobs:
       - name: Generate Xcode project
         run: xcodegen generate --spec project.yml
 
+      - name: Ensure Metal Toolchain installed (Xcode 26+)
+        run: |
+          set -euo pipefail
+          xcrun -sdk iphoneos metal -v >/dev/null 2>&1 || xcodebuild -downloadComponent MetalToolchain
+
       - name: Build unsigned iOS app (Swift + C++17 + Metal + CoreML)
         run: |
           set +e
