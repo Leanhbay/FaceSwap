@@ -868,11 +868,11 @@ struct RootView: View {
                     ProgressView(value: vm.progress).tint(.cyan)
                     HStack {
                         Text(vm.thermalWarning ? "Đang điều tiết nhiệt…" : (vm.progressDetail.isEmpty ? "Đang nạp AI…" : vm.progressDetail))
-                            .font(.system(size: 10)).monospacedDigit()
+                            .font(.system(size: 10).monospacedDigit())
                             .foregroundStyle(vm.thermalWarning ? .orange : .white.opacity(0.75))
                         Spacer()
                         Text("\(Int(vm.progress * 100))%")
-                            .font(.system(size: 10, weight: .bold)).monospacedDigit().foregroundStyle(.cyan)
+                            .font(.system(size: 10, weight: .bold).monospacedDigit()).foregroundStyle(.cyan)
                     }
                 }
                 .padding(.horizontal, 6)
