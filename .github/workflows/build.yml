@@ -89,6 +89,10 @@ jobs:
           APP=$(find build -name "FaceSwap.app" -maxdepth 5 -print -quit)
           echo "App bundle: $APP"
           test -d "$APP"
+          if [ -f FaceSwap/Resources/Models/gfpgan.mlpackage/Manifest.json ]; then
+            echo "== Compiling optional GFPGAN Enhancer into FaceSwap.app =="
+            xcrun coremlc compile FaceSwap/Resources/Models/gfpgan.mlpackage "$APP/"
+          fi
           rm -rf out && mkdir -p out/Payload
           cp -R "$APP" out/Payload/
           cd out
