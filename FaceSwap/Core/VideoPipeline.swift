@@ -38,6 +38,7 @@ struct SwapOptions {
     var hairProtection: Bool = true
     var occlusionShield: Bool = true
     var expressionRelief: Bool = true
+    var vfxRealism: Bool = true
     var sharpenStrength: Float = 0.65
     var enhancerBlend: Float = 0.70
     var blendStrength: Double = 0.96
@@ -341,6 +342,7 @@ final class VideoPipeline {
 
         let tracker = TargetTracker(targets: targets)
         var prevFaceCache: [Int: [Float]] = [:]
+        var prevCenterCache: [Int: CGPoint] = [:]
         let totalFrames = max(1, Int((clipDuration * Double(nominalFPS)).rounded()))
         let nominalDt = 1.0 / Double(nominalFPS)
         var frameIndex = 0
@@ -428,6 +430,16 @@ final class VideoPipeline {
                                                 size: faceSize,
                                                 out: &origBuf128)
 
+                            // Compute directional head velocity in aligned face space for authentic motion-blur matching
+                            let currCenter = m.face.center
+                            var motionVec = SIMD2<Float>(0, 0)
+                            if let prevC = prevCenterCache[m.targetIndex] {
+                                let (fx0, fy0) = toFaceDense.apply(Double(prevC.x), Double(prevC.y))
+                                let (fx1, fy1) = toFaceDense.apply(Double(currCenter.x), Double(currCenter.y))
+                                motionVec = SIMD2<Float>(Float(fx1 - fx0), Float(fy1 - fy0))
+                            }
+                            prevCenterCache[m.targetIndex] = currCenter
+
                             if let swapped128 = try? swapper.swap(target: origBuf128) {
                                 // Optional 512x512 GFPGAN Enhancer + 512x512 GPU Occlusion Shield
                                 if let enh = enhancer,
@@ -465,7 +477,9 @@ final class VideoPipeline {
                                         hairProtect: options.hairProtection,
                                         occlusionShield: options.occlusionShield,
                                         expressionRelief: options.expressionRelief,
-                                        expression: m.face.expression
+                                        expression: m.face.expression,
+                                        motionBlur: motionVec,
+                                        vfxRealism: options.vfxRealism
                                     )
                                     if let prev = prevFaceCache[m.targetIndex], prev.count == enhanced512.count {
                                         ImageOps.temporalStabilize(current: &enhanced512, previous: prev, alpha: 0.84)
@@ -512,7 +526,9 @@ final class VideoPipeline {
                                         hairProtect: options.hairProtection,
                                         occlusionShield: options.occlusionShield,
                                         expressionRelief: options.expressionRelief,
-                                        expression: m.face.expression
+                                        expression: m.face.expression,
+                                        motionBlur: motionVec,
+                                        vfxRealism: options.vfxRealism
                                     )
                                     if let prev = prevFaceCache[m.targetIndex], prev.count == faceBufDense.count {
                                         ImageOps.temporalStabilize(current: &faceBufDense, previous: prev, alpha: 0.84)

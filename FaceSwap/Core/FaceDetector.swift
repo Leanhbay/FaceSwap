@@ -9,8 +9,9 @@ struct FaceExpressionMetrics {
     let smileIntensity: Float   // 0..1 (smile width + mouth corner lift)
     let mouthOpenRatio: Float   // 0..1 (inner lips vertical opening)
     let eyeOpenRatio: Float     // 0..1 (average eye openness, drops on blink/squint)
+    let browLift: Float         // 0..1 (eyebrow elevation for forehead dynamic wrinkles)
 
-    static let neutral = FaceExpressionMetrics(smileIntensity: 0.25, mouthOpenRatio: 0.0, eyeOpenRatio: 0.85)
+    static let neutral = FaceExpressionMetrics(smileIntensity: 0.25, mouthOpenRatio: 0.0, eyeOpenRatio: 0.85, browLift: 0.30)
 }
 
 struct DetectedFace {
@@ -152,7 +153,26 @@ final class FaceDetector {
         let eR = eyeOpen(lm.rightEye) ?? 0.85
         let avgEye = (eL + eR) * 0.5
 
-        return FaceExpressionMetrics(smileIntensity: smile, mouthOpenRatio: mouthOpen, eyeOpenRatio: avgEye)
+        // 4. Eyebrow elevation (drives dynamic forehead wrinkle transfer)
+        var browLift: Float = 0.30
+        var browSumY: CGFloat = 0
+        var browCount = 0
+        for reg in [lm.leftEyebrow, lm.rightEyebrow] {
+            if let r = reg, r.pointCount > 0 {
+                for np in r.normalizedPoints {
+                    browSumY += toPixel(np, box: b, width: width, height: height).y
+                    browCount += 1
+                }
+            }
+        }
+        if browCount > 0 {
+            let browY = browSumY / CGFloat(browCount)
+            let eyeMidY = (pts[0].y + pts[1].y) * 0.5
+            let gap = Float((eyeMidY - browY) / eyeDist)
+            browLift = min(max((gap - 0.16) / 0.18, 0.0), 1.0)
+        }
+
+        return FaceExpressionMetrics(smileIntensity: smile, mouthOpenRatio: mouthOpen, eyeOpenRatio: avgEye, browLift: browLift)
     }
 
     private static func innerMouthPolygon(_ obs: VNFaceObservation, width: Int, height: Int) -> [CGPoint] {

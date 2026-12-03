@@ -346,6 +346,46 @@ enum ImageOps {
         }
     }
 
+
+    /// De-lighting illumination normalization for source face crops (Phần 2.4 & 3.1):
+    /// Gently balances uneven side-shadows so ArcFace extracts a pure, lighting-invariant identity vector.
+    static func delightFaceCrop(_ buf: inout [Float], size: Int, strength: Float = 0.35) {
+        let plane = size * size
+        guard buf.count == plane * 3 else { return }
+        var leftSum: Float = 0, leftN: Float = 0
+        var rightSum: Float = 0, rightN: Float = 0
+        let midX = size / 2
+        let y0 = size / 5, y1 = (size * 4) / 5
+        for y in y0..<y1 {
+            let row = y * size
+            for x in (size / 6)..<(size * 5 / 6) {
+                let i = row + x
+                let luma = 0.299 * buf[i] + 0.587 * buf[plane + i] + 0.114 * buf[2 * plane + i]
+                if x < midX { leftSum += luma; leftN += 1 } else { rightSum += luma; rightN += 1 }
+            }
+        }
+        guard leftN > 16, rightN > 16 else { return }
+        let mL = max(leftSum / leftN, 0.05)
+        let mR = max(rightSum / rightN, 0.05)
+        let target = (mL + mR) * 0.5
+        // Only apply when noticeable side-shadow imbalance exists (> 8%)
+        if abs(mL - mR) / max(target, 0.05) < 0.08 { return }
+
+        let gainL = min(max(1.0 + (target / mL - 1.0) * strength, 0.80), 1.25)
+        let gainR = min(max(1.0 + (target / mR - 1.0) * strength, 0.80), 1.25)
+        for y in 0..<size {
+            let row = y * size
+            for x in 0..<size {
+                let t = Float(x) / Float(max(1, size - 1))
+                let g = gainL * (1.0 - t) + gainR * t
+                let i = row + x
+                buf[i] = min(max(buf[i] * g, 0.0), 1.0)
+                buf[plane + i] = min(max(buf[plane + i] * g, 0.0), 1.0)
+                buf[2 * plane + i] = min(max(buf[2 * plane + i] * g, 0.0), 1.0)
+            }
+        }
+    }
+
     // MARK: - Anti-Noise Sanitize & Motion-Adaptive Temporal Stabilization
 
     /// Removes any NaN/Inf outliers from CoreML output and clamps strictly to [0, 1].
