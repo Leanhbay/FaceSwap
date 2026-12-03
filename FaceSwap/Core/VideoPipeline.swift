@@ -370,6 +370,7 @@ final class VideoPipeline {
         var prevFaceCache: [Int: [Float]] = [:]
         var prevCenterCache: [Int: CGPoint] = [:]
         var smoothRatioCache: [Int: SIMD2<Float>] = [:]
+        var prevLumaCache: [Int: Float] = [:]
         let totalFrames = max(1, Int((clipDuration * Double(nominalFPS)).rounded()))
         let nominalDt = 1.0 / Double(nominalFPS)
         var frameIndex = 0
@@ -529,7 +530,8 @@ final class VideoPipeline {
                                         motionBlur: motionVec,
                                         vfxRealism: options.vfxRealism,
                                         faceWidthScale: effWidthScale,
-                                        faceHeightScale: effHeightScale
+                                        faceHeightScale: effHeightScale,
+                                        yawDeg: m.face.yawDeg
                                     )
                                     if let prev = prevFaceCache[m.targetIndex], prev.count == enhanced512.count {
                                         ImageOps.temporalStabilize(current: &enhanced512, previous: prev, alpha: 0.84)
@@ -596,16 +598,33 @@ final class VideoPipeline {
                                         motionBlur: motionVec,
                                         vfxRealism: options.vfxRealism,
                                         faceWidthScale: effWidthScale,
-                                        faceHeightScale: effHeightScale
+                                        faceHeightScale: effHeightScale,
+                                        yawDeg: m.face.yawDeg
                                     )
-                                    if let prev = prevFaceCache[m.targetIndex], prev.count == faceBufDense.count {
+                                    // Strobe/Flash-lighting guard: instantly bypass temporal lag on sudden exposure jumps (> 0.12 luma)
+                                    var origLuma: Float = 0
+                                    let lStep = 31
+                                    var lCnt: Float = 0
+                                    for li in stride(from: 0, to: origBufDense.count, by: lStep) {
+                                        origLuma += origBufDense[li]; lCnt += 1
+                                    }
+                                    origLuma /= max(lCnt, 1)
+                                    let prevLuma = prevLumaCache[m.targetIndex] ?? origLuma
+                                    let isFlashJump = abs(origLuma - prevLuma) > 0.11
+                                    prevLumaCache[m.targetIndex] = origLuma
+
+                                    if !isFlashJump, let prev = prevFaceCache[m.targetIndex], prev.count == faceBufDense.count {
                                         ImageOps.temporalStabilize(current: &faceBufDense, previous: prev, alpha: 0.84)
                                     }
                                     prevFaceCache[m.targetIndex] = faceBufDense
+
+                                    // Smooth strength taper at extreme 72°-90° side profile to eliminate silhouette artifacts
+                                    let absYawDeg = abs(m.face.yawDeg)
+                                    let profileTaper = absYawDeg > 66.0 ? max(0.35, 1.0 - (absYawDeg - 66.0) / 36.0) : 1.0
                                     ImageOps.pasteBack(frame: ptr, width: outW, height: outH, bpr: bpr,
                                                        faceToFrame: toFaceDense.inverse(),
                                                        face: faceBufDense, size: denseSize, mask: visMaskDense,
-                                                       strength: options.blendStrength)
+                                                       strength: options.blendStrength * profileTaper)
                                 }
                             }
                         }
