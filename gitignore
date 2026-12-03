@@ -1,0 +1,8 @@
+build/
+out/
+Generated/
+*.xcodeproj
+tools/_work/
+FaceSwap/Resources/Models/*.mlpackage
+FaceSwap/Resources/Models/*.bin
+.DS_Store
