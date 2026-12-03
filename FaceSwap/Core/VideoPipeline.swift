@@ -36,6 +36,7 @@ struct PoseReferenceFace {
 struct SwapOptions {
     var colorMatch: Bool = true
     var hairProtection: Bool = true
+    var occlusionShield: Bool = true
     var sharpenStrength: Float = 0.65
     var enhancerBlend: Float = 0.70
     var blendStrength: Double = 0.96
@@ -60,6 +61,7 @@ struct FaceTarget {
 
 final class TargetTracker {
     private var boxes: [CGRect?]
+    private var prevPoints: [[CGPoint]?]
     private var euroFilters: [FSOneEuroFilterBridge]
     private var misses: [Int]
     private let embeddings: [[Float]]
@@ -67,7 +69,8 @@ final class TargetTracker {
 
     init(targets: [FaceTarget]) {
         boxes = targets.map { _ -> CGRect? in nil }
-        euroFilters = targets.map { _ in FSOneEuroFilterBridge(pointCount: 5, minCutoff: 1.5, beta: 0.025) }
+        prevPoints = targets.map { _ -> [CGPoint]? in nil }
+        euroFilters = targets.map { _ in FSOneEuroFilterBridge(pointCount: 5, minCutoff: 1.35, beta: 0.020) }
         misses = targets.map { _ in 0 }
         embeddings = targets.map { $0.embedding }
         seedNormBoxes = targets.map { $0.normalizedBox }
@@ -155,16 +158,31 @@ final class TargetTracker {
                 let f = faces[best]
                 if let prevBox = boxes[t], TargetTracker.iou(prevBox, f.box) < 0.25 {
                     euroFilters[t].reset()
+                    prevPoints[t] = nil
                 }
-                let nsPts = f.points.map { NSValue(cgPoint: $0) }
+                var candidatePts = f.points
+                // Outlier scale-jump guard: dampen sudden landmark distortion during fast turn or partial occlusion
+                if let prev = prevPoints[t], prev.count == 5, candidatePts.count == 5 {
+                    let prevEye = max(1.0, hypot(prev[1].x - prev[0].x, prev[1].y - prev[0].y))
+                    let currEye = max(1.0, hypot(candidatePts[1].x - candidatePts[0].x, candidatePts[1].y - candidatePts[0].y))
+                    let scaleRatio = currEye / prevEye
+                    if scaleRatio < 0.72 || scaleRatio > 1.35 {
+                        candidatePts = zip(prev, candidatePts).map { p, c in
+                            CGPoint(x: p.x * 0.65 + c.x * 0.35, y: p.y * 0.65 + c.y * 0.35)
+                        }
+                    }
+                }
+                let nsPts = candidatePts.map { NSValue(cgPoint: $0) }
                 let filtered = euroFilters[t].filterPoints(nsPts, dt: max(dt, 1.0 / 60.0)).map { $0.cgPointValue }
                 boxes[t] = f.box
+                prevPoints[t] = filtered
                 misses[t] = 0
                 result.append((targetIndex: t, face: f, smoothPoints: filtered))
             } else {
                 misses[t] += 1
                 if misses[t] > 4 {
                     boxes[t] = nil
+                    prevPoints[t] = nil
                     euroFilters[t].reset()
                 }
             }
@@ -208,8 +226,10 @@ final class VideoPipeline {
         let nominalFPS = max(try await videoTrack.load(.nominalFrameRate), 24)
         let fullDur = CMTimeGetSeconds(try await asset.load(.duration))
 
+        let maxClipSeconds = 300.0 // Hỗ trợ tối đa 5 phút (300 giây)
         let trimStart = max(0.0, min(options.trimStartSeconds, max(0, fullDur - 0.5)))
-        let trimEnd = (options.trimEndSeconds > trimStart + 0.3) ? min(options.trimEndSeconds, fullDur) : fullDur
+        let rawEnd = (options.trimEndSeconds > trimStart + 0.3) ? min(options.trimEndSeconds, fullDur) : fullDur
+        let trimEnd = min(rawEnd, trimStart + maxClipSeconds)
         let clipDuration = max(0.5, trimEnd - trimStart)
         let clipRange = CMTimeRange(
             start: CMTime(seconds: trimStart, preferredTimescale: 600),
@@ -245,10 +265,15 @@ final class VideoPipeline {
         swapper.setLatent(singleLatent)
 
         let faceSize = FaceSwapper.faceSize
-        let mask128 = ImageOps.faceMask(size: faceSize)
-        let mask512 = enhancer != nil ? ImageOps.faceMask(size: FaceEnhancer.inputSize) : []
-        var faceBuf = [Float](repeating: 0, count: faceSize * faceSize * 3)
-        var origBuf = [Float](repeating: 0, count: faceSize * faceSize * 3)
+        let denseSize = 256 // 65,536 pixels/face/frame (~2M+ pixels/sec @ 30fps)
+        let baseMaskDense = ImageOps.faceMask(size: denseSize)
+        let baseMask512 = enhancer != nil ? ImageOps.faceMask(size: FaceEnhancer.inputSize) : []
+        var origBuf128 = [Float](repeating: 0, count: faceSize * faceSize * 3)
+        var origBufDense = [Float](repeating: 0, count: denseSize * denseSize * 3)
+        var faceBufDense = [Float](repeating: 0, count: denseSize * denseSize * 3)
+        var visMaskDense = [Float](repeating: 0, count: denseSize * denseSize)
+        var origBuf512 = enhancer != nil ? [Float](repeating: 0, count: FaceEnhancer.inputSize * FaceEnhancer.inputSize * 3) : []
+        var visMask512 = enhancer != nil ? [Float](repeating: 0, count: FaceEnhancer.inputSize * FaceEnhancer.inputSize) : []
 
         // 3. Reader & Writer
         let reader = try AVAssetReader(asset: asset)
@@ -266,7 +291,7 @@ final class VideoPipeline {
         let writer = try AVAssetWriter(outputURL: tempURL, fileType: .mp4)
         writer.shouldOptimizeForNetworkUse = true
 
-        let bitrate = max(4_800_000, Int(Double(outW * outH) * 0.15))
+        let bitrate = max(8_000_000, Int(Double(outW * outH) * 0.22))
         let settings: [String: Any] = [
             AVVideoCodecKey: AVVideoCodecType.h264,
             AVVideoWidthKey: outW,
@@ -300,6 +325,7 @@ final class VideoPipeline {
         }
 
         let tracker = TargetTracker(targets: targets)
+        var prevFaceCache: [Int: [Float]] = [:]
         let totalFrames = max(1, Int((clipDuration * Double(nominalFPS)).rounded()))
         let nominalDt = 1.0 / Double(nominalFPS)
         var frameIndex = 0
@@ -372,42 +398,94 @@ final class VideoPipeline {
                                 }
                             }
 
-                            guard let toFace = FaceAlign.similarity(from: m.smoothPoints,
-                                                                    to: FaceAlign.template(size: faceSize)) else { continue }
+                            guard let toFace128 = FaceAlign.similarity(from: m.smoothPoints,
+                                                                       to: FaceAlign.template(size: faceSize)),
+                                  let toFaceDense = FaceAlign.similarity(from: m.smoothPoints,
+                                                                         to: FaceAlign.template(size: denseSize)) else { continue }
 
                             ImageOps.warpToFace(base: UnsafePointer(ptr),
                                                 srcWidth: outW, srcHeight: outH, srcBPR: bpr,
-                                                dstToSrc: toFace.inverse(),
+                                                dstToSrc: toFace128.inverse(),
                                                 size: faceSize,
-                                                out: &origBuf)
+                                                out: &origBuf128)
 
-                            if let swapped = try? swapper.swap(target: origBuf) {
-                                faceBuf = swapped
-                                // GPU Metal Compute Shader: CIE LAB Color Transfer + CAS Sharpen + Film Grain + Hair Protection
-                                metalProcessor.process(
-                                    orig: origBuf,
-                                    gen: &faceBuf,
-                                    mask: mask128,
-                                    size: faceSize,
-                                    colorMatch: options.colorMatch,
-                                    sharpenAmount: options.sharpenStrength,
-                                    grainAmount: 0.16,
-                                    hairProtect: options.hairProtection
-                                )
-
-                                // Optional 512x512 GFPGAN Enhancer pass
+                            if let swapped128 = try? swapper.swap(target: origBuf128) {
+                                // Optional 512x512 GFPGAN Enhancer + 512x512 GPU Occlusion Shield
                                 if let enh = enhancer,
-                                   let res = try? enh.enhance(face128: faceBuf, weight: options.enhancerBlend),
+                                   let res = try? enh.enhance(face128: swapped128, weight: options.enhancerBlend),
                                    let toFace512 = FaceAlign.similarity(from: m.smoothPoints,
                                                                         to: FaceAlign.template(size: res.size)) {
+                                    ImageOps.warpToFace(base: UnsafePointer(ptr),
+                                                        srcWidth: outW, srcHeight: outH, srcBPR: bpr,
+                                                        dstToSrc: toFace512.inverse(),
+                                                        size: res.size,
+                                                        out: &origBuf512)
+                                    let contourMask512 = ImageOps.denseFaceMask(
+                                        size: res.size,
+                                        baseMask: baseMask512,
+                                        contourInFrame: m.face.contourPoints,
+                                        frameToFace: toFace512
+                                    )
+                                    var enhanced512 = res.pixels
+                                    ImageOps.sanitizePlanar(&enhanced512)
+                                    metalProcessor.processDense(
+                                        orig: origBuf512,
+                                        gen: &enhanced512,
+                                        baseMask: contourMask512,
+                                        outMask: &visMask512,
+                                        size: res.size,
+                                        colorMatch: options.colorMatch,
+                                        sharpenAmount: options.sharpenStrength * 0.45,
+                                        grainAmount: 0.14,
+                                        hairProtect: options.hairProtection,
+                                        occlusionShield: options.occlusionShield
+                                    )
+                                    if let prev = prevFaceCache[m.targetIndex], prev.count == enhanced512.count {
+                                        ImageOps.temporalStabilize(current: &enhanced512, previous: prev, alpha: 0.84)
+                                    }
+                                    prevFaceCache[m.targetIndex] = enhanced512
                                     ImageOps.pasteBack(frame: ptr, width: outW, height: outH, bpr: bpr,
                                                        faceToFrame: toFace512.inverse(),
-                                                       face: res.pixels, size: res.size, mask: mask512,
+                                                       face: enhanced512, size: res.size, mask: visMask512,
                                                        strength: options.blendStrength)
                                 } else {
+                                    // Dense 256x256 real-frame crop + Catmull-Rom bicubic upscale + 3-stage Metal GPU Occlusion & Detail Pipeline
+                                    ImageOps.warpToFace(base: UnsafePointer(ptr),
+                                                        srcWidth: outW, srcHeight: outH, srcBPR: bpr,
+                                                        dstToSrc: toFaceDense.inverse(),
+                                                        size: denseSize,
+                                                        out: &origBufDense)
+                                    var cleanSwap = swapped128
+                                    ImageOps.sanitizePlanar(&cleanSwap)
+                                    ImageOps.upscaleBicubic(src: cleanSwap,
+                                                            fromSize: faceSize,
+                                                            toSize: denseSize,
+                                                            out: &faceBufDense)
+                                    let contourMaskDense = ImageOps.denseFaceMask(
+                                        size: denseSize,
+                                        baseMask: baseMaskDense,
+                                        contourInFrame: m.face.contourPoints,
+                                        frameToFace: toFaceDense
+                                    )
+                                    metalProcessor.processDense(
+                                        orig: origBufDense,
+                                        gen: &faceBufDense,
+                                        baseMask: contourMaskDense,
+                                        outMask: &visMaskDense,
+                                        size: denseSize,
+                                        colorMatch: options.colorMatch,
+                                        sharpenAmount: options.sharpenStrength,
+                                        grainAmount: 0.14,
+                                        hairProtect: options.hairProtection,
+                                        occlusionShield: options.occlusionShield
+                                    )
+                                    if let prev = prevFaceCache[m.targetIndex], prev.count == faceBufDense.count {
+                                        ImageOps.temporalStabilize(current: &faceBufDense, previous: prev, alpha: 0.84)
+                                    }
+                                    prevFaceCache[m.targetIndex] = faceBufDense
                                     ImageOps.pasteBack(frame: ptr, width: outW, height: outH, bpr: bpr,
-                                                       faceToFrame: toFace.inverse(),
-                                                       face: faceBuf, size: faceSize, mask: mask128,
+                                                       faceToFrame: toFaceDense.inverse(),
+                                                       face: faceBufDense, size: denseSize, mask: visMaskDense,
                                                        strength: options.blendStrength)
                                 }
                             }

@@ -11,6 +11,8 @@ struct DetectedFace {
     /// 5 key points in pixel coords, top-left origin:
     /// [left eye, right eye, nose, left mouth corner, right mouth corner]
     let points: [CGPoint]
+    /// Dense facial polygon (jawline + cheeks + forehead arc) in pixel coords, top-left origin.
+    let contourPoints: [CGPoint]
     let score: Float
     let yawDeg: Double
     let pitchDeg: Double
@@ -55,6 +57,8 @@ final class FaceDetector {
             guard box.width > 12, box.height > 12 else { continue }
 
             guard let pts = fivePoints(obs, width: width, height: height) else { continue }
+            let contour = facePolygon(obs, width: width, height: height)
+
             let yawDeg: Double
             if let y = obs.yaw?.doubleValue {
                 yawDeg = y * 180.0 / .pi
@@ -73,19 +77,53 @@ final class FaceDetector {
                 let relNose = Double((pts[2].y - eyeY) / faceH)
                 pitchDeg = (0.50 - relNose) * 70.0
             }
-            out.append(DetectedFace(box: box, points: pts, score: obs.confidence, yawDeg: yawDeg, pitchDeg: pitchDeg))
+            out.append(DetectedFace(box: box, points: pts, contourPoints: contour, score: obs.confidence, yawDeg: yawDeg, pitchDeg: pitchDeg))
         }
         return out.sorted { $0.area > $1.area }
+    }
+
+    private static func toPixel(_ p: CGPoint, box b: CGRect, width: Int, height: Int) -> CGPoint {
+        let nx = b.minX + p.x * b.width
+        let ny = b.minY + p.y * b.height
+        return CGPoint(x: nx * CGFloat(width), y: (1 - ny) * CGFloat(height))
+    }
+
+    /// Builds a closed polygon from Vision's faceContour + extrapolated forehead above eyebrows.
+    private static func facePolygon(_ obs: VNFaceObservation, width: Int, height: Int) -> [CGPoint] {
+        guard let lm = obs.landmarks, let contour = lm.faceContour, contour.pointCount >= 5 else {
+            return []
+        }
+        let b = obs.boundingBox
+        var poly = contour.normalizedPoints.map { toPixel($0, box: b, width: width, height: height) }
+
+        // Add upper forehead points above eyebrows so forehead is included cleanly
+        var browPts: [CGPoint] = []
+        if let rb = lm.rightEyebrow, rb.pointCount > 0 {
+            browPts.append(contentsOf: rb.normalizedPoints.reversed().map { toPixel($0, box: b, width: width, height: height) })
+        }
+        if let lb = lm.leftEyebrow, lb.pointCount > 0 {
+            browPts.append(contentsOf: lb.normalizedPoints.reversed().map { toPixel($0, box: b, width: width, height: height) })
+        }
+        if !browPts.isEmpty {
+            let faceH = b.height * CGFloat(height)
+            let lift = faceH * 0.16
+            // Order forehead points from last contour point back toward first contour point
+            let startX = poly.last?.x ?? 0
+            let endX = poly.first?.x ?? 0
+            let sortedBrows = browPts.sorted { startX > endX ? $0.x > $1.x : $0.x < $1.x }
+            for bp in sortedBrows {
+                poly.append(CGPoint(x: bp.x, y: bp.y - lift))
+            }
+        }
+        return poly
     }
 
     private static func fivePoints(_ obs: VNFaceObservation, width: Int, height: Int) -> [CGPoint]? {
         guard let lm = obs.landmarks else { return nil }
         let b = obs.boundingBox
 
-        func toPixel(_ p: CGPoint) -> CGPoint {
-            let nx = b.minX + p.x * b.width
-            let ny = b.minY + p.y * b.height
-            return CGPoint(x: nx * CGFloat(width), y: (1 - ny) * CGFloat(height))
+        func px(_ p: CGPoint) -> CGPoint {
+            toPixel(p, box: b, width: width, height: height)
         }
 
         func centroid(_ region: VNFaceLandmarkRegion2D?) -> CGPoint? {
@@ -94,26 +132,38 @@ final class FaceDetector {
             var sx: CGFloat = 0, sy: CGFloat = 0
             for p in pts { sx += p.x; sy += p.y }
             let n = CGFloat(pts.count)
-            return toPixel(CGPoint(x: sx / n, y: sy / n))
+            return px(CGPoint(x: sx / n, y: sy / n))
         }
 
         guard let eyeL = centroid(lm.leftPupil) ?? centroid(lm.leftEye),
               let eyeR = centroid(lm.rightPupil) ?? centroid(lm.rightEye),
               let nose = centroid(lm.nose) else { return nil }
 
-        // Mouth corners from the outer lips region.
         guard let lips = lm.outerLips, lips.pointCount > 3 else { return nil }
-        var leftCorner = toPixel(lips.normalizedPoints[0])
+        var leftCorner = px(lips.normalizedPoints[0])
         var rightCorner = leftCorner
         for p in lips.normalizedPoints {
-            let q = toPixel(p)
+            let q = px(p)
             if q.x < leftCorner.x { leftCorner = q }
             if q.x > rightCorner.x { rightCorner = q }
         }
 
-        // Order by x so the template always matches (left = smaller x in the image).
         let (e1, e2) = eyeL.x <= eyeR.x ? (eyeL, eyeR) : (eyeR, eyeL)
         let (m1, m2) = leftCorner.x <= rightCorner.x ? (leftCorner, rightCorner) : (rightCorner, leftCorner)
+
+        // Geometric sanity guard: prevent collapsed/crossed landmarks from causing warped or distorted swaps
+        let eyeDist = hypot(e2.x - e1.x, e2.y - e1.y)
+        let mouthDist = hypot(m2.x - m1.x, m2.y - m1.y)
+        let eyeMidY = (e1.y + e2.y) * 0.5
+        let mouthMidY = (m1.y + m2.y) * 0.5
+        let boxW = b.width * CGFloat(width)
+        guard eyeDist >= max(6.0, boxW * 0.14),
+              mouthDist >= max(4.0, eyeDist * 0.25),
+              mouthMidY > eyeMidY + eyeDist * 0.30,
+              nose.y > eyeMidY - eyeDist * 0.15,
+              nose.y < mouthMidY + eyeDist * 0.15 else {
+            return nil
+        }
 
         return [e1, e2, nose, m1, m2]
     }

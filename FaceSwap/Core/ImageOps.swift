@@ -72,9 +72,91 @@ enum ImageOps {
         }
     }
 
-    // MARK: - Mask
+    // MARK: - Catmull-Rom Bicubic Upscaling (128 -> 256 dense grid)
 
-    /// Soft elliptical face mask in the aligned 128 space.
+    @inline(__always)
+    private static func cubicWeight(_ t: Float) -> Float {
+        let a = abs(t)
+        if a <= 1.0 {
+            return (1.5 * a - 2.5) * a * a + 1.0
+        } else if a < 2.0 {
+            return ((-0.5 * a + 2.5) * a - 4.0) * a + 2.0
+        }
+        return 0.0
+    }
+
+    static func upscaleBicubic(src: [Float], fromSize sSize: Int, toSize dSize: Int, out: inout [Float]) {
+        let sPlane = sSize * sSize
+        let dPlane = dSize * dSize
+        guard src.count == sPlane * 3 else { return }
+        if out.count != dPlane * 3 { out = [Float](repeating: 0, count: dPlane * 3) }
+        if sSize == dSize {
+            out = src
+            return
+        }
+
+        let scale = Float(sSize) / Float(dSize)
+        var xIdx = [Int](repeating: 0, count: dSize * 4)
+        var xWts = [Float](repeating: 0, count: dSize * 4)
+        for x in 0..<dSize {
+            let sx = (Float(x) + 0.5) * scale - 0.5
+            let ix = Int(floor(sx))
+            let fx = sx - Float(ix)
+            var sum: Float = 0
+            for k in -1...2 {
+                let cx = min(max(ix + k, 0), sSize - 1)
+                let w = cubicWeight(Float(k) - fx)
+                xIdx[x * 4 + (k + 1)] = cx
+                xWts[x * 4 + (k + 1)] = w
+                sum += w
+            }
+            if abs(sum) > 1e-6 {
+                for j in 0..<4 { xWts[x * 4 + j] /= sum }
+            }
+        }
+
+        for c in 0..<3 {
+            let sOff = c * sPlane
+            let dOff = c * dPlane
+            for y in 0..<dSize {
+                let sy = (Float(y) + 0.5) * scale - 0.5
+                let iy = Int(floor(sy))
+                let fy = sy - Float(iy)
+                var yIdx = (0, 0, 0, 0)
+                var yWt = (Float(0), Float(0), Float(0), Float(0))
+                let cy0 = min(max(iy - 1, 0), sSize - 1)
+                let cy1 = min(max(iy, 0), sSize - 1)
+                let cy2 = min(max(iy + 1, 0), sSize - 1)
+                let cy3 = min(max(iy + 2, 0), sSize - 1)
+                yIdx = (cy0 * sSize + sOff, cy1 * sSize + sOff, cy2 * sSize + sOff, cy3 * sSize + sOff)
+                let wy0 = cubicWeight(-1.0 - fy)
+                let wy1 = cubicWeight(0.0 - fy)
+                let wy2 = cubicWeight(1.0 - fy)
+                let wy3 = cubicWeight(2.0 - fy)
+                let wSum = max(wy0 + wy1 + wy2 + wy3, 1e-6)
+                yWt = (wy0 / wSum, wy1 / wSum, wy2 / wSum, wy3 / wSum)
+
+                let dstRow = dOff + y * dSize
+                for x in 0..<dSize {
+                    let b = x * 4
+                    let ix0 = xIdx[b], ix1 = xIdx[b + 1], ix2 = xIdx[b + 2], ix3 = xIdx[b + 3]
+                    let wx0 = xWts[b], wx1 = xWts[b + 1], wx2 = xWts[b + 2], wx3 = xWts[b + 3]
+
+                    let r0 = src[yIdx.0 + ix0] * wx0 + src[yIdx.0 + ix1] * wx1 + src[yIdx.0 + ix2] * wx2 + src[yIdx.0 + ix3] * wx3
+                    let r1 = src[yIdx.1 + ix0] * wx0 + src[yIdx.1 + ix1] * wx1 + src[yIdx.1 + ix2] * wx2 + src[yIdx.1 + ix3] * wx3
+                    let r2 = src[yIdx.2 + ix0] * wx0 + src[yIdx.2 + ix1] * wx1 + src[yIdx.2 + ix2] * wx2 + src[yIdx.2 + ix3] * wx3
+                    let r3 = src[yIdx.3 + ix0] * wx0 + src[yIdx.3 + ix1] * wx1 + src[yIdx.3 + ix2] * wx2 + src[yIdx.3 + ix3] * wx3
+
+                    let v = r0 * yWt.0 + r1 * yWt.1 + r2 * yWt.2 + r3 * yWt.3
+                    out[dstRow + x] = min(max(v, 0.0), 1.0)
+                }
+            }
+        }
+    }
+
+    // MARK: - Masks (Elliptical + Dense 76-point Vision Contour)
+
+    /// Soft elliptical face mask in the aligned face space.
     static func faceMask(size: Int) -> [Float] {
         var mask = [Float](repeating: 0, count: size * size)
         let s = Double(size) / 128.0
@@ -104,10 +186,132 @@ enum ImageOps {
         return mask
     }
 
+    /// Rasterizes the exact Vision facial contour polygon (jawline + cheeks + forehead) into aligned face space
+    /// and combines it smoothly with the base elliptical mask for zero cheek/jaw spillover at any angle.
+    static func denseFaceMask(size: Int,
+                              baseMask: [Float],
+                              contourInFrame: [CGPoint],
+                              frameToFace: Similarity) -> [Float] {
+        guard contourInFrame.count >= 6, baseMask.count == size * size else {
+            return baseMask
+        }
+
+        // Transform contour polygon into aligned face coordinates
+        var poly: [CGPoint] = []
+        poly.reserveCapacity(contourInFrame.count)
+        for p in contourInFrame {
+            let (fx, fy) = frameToFace.apply(Double(p.x), Double(p.y))
+            poly.append(CGPoint(x: fx, y: fy))
+        }
+
+        // Rasterize polygon into a grayscale bitmap via CoreGraphics (anti-aliased, ultra fast)
+        var raw = [UInt8](repeating: 0, count: size * size)
+        let cs = CGColorSpaceCreateDeviceGray()
+        guard let ctx = CGContext(data: &raw,
+                                  width: size,
+                                  height: size,
+                                  bitsPerComponent: 8,
+                                  bytesPerRow: size,
+                                  space: cs,
+                                  bitmapInfo: CGImageAlphaInfo.none.rawValue) else {
+            return baseMask
+        }
+        ctx.setFillColor(gray: 0.0, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: size, height: size))
+
+        // Flip Y so CGContext matches top-left origin of our pixel buffers
+        ctx.translateBy(x: 0, y: CGFloat(size))
+        ctx.scaleBy(x: 1, y: -1)
+        ctx.setFillColor(gray: 1.0, alpha: 1.0)
+        ctx.beginPath()
+        ctx.move(to: poly[0])
+        for i in 1..<poly.count {
+            ctx.addLine(to: poly[i])
+        }
+        ctx.closePath()
+        ctx.fillPath()
+
+        // Coverage guard: if heavy occlusion collapsed the Vision contour (< 20% area), fall back safely to baseMask
+        var litCount = 0
+        for v in raw where v > 127 { litCount += 1 }
+        if Double(litCount) / Double(size * size) < 0.20 {
+            return baseMask
+        }
+
+        // Fast separable box feather (radius scales with size: ~5px at 256)
+        let radius = max(3, size / 48)
+        var tmp = [Float](repeating: 0, count: size * size)
+        var out = [Float](repeating: 0, count: size * size)
+        let invW = 1.0 / Float(radius * 2 + 1)
+
+        // Horizontal pass
+        for y in 0..<size {
+            let row = y * size
+            var sum: Float = 0
+            for dx in -radius...radius {
+                let cx = min(max(dx, 0), size - 1)
+                sum += Float(raw[row + cx]) / 255.0
+            }
+            for x in 0..<size {
+                tmp[row + x] = sum * invW
+                let addX = min(x + radius + 1, size - 1)
+                let remX = max(x - radius, 0)
+                sum += (Float(raw[row + addX]) - Float(raw[row + remX])) / 255.0
+            }
+        }
+        // Vertical pass + multiply with baseMask
+        for x in 0..<size {
+            var sum: Float = 0
+            for dy in -radius...radius {
+                let cy = min(max(dy, 0), size - 1)
+                sum += tmp[cy * size + x]
+            }
+            for y in 0..<size {
+                let v = sum * invW
+                out[y * size + x] = min(baseMask[y * size + x], v)
+                let addY = min(y + radius + 1, size - 1)
+                let remY = max(y - radius, 0)
+                sum += tmp[addY * size + x] - tmp[remY * size + x]
+            }
+        }
+        return out
+    }
+
+    // MARK: - Anti-Noise Sanitize & Motion-Adaptive Temporal Stabilization
+
+    /// Removes any NaN/Inf outliers from CoreML output and clamps strictly to [0, 1].
+    static func sanitizePlanar(_ buf: inout [Float]) {
+        for i in 0..<buf.count {
+            let v = buf[i]
+            if !v.isFinite {
+                buf[i] = 0.0
+            } else if v < 0.0 {
+                buf[i] = 0.0
+            } else if v > 1.0 {
+                buf[i] = 1.0
+            }
+        }
+    }
+
+    /// Blends current face frame with previous frame ONLY on low-motion pixels (|diff| < 0.075)
+    /// to eliminate temporal flicker/noise without any ghosting on blinks or fast head turns.
+    static func temporalStabilize(current: inout [Float], previous: [Float], alpha: Float = 0.84) {
+        guard current.count == previous.count else { return }
+        let invA = 1.0 - alpha
+        for i in 0..<current.count {
+            let c = current[i]
+            let p = previous[i]
+            let diff = abs(c - p)
+            if diff < 0.075 {
+                let w = 1.0 - (diff / 0.075)
+                let blend = alpha + invA * (1.0 - w)
+                current[i] = c * blend + p * (1.0 - blend)
+            }
+        }
+    }
+
     // MARK: - Color transfer
 
-    /// Make `gen` (generated face) match the colour statistics of `orig` (the real pixels
-    /// underneath it), measured only inside the mask.
     static func matchColor(orig: [Float], gen: inout [Float], mask: [Float], size: Int) {
         let plane = size * size
         guard gen.count == plane * 3 else { return }
@@ -145,9 +349,6 @@ enum ImageOps {
 
     // MARK: - Paste back
 
-    /// Blend the swapped 128x128 face back into the frame.
-    /// `faceToFrame` maps a face-crop pixel -> frame pixel.
-    /// Mild unsharp mask in planar RGB [0...1] to restore crisp eye/lip edges after 128x128 inference.
     static func sharpenFace(_ face: inout [Float], size: Int, amount: Float = 0.28) {
         guard amount > 0.01, face.count == size * size * 3 else { return }
         let plane = size * size
@@ -177,7 +378,6 @@ enum ImageOps {
         let plane = size * size
         let inv = m.inverse()
 
-        // Bounding box in frame space (from the four corners of the face crop).
         var minX = Double.greatestFiniteMagnitude, minY = Double.greatestFiniteMagnitude
         var maxX = -Double.greatestFiniteMagnitude, maxY = -Double.greatestFiniteMagnitude
         let corners = [(0.0, 0.0), (Double(size), 0.0), (0.0, Double(size)), (Double(size), Double(size))]
@@ -196,18 +396,12 @@ enum ImageOps {
             let rowBase = fy * bpr
             for fx in x0...x1 {
                 let (ux, uy) = inv.apply(Double(fx), Double(fy))
-                let mx = Int(ux.rounded())
-                let my = Int(uy.rounded())
-                guard mx >= 0, my >= 0, mx < size, my < size else { continue }
-                let maskV = mask[my * size + mx]
-                if maskV <= 0.004 { continue }
-
                 let gx = ux - 0.5
                 let gy = uy - 0.5
                 let gx0 = Int(floor(gx)), gy0 = Int(floor(gy))
-                let ax = gx - Double(gx0), ay = gy - Double(gy0)
                 let gx1 = gx0 + 1, gy1 = gy0 + 1
                 guard gx0 >= 0, gy0 >= 0, gx1 < size, gy1 < size else { continue }
+                let ax = gx - Double(gx0), ay = gy - Double(gy0)
 
                 let i00 = gy0 * size + gx0
                 let i10 = gy0 * size + gx1
@@ -218,7 +412,11 @@ enum ImageOps {
                 let w01 = (1 - ax) * ay
                 let w11 = ax * ay
 
-                let a = min(max(Double(maskV) * strength, 0.0), 1.0)
+                // Bilinear sample of the dense visibility+contour mask for silky-smooth edges around glasses/masks
+                let maskV = Double(mask[i00]) * w00 + Double(mask[i10]) * w10 + Double(mask[i01]) * w01 + Double(mask[i11]) * w11
+                if maskV <= 0.004 { continue }
+
+                let a = min(max(maskV * strength, 0.0), 1.0)
                 let p = rowBase + fx * 4
 
                 for c in 0..<3 {
