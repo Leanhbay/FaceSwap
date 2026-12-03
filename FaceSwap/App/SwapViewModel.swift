@@ -159,7 +159,7 @@ final class SwapViewModel: ObservableObject {
                 }
 
                 let maxAllowedDuration = 300.0 // Tối đa 5 phút (300 giây)
-                let adaptiveSamples = min(36, max(16, Int(min(dur, maxAllowedDuration) / 8.0)))
+                let adaptiveSamples = min(45, max(20, Int(min(dur, maxAllowedDuration) / 6.0)))
                 let faces = try await FaceScanner().scan(url: url, maxFaces: 8, sampleCount: adaptiveSamples)
                 await MainActor.run {
                     self.videoDuration = dur
@@ -286,41 +286,40 @@ final class SwapViewModel: ObservableObject {
         let recognizer = try ArcFace(url: recognizerURL)
         let sz = ArcFace.inputSize
         let plane = sz * sz
+        // 4-Pass Deep Per-Part Multi-Scale Scanning:
+        // Pass 1: Standard full-face alignment | Pass 2: 1.06x organ-core zoom (eyes/brows/nose/lips)
+        // Pass 3: 0.94x contour/jaw context   | Pass 4: Horizontal-flip symmetry TTA
         var crop1 = [Float](repeating: 0, count: plane * 3)
         var crop2 = [Float](repeating: 0, count: plane * 3)
+        var crop3 = [Float](repeating: 0, count: plane * 3)
 
-        // Pass 2 micro-zoom template (1.05x around face center for crisp eye/nose/lip identity focus)
         let cx = Double(sz) * 0.5, cy = Double(sz) * 0.5
-        let zoomTemplate = FaceAlign.template(size: sz).map { p in
-            CGPoint(x: cx + (Double(p.x) - cx) * 1.05, y: cy + (Double(p.y) - cy) * 1.05)
-        }
-        let toFaceZoom = FaceAlign.similarity(from: face.points, to: zoomTemplate) ?? toFace
+        let baseTpl = FaceAlign.template(size: sz)
+        let zoomInTpl = baseTpl.map { CGPoint(x: cx + (Double($0.x) - cx) * 1.06, y: cy + (Double($0.y) - cy) * 1.06) }
+        let zoomOutTpl = baseTpl.map { CGPoint(x: cx + (Double($0.x) - cx) * 0.94, y: cy + (Double($0.y) - cy) * 0.94) }
+        let toFaceIn = FaceAlign.similarity(from: face.points, to: zoomInTpl) ?? toFace
+        let toFaceOut = FaceAlign.similarity(from: face.points, to: zoomOutTpl) ?? toFace
 
         CVPixelBufferLockBaseAddress(buffer, .readOnly)
         if let base = CVPixelBufferGetBaseAddress(buffer) {
             let bpr = CVPixelBufferGetBytesPerRow(buffer)
             let ptr = base.bindMemory(to: UInt8.self, capacity: bpr * cg.height)
-            ImageOps.warpToFace(base: UnsafePointer(ptr),
-                                srcWidth: cg.width, srcHeight: cg.height, srcBPR: bpr,
-                                dstToSrc: toFace.inverse(),
-                                size: sz,
-                                out: &crop1)
-            ImageOps.warpToFace(base: UnsafePointer(ptr),
-                                srcWidth: cg.width, srcHeight: cg.height, srcBPR: bpr,
-                                dstToSrc: toFaceZoom.inverse(),
-                                size: sz,
-                                out: &crop2)
+            ImageOps.warpToFace(base: UnsafePointer(ptr), srcWidth: cg.width, srcHeight: cg.height, srcBPR: bpr,
+                                dstToSrc: toFace.inverse(), size: sz, out: &crop1)
+            ImageOps.warpToFace(base: UnsafePointer(ptr), srcWidth: cg.width, srcHeight: cg.height, srcBPR: bpr,
+                                dstToSrc: toFaceIn.inverse(), size: sz, out: &crop2)
+            ImageOps.warpToFace(base: UnsafePointer(ptr), srcWidth: cg.width, srcHeight: cg.height, srcBPR: bpr,
+                                dstToSrc: toFaceOut.inverse(), size: sz, out: &crop3)
             CVPixelBufferUnlockBaseAddress(buffer, .readOnly)
         } else {
             CVPixelBufferUnlockBaseAddress(buffer, .readOnly)
             throw ModelError.badIO("lock source pixel buffer")
         }
 
-        // De-lighting: gently remove uneven one-sided shadows on source photo for lighting-invariant identity
         ImageOps.delightFaceCrop(&crop1, size: sz, strength: 0.35)
         ImageOps.delightFaceCrop(&crop2, size: sz, strength: 0.35)
+        ImageOps.delightFaceCrop(&crop3, size: sz, strength: 0.35)
 
-        // Pass 3 horizontal-flip TTA crop (InsightFace standard for angle-invariant identity stability)
         var cropFlip = [Float](repeating: 0, count: plane * 3)
         for c in 0..<3 {
             let off = c * plane
@@ -334,11 +333,12 @@ final class SwapViewModel: ObservableObject {
 
         let e1 = try recognizer.embedding(planarRGB: crop1)
         let e2 = (try? recognizer.embedding(planarRGB: crop2)) ?? e1
-        let e3 = (try? recognizer.embedding(planarRGB: cropFlip)) ?? e1
+        let e3 = (try? recognizer.embedding(planarRGB: crop3)) ?? e1
+        let e4 = (try? recognizer.embedding(planarRGB: cropFlip)) ?? e1
         var emb = [Float](repeating: 0, count: e1.count)
         var normSq: Float = 0
         for i in 0..<e1.count {
-            let v = e1[i] * 0.50 + e2[i] * 0.30 + e3[i] * 0.20
+            let v = e1[i] * 0.42 + e2[i] * 0.24 + e3[i] * 0.16 + e4[i] * 0.18
             emb[i] = v
             normSq += v * v
         }
