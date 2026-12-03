@@ -308,7 +308,7 @@ struct RootView: View {
     // MARK: - Section 4: Quick Tuning Sliders
 
     private var stepQuickTuning: some View {
-        card(index: "4", title: "Tinh chỉnh siêu nét (Metal GPU)", subtitle: vm.hasEnhancer ? "GFPGAN 512x512 • Chống vật cản GPU" : "Quét pixel 256x256 • Chống vật cản • CIE LAB") {
+        card(index: "4", title: "Tinh chỉnh siêu nét (Metal GPU)", subtitle: vm.hasEnhancer ? "GFPGAN 512x512 • Ghép từng bộ phận GPU" : "Ghép từng bộ phận • Rãnh cười L* • Chống vật cản") {
             VStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 3) {
                     HStack {
@@ -333,6 +333,8 @@ struct RootView: View {
                 Toggle("Cân màu da CIE LAB theo ánh sáng video", isOn: $vm.options.colorMatch)
                     .font(.caption)
                 Toggle("Tự quét vật cản (kính, khẩu trang, khăn, tay)", isOn: $vm.options.occlusionShield)
+                    .font(.caption)
+                Toggle("Giữ rãnh cười & vi biểu cảm gốc (L* Relief)", isOn: $vm.options.expressionRelief)
                     .font(.caption)
                 Toggle("Bảo vệ tóc mái & tóc che hai bên mặt", isOn: $vm.options.hairProtection)
                     .font(.caption)
