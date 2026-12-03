@@ -194,24 +194,42 @@ final class FaceSwapper {
         var raw = MLUtil.readFloats(arr)
         guard raw.count >= plane * 3 else { throw ModelError.badIO("swapper output size") }
 
-        // Output may be [0,1] or [-1,1] depending on how the graph was exported.
-        // Probe the actual range and normalise accordingly.
-        var maxV: Float = -1e9
-        var minV: Float = 1e9
-        for i in 0..<(plane * 3) {
+        // Check output layout (convert NHWC -> NCHW if CoreML exported NHWC)
+        let outShape = arr.shape.map { $0.intValue }
+        if outShape.count == 4 && outShape[3] == 3 && outShape[1] == size {
+            var nchwOut = [Float](repeating: 0, count: plane * 3)
+            for i in 0..<plane {
+                nchwOut[i]             = raw[i * 3 + 0]
+                nchwOut[plane + i]     = raw[i * 3 + 1]
+                nchwOut[plane * 2 + i] = raw[i * 3 + 2]
+            }
+            raw = nchwOut
+        }
+
+        // Robust range detection using mean & negative fraction (prevents a single outlier pixel from
+        // triggering [-1,1] or /255 rescaling and causing random gray/black flash frames!)
+        let count = plane * 3
+        var sumV: Double = 0
+        var negCount = 0
+        var highCount = 0
+        for i in 0..<count {
             let v = raw[i]
-            if v > maxV { maxV = v }
-            if v < minV { minV = v }
+            if !v.isFinite { raw[i] = 0; continue }
+            sumV += Double(v)
+            if v < -0.15 { negCount += 1 }
+            if v > 2.5 { highCount += 1 }
         }
-        if minV < -0.2 {
-            // assume [-1, 1]
-            for i in 0..<(plane * 3) { raw[i] = (raw[i] + 1) * 0.5 }
-        } else if maxV > 1.6 {
-            // assume [0, 255]
-            for i in 0..<(plane * 3) { raw[i] = raw[i] / 255.0 }
+        let meanV = sumV / Double(count)
+        let negFrac = Double(negCount) / Double(count)
+        let highFrac = Double(highCount) / Double(count)
+
+        if highFrac > 0.15 || meanV > 4.0 {
+            for i in 0..<count { raw[i] = raw[i] / 255.0 }
+        } else if negFrac > 0.12 && meanV < 0.25 {
+            for i in 0..<count { raw[i] = (raw[i] + 1.0) * 0.5 }
         }
-        for i in 0..<(plane * 3) {
-            raw[i] = min(max(raw[i], 0), 1)
+        for i in 0..<count {
+            raw[i] = min(max(raw[i], 0.0), 1.0)
         }
         return raw
     }

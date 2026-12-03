@@ -548,6 +548,22 @@ final class VideoPipeline {
                                                         out: &origBufDense)
                                     var cleanSwap = swapped128
                                     ImageOps.sanitizePlanar(&cleanSwap)
+                                    // Corrupt-frame luminance sanity guard: if CoreML produced an anomalous black/white flash, hold previous clean frame
+                                    var sMean: Float = 0
+                                    let sampleStep = 17
+                                    var sCnt: Float = 0
+                                    for si in stride(from: 0, to: cleanSwap.count, by: sampleStep) {
+                                        sMean += cleanSwap[si]; sCnt += 1
+                                    }
+                                    sMean /= max(sCnt, 1)
+                                    if (sMean < 0.025 || sMean > 0.975), let prev = prevFaceCache[m.targetIndex], prev.count == faceBufDense.count {
+                                        faceBufDense = prev
+                                        ImageOps.pasteBack(frame: ptr, width: outW, height: outH, bpr: bpr,
+                                                           faceToFrame: toFaceDense.inverse(),
+                                                           face: faceBufDense, size: denseSize, mask: visMaskDense,
+                                                           strength: options.blendStrength)
+                                        continue
+                                    }
                                     ImageOps.upscaleBicubic(src: cleanSwap,
                                                             fromSize: faceSize,
                                                             toSize: denseSize,
