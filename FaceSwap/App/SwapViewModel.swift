@@ -44,6 +44,7 @@ struct SourceSlotState {
     var embedding: [Float]?
     var detectedYaw: Double = 0
     var detectedPitch: Double = 0
+    var geometry: FaceGeometryMetrics = .neutral
     var statusText: String = ""
     var isValid: Bool = false
 }
@@ -159,7 +160,7 @@ final class SwapViewModel: ObservableObject {
                 }
 
                 let maxAllowedDuration = 300.0 // Tối đa 5 phút (300 giây)
-                let adaptiveSamples = min(45, max(20, Int(min(dur, maxAllowedDuration) / 6.0)))
+                let adaptiveSamples = min(60, max(24, Int(min(dur, maxAllowedDuration) / 5.0)))
                 let faces = try await FaceScanner().scan(url: url, maxFaces: 8, sampleCount: adaptiveSamples)
                 await MainActor.run {
                     self.videoDuration = dur
@@ -192,7 +193,7 @@ final class SwapViewModel: ObservableObject {
         Task { [weak self] in
             guard let self = self else { return }
             do {
-                let (emb, thumb, yaw, pitch) = try await SwapViewModel.extractSource(from: image)
+                let (emb, thumb, yaw, pitch, geom) = try await SwapViewModel.extractSource(from: image)
                 let yawErr = abs(yaw - slot.targetYaw)
                 let pitchErr = abs(pitch - slot.targetPitch)
                 let angleNote = (slot == .front && yawErr > 22)
@@ -205,6 +206,7 @@ final class SwapViewModel: ObservableObject {
                         embedding: emb,
                         detectedYaw: yaw,
                         detectedPitch: pitch,
+                        geometry: geom,
                         statusText: angleNote,
                         isValid: true
                     )
@@ -232,19 +234,20 @@ final class SwapViewModel: ObservableObject {
         Task { [weak self] in
             guard let self = self else { return }
             do {
-                let (emb, thumb, yaw, pitch) = try await SwapViewModel.extractSource(from: image)
+                let (emb, thumb, yaw, pitch, geom) = try await SwapViewModel.extractSource(from: image)
                 await MainActor.run {
                     self.customSources[targetID] = SourceSlotState(
                         thumb: thumb,
                         embedding: emb,
                         detectedYaw: yaw,
                         detectedPitch: pitch,
+                        geometry: geom,
                         statusText: "Ảnh riêng",
                         isValid: true
                     )
                     self.selectedIDs.insert(targetID)
                     self.hint = "Đã gắn & lưu khuôn mặt riêng ✔"
-                    LocalVaultStore.shared.saveSingleFace(name: "", thumb: thumb, embedding: emb, yaw: yaw, pitch: pitch)
+                    LocalVaultStore.shared.saveSingleFace(name: "", thumb: thumb, embedding: emb, yaw: yaw, pitch: pitch, geometry: geom)
                     self.savedFaces = LocalVaultStore.shared.loadFaces()
                 }
             } catch {
@@ -269,7 +272,7 @@ final class SwapViewModel: ObservableObject {
         }.cgImage
     }
 
-    static func extractSource(from image: UIImage) async throws -> ([Float], UIImage, Double, Double) {
+    static func extractSource(from image: UIImage) async throws -> ([Float], UIImage, Double, Double, FaceGeometryMetrics) {
         guard let cg = normalizedUpCGImage(from: image) else { throw ModelError.badIO("source image") }
         guard let recognizerURL = FaceModels.recognizer else { throw ModelError.missing("w600k_r50") }
 
@@ -286,30 +289,35 @@ final class SwapViewModel: ObservableObject {
         let recognizer = try ArcFace(url: recognizerURL)
         let sz = ArcFace.inputSize
         let plane = sz * sz
-        // 4-Pass Deep Per-Part Multi-Scale Scanning:
-        // Pass 1: Standard full-face alignment | Pass 2: 1.06x organ-core zoom (eyes/brows/nose/lips)
-        // Pass 3: 0.94x contour/jaw context   | Pass 4: Horizontal-flip symmetry TTA
+        // 6-Pass Ultra-Dense Per-Part Source Scanning:
+        // 1: Full aligned | 2: 1.07x organ core | 3: 0.93x jaw/contour | 4: Upper eyes/brows shift | 5: Lower nose/lips shift | 6: Flip TTA
         var crop1 = [Float](repeating: 0, count: plane * 3)
         var crop2 = [Float](repeating: 0, count: plane * 3)
         var crop3 = [Float](repeating: 0, count: plane * 3)
+        var crop4 = [Float](repeating: 0, count: plane * 3)
+        var crop5 = [Float](repeating: 0, count: plane * 3)
 
         let cx = Double(sz) * 0.5, cy = Double(sz) * 0.5
         let baseTpl = FaceAlign.template(size: sz)
-        let zoomInTpl = baseTpl.map { CGPoint(x: cx + (Double($0.x) - cx) * 1.06, y: cy + (Double($0.y) - cy) * 1.06) }
-        let zoomOutTpl = baseTpl.map { CGPoint(x: cx + (Double($0.x) - cx) * 0.94, y: cy + (Double($0.y) - cy) * 0.94) }
+        let zoomInTpl = baseTpl.map { CGPoint(x: cx + (Double($0.x) - cx) * 1.07, y: cy + (Double($0.y) - cy) * 1.07) }
+        let zoomOutTpl = baseTpl.map { CGPoint(x: cx + (Double($0.x) - cx) * 0.93, y: cy + (Double($0.y) - cy) * 0.93) }
+        let upperTpl = baseTpl.map { CGPoint(x: $0.x, y: $0.y + CGFloat(Double(sz) * 0.018)) }
+        let lowerTpl = baseTpl.map { CGPoint(x: $0.x, y: $0.y - CGFloat(Double(sz) * 0.018)) }
+
         let toFaceIn = FaceAlign.similarity(from: face.points, to: zoomInTpl) ?? toFace
         let toFaceOut = FaceAlign.similarity(from: face.points, to: zoomOutTpl) ?? toFace
+        let toFaceUp = FaceAlign.similarity(from: face.points, to: upperTpl) ?? toFace
+        let toFaceLo = FaceAlign.similarity(from: face.points, to: lowerTpl) ?? toFace
 
         CVPixelBufferLockBaseAddress(buffer, .readOnly)
         if let base = CVPixelBufferGetBaseAddress(buffer) {
             let bpr = CVPixelBufferGetBytesPerRow(buffer)
             let ptr = base.bindMemory(to: UInt8.self, capacity: bpr * cg.height)
-            ImageOps.warpToFace(base: UnsafePointer(ptr), srcWidth: cg.width, srcHeight: cg.height, srcBPR: bpr,
-                                dstToSrc: toFace.inverse(), size: sz, out: &crop1)
-            ImageOps.warpToFace(base: UnsafePointer(ptr), srcWidth: cg.width, srcHeight: cg.height, srcBPR: bpr,
-                                dstToSrc: toFaceIn.inverse(), size: sz, out: &crop2)
-            ImageOps.warpToFace(base: UnsafePointer(ptr), srcWidth: cg.width, srcHeight: cg.height, srcBPR: bpr,
-                                dstToSrc: toFaceOut.inverse(), size: sz, out: &crop3)
+            ImageOps.warpToFace(base: UnsafePointer(ptr), srcWidth: cg.width, srcHeight: cg.height, srcBPR: bpr, dstToSrc: toFace.inverse(), size: sz, out: &crop1)
+            ImageOps.warpToFace(base: UnsafePointer(ptr), srcWidth: cg.width, srcHeight: cg.height, srcBPR: bpr, dstToSrc: toFaceIn.inverse(), size: sz, out: &crop2)
+            ImageOps.warpToFace(base: UnsafePointer(ptr), srcWidth: cg.width, srcHeight: cg.height, srcBPR: bpr, dstToSrc: toFaceOut.inverse(), size: sz, out: &crop3)
+            ImageOps.warpToFace(base: UnsafePointer(ptr), srcWidth: cg.width, srcHeight: cg.height, srcBPR: bpr, dstToSrc: toFaceUp.inverse(), size: sz, out: &crop4)
+            ImageOps.warpToFace(base: UnsafePointer(ptr), srcWidth: cg.width, srcHeight: cg.height, srcBPR: bpr, dstToSrc: toFaceLo.inverse(), size: sz, out: &crop5)
             CVPixelBufferUnlockBaseAddress(buffer, .readOnly)
         } else {
             CVPixelBufferUnlockBaseAddress(buffer, .readOnly)
@@ -319,33 +327,35 @@ final class SwapViewModel: ObservableObject {
         ImageOps.delightFaceCrop(&crop1, size: sz, strength: 0.35)
         ImageOps.delightFaceCrop(&crop2, size: sz, strength: 0.35)
         ImageOps.delightFaceCrop(&crop3, size: sz, strength: 0.35)
+        ImageOps.delightFaceCrop(&crop4, size: sz, strength: 0.35)
+        ImageOps.delightFaceCrop(&crop5, size: sz, strength: 0.35)
 
         var cropFlip = [Float](repeating: 0, count: plane * 3)
         for c in 0..<3 {
             let off = c * plane
             for y in 0..<sz {
                 let row = off + y * sz
-                for x in 0..<sz {
-                    cropFlip[row + (sz - 1 - x)] = crop1[row + x]
-                }
+                for x in 0..<sz { cropFlip[row + (sz - 1 - x)] = crop1[row + x] }
             }
         }
 
         let e1 = try recognizer.embedding(planarRGB: crop1)
         let e2 = (try? recognizer.embedding(planarRGB: crop2)) ?? e1
         let e3 = (try? recognizer.embedding(planarRGB: crop3)) ?? e1
-        let e4 = (try? recognizer.embedding(planarRGB: cropFlip)) ?? e1
+        let e4 = (try? recognizer.embedding(planarRGB: crop4)) ?? e1
+        let e5 = (try? recognizer.embedding(planarRGB: crop5)) ?? e1
+        let e6 = (try? recognizer.embedding(planarRGB: cropFlip)) ?? e1
         var emb = [Float](repeating: 0, count: e1.count)
         var normSq: Float = 0
         for i in 0..<e1.count {
-            let v = e1[i] * 0.42 + e2[i] * 0.24 + e3[i] * 0.16 + e4[i] * 0.18
+            let v = e1[i] * 0.34 + e2[i] * 0.18 + e3[i] * 0.12 + e4[i] * 0.10 + e5[i] * 0.10 + e6[i] * 0.16
             emb[i] = v
             normSq += v * v
         }
         let invNorm = normSq > 1e-12 ? 1.0 / sqrt(normSq) : 1.0
         for i in 0..<emb.count { emb[i] *= invNorm }
         let thumb = FrameImage.thumbnail(from: buffer, face: face.box, size: 220) ?? image
-        return (emb, thumb, face.yawDeg, face.pitchDeg)
+        return (emb, thumb, face.yawDeg, face.pitchDeg, face.geometry)
     }
 
     // MARK: - Vault (Saved Faces & Saved Videos)
@@ -359,6 +369,7 @@ final class SwapViewModel: ObservableObject {
                     embedding: angle.embedding,
                     detectedYaw: angle.yawDeg,
                     detectedPitch: angle.pitchDeg,
+                    geometry: FaceGeometryMetrics(jawWidthRatio: angle.jawWidthRatio ?? 2.25, faceLengthRatio: angle.faceLengthRatio ?? 1.85),
                     statusText: "Đã lưu",
                     isValid: true
                 )
@@ -377,6 +388,7 @@ final class SwapViewModel: ObservableObject {
             embedding: primary.embedding,
             detectedYaw: primary.yawDeg,
             detectedPitch: primary.pitchDeg,
+            geometry: FaceGeometryMetrics(jawWidthRatio: primary.jawWidthRatio ?? 2.25, faceLengthRatio: primary.faceLengthRatio ?? 1.85),
             statusText: profile.name,
             isValid: true
         )
@@ -423,7 +435,7 @@ final class SwapViewModel: ObservableObject {
         var defaultPoseRefs: [PoseReferenceFace] = []
         for slot in SourceAngleSlot.allCases {
             if let st = slots[slot], st.isValid, let emb = st.embedding {
-                defaultPoseRefs.append(PoseReferenceFace(yawDeg: st.detectedYaw, pitchDeg: st.detectedPitch, embedding: emb))
+                defaultPoseRefs.append(PoseReferenceFace(yawDeg: st.detectedYaw, pitchDeg: st.detectedPitch, embedding: emb, geometry: st.geometry))
             }
         }
 
@@ -451,7 +463,7 @@ final class SwapViewModel: ObservableObject {
                 let targets: [FaceTarget] = chosen.compactMap { cand in
                     let poses: [PoseReferenceFace]
                     if let cst = customMap[cand.id], cst.isValid, let emb = cst.embedding {
-                        poses = [PoseReferenceFace(yawDeg: cst.detectedYaw, pitchDeg: cst.detectedPitch, embedding: emb)]
+                        poses = [PoseReferenceFace(yawDeg: cst.detectedYaw, pitchDeg: cst.detectedPitch, embedding: emb, geometry: cst.geometry)]
                     } else {
                         poses = defaultPoseRefs
                     }
