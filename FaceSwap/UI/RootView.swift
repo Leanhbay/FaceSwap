@@ -518,6 +518,8 @@ struct RootView: View {
                     glassToggle("Vật cản", icon: .shield, isOn: $vm.options.occlusionShield)
                     glassToggle("Rãnh cười", icon: .smile, isOn: $vm.options.expressionRelief)
                     glassToggle("3D VFX", icon: .spark, isOn: $vm.options.vfxRealism)
+                    glassToggle("Tự tỷ lệ", icon: .tune, isOn: $vm.options.autoProportionMatch)
+                    glassToggle("Siêu giống", icon: .faces, isOn: $vm.options.highIdentityBoost)
                     glassToggle("Giữ tóc", icon: .hair, isOn: $vm.options.hairProtection)
                     glassToggle("Chạy nền", icon: .background, isOn: $vm.backgroundEnabled)
                 }
