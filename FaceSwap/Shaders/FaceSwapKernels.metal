@@ -13,6 +13,10 @@ struct FacePostParams {
     float smileIntensity;
     float mouthOpenRatio;
     float eyeOpenRatio;
+    float browLift;
+    float motionBlurX;
+    float motionBlurY;
+    float vfxRealismEnabled;
     float _pad0;
     float3 origLabMean;
     float3 origLabStd;
@@ -344,9 +348,13 @@ kernel void facePostProcessKernel(
                 float eyeCreaseW  = max(1.0f - smoothstep(0.40f, 1.05f, dEyeCreaseL),
                                         1.0f - smoothstep(0.40f, 1.05f, dEyeCreaseR));
 
+                // Forehead dynamic wrinkle band (triggered by eyebrow lift / frown)
+                float dForehead = length(float2((uv.x - 0.500f) / 0.240f, (uv.y - 0.220f) / 0.075f));
+                float foreheadW = (1.0f - smoothstep(0.45f, 1.05f, dForehead)) * (0.25f + 0.75f * clamp(p.browLift, 0.0f, 1.0f));
+
                 float smileBoost = 0.35f + 0.65f * clamp(p.smileIntensity, 0.0f, 1.0f);
                 float squintBoost = max(p.smileIntensity, 1.0f - clamp(p.eyeOpenRatio, 0.0f, 1.0f));
-                float exprZoneW = clamp(max(nasoW * smileBoost, eyeCreaseW * (0.28f + 0.55f * squintBoost)), 0.0f, 1.0f);
+                float exprZoneW = clamp(max(max(nasoW * smileBoost, eyeCreaseW * (0.28f + 0.55f * squintBoost)), foreheadW * 0.65f), 0.0f, 1.0f);
 
                 if (exprZoneW > 0.01f) {
                     float origL = rgbToLab(orig).x;
@@ -357,8 +365,58 @@ kernel void facePostProcessKernel(
                     matchedLab.x = clamp(matchedLab.x + reliefDelta * (0.58f * exprZoneW * m), 4.0f, 97.0f);
                 }
             }
+            // 2c. 3D VFX Realism: Eye Catchlight Preservation + T-Zone Specular Sheen + Subsurface Scattering (SSS)
+            if (p.vfxRealismEnabled > 0.5f) {
+                float2 uv = float2((float(gid.x) + 0.5f) / float(p.size), (float(gid.y) + 0.5f) / float(p.size));
+                float3 origLabPx = rgbToLab(orig);
+
+                // (i) Corneal Eye Catchlight & Tear-line Preservation (transfers real specular reflection from video eyes)
+                float dEyeL = length(float2((uv.x - 0.362f) / 0.075f, (uv.y - 0.404f) / 0.042f));
+                float dEyeR = length(float2((uv.x - 0.637f) / 0.075f, (uv.y - 0.402f) / 0.042f));
+                float inEye = max(1.0f - smoothstep(0.55f, 1.05f, dEyeL), 1.0f - smoothstep(0.55f, 1.05f, dEyeR));
+                if (inEye > 0.02f && origLabPx.x > 74.0f && origLabPx.x > matchedLab.x + 8.0f) {
+                    float catchW = clamp((origLabPx.x - 74.0f) / 20.0f, 0.0f, 1.0f) * inEye;
+                    matchedLab.x = mix(matchedLab.x, origLabPx.x, catchW * 0.78f);
+                }
+
+                // (ii) T-Zone Specular / Roughness Sheen Transfer (nose bridge, cheekbones, forehead center)
+                float dNoseBridge = length(float2((uv.x - 0.500f) / 0.055f, (uv.y - 0.490f) / 0.115f));
+                float tZoneW = 1.0f - smoothstep(0.50f, 1.15f, dNoseBridge);
+                float origSpec = max(0.0f, origLabPx.x - oLowL - 4.5f);
+                if (tZoneW > 0.02f && origSpec > 0.1f) {
+                    matchedLab.x = clamp(matchedLab.x + origSpec * (0.42f * tZoneW * m), 4.0f, 98.0f);
+                }
+
+                // (iii) Warm Subsurface Scattering (SSS) glow on backlit nostril wings & cheek borders
+                float dWings = min(length(uv - float2(0.435f, 0.575f)), length(uv - float2(0.565f, 0.575f)));
+                float sssZone = max(1.0f - smoothstep(0.02f, 0.075f, dWings), clamp((1.0f - m) * 1.4f, 0.0f, 0.6f));
+                float warmBacklight = clamp((origLabPx.y - p.origLabMean.y - 3.5f) / 14.0f, 0.0f, 1.0f);
+                matchedLab.y = clamp(matchedLab.y + warmBacklight * sssZone * 3.8f, -22.0f, 46.0f);
+            }
         }
         gen = labToRgb(matchedLab);
+    }
+
+    // 2d. Directional Motion Blur Matching (matches real video camera motion blur on fast head turns)
+    if (p.vfxRealismEnabled > 0.5f) {
+        float2 vel = float2(p.motionBlurX, p.motionBlurY);
+        float speed = length(vel);
+        if (speed > 0.85f && gid.x > 3 && gid.y > 3 && gid.x + 4 < p.size && gid.y + 4 < p.size) {
+            float2 stepV = vel * (min(speed, 4.5f) / speed) * 0.45f;
+            int s = int(p.size);
+            float3 mbSum = gen * 0.40f;
+            float mbW = 0.40f;
+            for (int k = -2; k <= 2; ++k) {
+                if (k == 0) continue;
+                int sx = clamp(int(round(float(gid.x) + stepV.x * float(k))), 0, s - 1);
+                int sy = clamp(int(round(float(gid.y) + stepV.y * float(k))), 0, s - 1);
+                float wk = (abs(k) == 1) ? 0.20f : 0.10f;
+                mbSum += loadRGB(genPlanar, plane, uint(sy * s + sx)) * wk;
+                mbW += wk;
+            }
+            float mbMix = clamp((speed - 0.85f) / 3.0f, 0.0f, 0.55f);
+            gen = mix(gen, mbSum / mbW, mbMix);
+        }
     }
 
     // 3. Frequency-Separation Film Grain / Skin Micro-Texture Injection
