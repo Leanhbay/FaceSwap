@@ -9,10 +9,12 @@ struct DetectedFace {
     /// Pixel rect in the (already upright) frame, top-left origin.
     let box: CGRect
     /// 5 key points in pixel coords, top-left origin:
-    /// [left eye, right eye, nose, left mouth corner, right mouth corner]
+    /// [left eye, right eye, nose tip, left mouth corner, right mouth corner]
     let points: [CGPoint]
     /// Dense facial polygon (jawline + cheeks + forehead arc) in pixel coords, top-left origin.
     let contourPoints: [CGPoint]
+    /// Inner mouth cavity polygon (for preserving real teeth, tongue, and crisp lip-sync).
+    let innerMouthPoints: [CGPoint]
     let score: Float
     let yawDeg: Double
     let pitchDeg: Double
@@ -48,7 +50,6 @@ final class FaceDetector {
         out.reserveCapacity(observations.count)
 
         for obs in observations {
-            // Vision: normalized, bottom-left origin
             let nb = obs.boundingBox
             let box = CGRect(x: nb.minX * CGFloat(width),
                              y: (1 - nb.maxY) * CGFloat(height),
@@ -58,6 +59,7 @@ final class FaceDetector {
 
             guard let pts = fivePoints(obs, width: width, height: height) else { continue }
             let contour = facePolygon(obs, width: width, height: height)
+            let innerMouth = innerMouthPolygon(obs, width: width, height: height)
 
             let yawDeg: Double
             if let y = obs.yaw?.doubleValue {
@@ -77,7 +79,15 @@ final class FaceDetector {
                 let relNose = Double((pts[2].y - eyeY) / faceH)
                 pitchDeg = (0.50 - relNose) * 70.0
             }
-            out.append(DetectedFace(box: box, points: pts, contourPoints: contour, score: obs.confidence, yawDeg: yawDeg, pitchDeg: pitchDeg))
+            out.append(DetectedFace(
+                box: box,
+                points: pts,
+                contourPoints: contour,
+                innerMouthPoints: innerMouth,
+                score: obs.confidence,
+                yawDeg: yawDeg,
+                pitchDeg: pitchDeg
+            ))
         }
         return out.sorted { $0.area > $1.area }
     }
@@ -88,6 +98,12 @@ final class FaceDetector {
         return CGPoint(x: nx * CGFloat(width), y: (1 - ny) * CGFloat(height))
     }
 
+    private static func innerMouthPolygon(_ obs: VNFaceObservation, width: Int, height: Int) -> [CGPoint] {
+        guard let inner = obs.landmarks?.innerLips, inner.pointCount >= 4 else { return [] }
+        let b = obs.boundingBox
+        return inner.normalizedPoints.map { toPixel($0, box: b, width: width, height: height) }
+    }
+
     /// Builds a closed polygon from Vision's faceContour + extrapolated forehead above eyebrows.
     private static func facePolygon(_ obs: VNFaceObservation, width: Int, height: Int) -> [CGPoint] {
         guard let lm = obs.landmarks, let contour = lm.faceContour, contour.pointCount >= 5 else {
@@ -96,7 +112,6 @@ final class FaceDetector {
         let b = obs.boundingBox
         var poly = contour.normalizedPoints.map { toPixel($0, box: b, width: width, height: height) }
 
-        // Add upper forehead points above eyebrows so forehead is included cleanly
         var browPts: [CGPoint] = []
         if let rb = lm.rightEyebrow, rb.pointCount > 0 {
             browPts.append(contentsOf: rb.normalizedPoints.reversed().map { toPixel($0, box: b, width: width, height: height) })
@@ -106,8 +121,7 @@ final class FaceDetector {
         }
         if !browPts.isEmpty {
             let faceH = b.height * CGFloat(height)
-            let lift = faceH * 0.16
-            // Order forehead points from last contour point back toward first contour point
+            let lift = faceH * 0.14
             let startX = poly.last?.x ?? 0
             let endX = poly.first?.x ?? 0
             let sortedBrows = browPts.sorted { startX > endX ? $0.x > $1.x : $0.x < $1.x }
@@ -137,7 +151,17 @@ final class FaceDetector {
 
         guard let eyeL = centroid(lm.leftPupil) ?? centroid(lm.leftEye),
               let eyeR = centroid(lm.rightPupil) ?? centroid(lm.rightEye),
-              let nose = centroid(lm.nose) else { return nil }
+              let noseCenter = centroid(lm.nose) else { return nil }
+
+        // Use exact nose tip (end of noseCrest blended with nose centroid) for zero nose/mouth vertical drift
+        let nose: CGPoint
+        if let crest = lm.noseCrest, crest.pointCount > 0, let tipNorm = crest.normalizedPoints.last {
+            let tip = px(tipNorm)
+            nose = CGPoint(x: tip.x * 0.72 + noseCenter.x * 0.28,
+                           y: tip.y * 0.72 + noseCenter.y * 0.28)
+        } else {
+            nose = noseCenter
+        }
 
         guard let lips = lm.outerLips, lips.pointCount > 3 else { return nil }
         var leftCorner = px(lips.normalizedPoints[0])

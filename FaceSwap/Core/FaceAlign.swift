@@ -32,7 +32,6 @@ struct Similarity {
         guard d > 1e-12 else { return .identity }
         let na = a / d
         let nb = -b / d
-        // t' = -R' * t
         let ntx = -(na * tx - nb * ty)
         let nty = -(nb * tx + na * ty)
         return Similarity(a: na, b: nb, tx: ntx, ty: nty)
@@ -40,9 +39,8 @@ struct Similarity {
 }
 
 enum FaceAlign {
-    /// Standard ArcFace 5-point template for a 112x112 crop.
-    /// Order: left eye, right eye, nose tip, left mouth corner, right mouth corner
-    /// ("left" = smaller x in the image, i.e. viewer's left).
+    /// Standard InsightFace ArcFace 5-point template for 112x112.
+    /// Order: left eye, right eye, nose tip, left mouth corner, right mouth corner.
     static let template112: [(Double, Double)] = [
         (38.2946, 51.6963),
         (73.5318, 51.5014),
@@ -51,9 +49,19 @@ enum FaceAlign {
         (70.7299, 92.2041)
     ]
 
+    /// Exact InsightFace `estimate_norm` template scaling:
+    /// - Multiples of 112 (e.g. 112 for ArcFace w600k_r50): ratio = size / 112, diff_x = 0
+    /// - Multiples of 128 (e.g. 128 for inswapper_128, 256 dense, 512 GFPGAN): ratio = size / 128, diff_x = 8 * ratio
+    /// Prevents vertical/scale stretch on nose, lips, teeth, and chin.
     static func template(size: Int) -> [CGPoint] {
-        let s = Double(size) / 112.0
-        return template112.map { CGPoint(x: $0.0 * s, y: $0.1 * s) }
+        if size % 112 == 0 {
+            let ratio = Double(size) / 112.0
+            return template112.map { CGPoint(x: $0.0 * ratio, y: $0.1 * ratio) }
+        } else {
+            let ratio = Double(size) / 128.0
+            let diffX = 8.0 * ratio
+            return template112.map { CGPoint(x: $0.0 * ratio + diffX, y: $0.1 * ratio) }
+        }
     }
 
     /// Least-squares similarity transform mapping `src` -> `dst` (Umeyama, 2D, no reflection).

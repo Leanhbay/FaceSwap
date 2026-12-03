@@ -160,12 +160,13 @@ enum ImageOps {
     static func faceMask(size: Int) -> [Float] {
         var mask = [Float](repeating: 0, count: size * size)
         let s = Double(size) / 128.0
+        // Aligned strictly to InsightFace 128-template (zero jawline/neck color bleed)
         let cx = 64.0 * s
-        let cy = 68.0 * s
-        let rx = 47.0 * s
-        let ry = 59.0 * s
-        let inner = 0.80
-        let outer = 1.02
+        let cy = 62.0 * s
+        let rx = 44.0 * s
+        let ry = 54.0 * s
+        let inner = 0.74
+        let outer = 0.98
         for y in 0..<size {
             for x in 0..<size {
                 let dx = (Double(x) - cx) / rx
@@ -275,6 +276,74 @@ enum ImageOps {
             }
         }
         return out
+    }
+
+
+    /// Carves out the open inner mouth cavity (teeth, tongue, inner lips) from the swap mask
+    /// so talking, laughing, and smiling keep 100% authentic teeth and lip-sync from the original video.
+    static func applyInnerMouthPreservation(mask: inout [Float],
+                                            size: Int,
+                                            innerMouthInFrame: [CGPoint],
+                                            frameToFace: Similarity) {
+        guard innerMouthInFrame.count >= 4, mask.count == size * size else { return }
+
+        var poly: [CGPoint] = []
+        poly.reserveCapacity(innerMouthInFrame.count)
+        var minY = Double.greatestFiniteMagnitude
+        var maxY = -Double.greatestFiniteMagnitude
+        for p in innerMouthInFrame {
+            let (fx, fy) = frameToFace.apply(Double(p.x), Double(p.y))
+            poly.append(CGPoint(x: fx, y: fy))
+            minY = min(minY, fy); maxY = max(maxY, fy)
+        }
+        // Only activate when mouth is noticeably open (talking/smiling/showing teeth)
+        let openHeight = maxY - minY
+        let minOpenPx = Double(size) * 0.014
+        guard openHeight > minOpenPx else { return }
+
+        var raw = [UInt8](repeating: 0, count: size * size)
+        let cs = CGColorSpaceCreateDeviceGray()
+        guard let ctx = CGContext(data: &raw,
+                                  width: size, height: size,
+                                  bitsPerComponent: 8, bytesPerRow: size,
+                                  space: cs,
+                                  bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return }
+        ctx.setFillColor(gray: 0.0, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: size, height: size))
+        ctx.translateBy(x: 0, y: CGFloat(size))
+        ctx.scaleBy(x: 1, y: -1)
+        ctx.setFillColor(gray: 1.0, alpha: 1.0)
+        ctx.beginPath()
+        ctx.move(to: poly[0])
+        for i in 1..<poly.count { ctx.addLine(to: poly[i]) }
+        ctx.closePath()
+        ctx.fillPath()
+
+        // Smooth 2px feather around teeth/inner-lip boundary for seamless transition
+        let r = max(2, size / 96)
+        let invW = 1.0 / Float(r * 2 + 1)
+        var tmp = [Float](repeating: 0, count: size * size)
+        for y in 0..<size {
+            let row = y * size
+            var sum: Float = 0
+            for dx in -r...r { sum += Float(raw[row + min(max(dx, 0), size - 1)]) / 255.0 }
+            for x in 0..<size {
+                tmp[row + x] = sum * invW
+                sum += (Float(raw[row + min(x + r + 1, size - 1)]) - Float(raw[row + max(x - r, 0)])) / 255.0
+            }
+        }
+        let strength = Float(min(max((openHeight - minOpenPx) / (Double(size) * 0.025), 0.35), 0.94))
+        for x in 0..<size {
+            var sum: Float = 0
+            for dy in -r...r { sum += tmp[min(max(dy, 0), size - 1) * size + x] }
+            for y in 0..<size {
+                let innerV = sum * invW
+                if innerV > 0.01 {
+                    mask[y * size + x] *= (1.0 - innerV * strength)
+                }
+                sum += tmp[min(y + r + 1, size - 1) * size + x] - tmp[max(y - r, 0) * size + x]
+            }
+        }
     }
 
     // MARK: - Anti-Noise Sanitize & Motion-Adaptive Temporal Stabilization

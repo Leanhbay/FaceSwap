@@ -209,7 +209,7 @@ final class MetalFaceProcessor {
         for y in stride(from: 0, to: size, by: step) {
             for x in stride(from: 0, to: size, by: step) {
                 let i = y * size + x
-                if mask[i] <= 0.55 { continue }
+                if mask[i] <= 0.72 { continue }
                 let r = orig[i], g = orig[plane + i], b = orig[2 * plane + i]
                 let ycc = rgbToYCbCr(r, g, b)
                 // Broad skin-tone range in YCbCr [0..1]: excludes blue/green/white/black masks & dark lenses
@@ -231,7 +231,7 @@ final class MetalFaceProcessor {
             for y in stride(from: 0, to: size, by: step) {
                 for x in stride(from: 0, to: size, by: step) {
                     let i = y * size + x
-                    if mask[i] <= 0.55 { continue }
+                    if mask[i] <= 0.72 { continue }
                     let r = orig[i], g = orig[plane + i], b = orig[2 * plane + i]
                     let ol = rgbToLab(r, g, b)
                     let gl = rgbToLab(gen[i], gen[plane + i], gen[2 * plane + i])

@@ -57,6 +57,8 @@ struct FaceTarget {
     var startTime: CMTime
     var normalizedBox: CGRect
     var embedding: [Float]
+    /// Optional per-person source face poses (falls back to global sourcePoses if empty).
+    var sourcePoses: [PoseReferenceFace] = []
 }
 
 final class TargetTracker {
@@ -257,12 +259,24 @@ final class VideoPipeline {
             ? (try? FaceEnhancer(url: FaceModels.enhancer!))
             : nil
 
-        // Pre-prepare C++ pose-aware arrays
-        let nsEmbs = sourcePoses.map { $0.embedding.map { NSNumber(value: $0) } }
-        let nsYaws = sourcePoses.map { NSNumber(value: $0.yawDeg) }
-        let nsPitches = sourcePoses.map { NSNumber(value: $0.pitchDeg) }
-        let singleLatent = swapper.latent(from: sourcePoses.first?.embedding ?? [])
-        swapper.setLatent(singleLatent)
+        // Pre-prepare per-target C++ pose-aware source arrays (supports different source faces for each person in video!)
+        struct PreparedSource {
+            let poses: [PoseReferenceFace]
+            let nsEmbs: [[NSNumber]]
+            let nsYaws: [NSNumber]
+            let nsPitches: [NSNumber]
+            let singleLatent: [Float]
+        }
+        let targetSources: [PreparedSource] = targets.map { t in
+            let p = t.sourcePoses.isEmpty ? sourcePoses : t.sourcePoses
+            return PreparedSource(
+                poses: p,
+                nsEmbs: p.map { $0.embedding.map { NSNumber(value: $0) } },
+                nsYaws: p.map { NSNumber(value: $0.yawDeg) },
+                nsPitches: p.map { NSNumber(value: $0.pitchDeg) },
+                singleLatent: swapper.latent(from: p.first?.embedding ?? [])
+            )
+        }
 
         let faceSize = FaceSwapper.faceSize
         let denseSize = 256 // 65,536 pixels/face/frame (~2M+ pixels/sec @ 30fps)
@@ -383,19 +397,23 @@ final class VideoPipeline {
                         )
 
                         for m in matches {
-                            // Pose-Aware 5-angle embedding interpolation via C++
-                            if sourcePoses.count > 1 {
+                            let srcInfo = targetSources[m.targetIndex]
+                            if srcInfo.poses.count > 1 {
                                 let blendedNS = FSPoseIdentityBlender.interpolateEmbeddings(
-                                    nsEmbs,
-                                    yawsDeg: nsYaws,
-                                    pitchesDeg: nsPitches,
+                                    srcInfo.nsEmbs,
+                                    yawsDeg: srcInfo.nsYaws,
+                                    pitchesDeg: srcInfo.nsPitches,
                                     targetYawDeg: m.face.yawDeg,
                                     targetPitchDeg: m.face.pitchDeg
                                 )
                                 let blendedEmb = blendedNS.map { $0.floatValue }
                                 if blendedEmb.count == 512 {
                                     swapper.setLatent(swapper.latent(from: blendedEmb))
+                                } else {
+                                    swapper.setLatent(srcInfo.singleLatent)
                                 }
+                            } else {
+                                swapper.setLatent(srcInfo.singleLatent)
                             }
 
                             guard let toFace128 = FaceAlign.similarity(from: m.smoothPoints,
@@ -420,10 +438,16 @@ final class VideoPipeline {
                                                         dstToSrc: toFace512.inverse(),
                                                         size: res.size,
                                                         out: &origBuf512)
-                                    let contourMask512 = ImageOps.denseFaceMask(
+                                    var contourMask512 = ImageOps.denseFaceMask(
                                         size: res.size,
                                         baseMask: baseMask512,
                                         contourInFrame: m.face.contourPoints,
+                                        frameToFace: toFace512
+                                    )
+                                    ImageOps.applyInnerMouthPreservation(
+                                        mask: &contourMask512,
+                                        size: res.size,
+                                        innerMouthInFrame: m.face.innerMouthPoints,
                                         frameToFace: toFace512
                                     )
                                     var enhanced512 = res.pixels
@@ -461,10 +485,16 @@ final class VideoPipeline {
                                                             fromSize: faceSize,
                                                             toSize: denseSize,
                                                             out: &faceBufDense)
-                                    let contourMaskDense = ImageOps.denseFaceMask(
+                                    var contourMaskDense = ImageOps.denseFaceMask(
                                         size: denseSize,
                                         baseMask: baseMaskDense,
                                         contourInFrame: m.face.contourPoints,
+                                        frameToFace: toFaceDense
+                                    )
+                                    ImageOps.applyInnerMouthPreservation(
+                                        mask: &contourMaskDense,
+                                        size: denseSize,
+                                        innerMouthInFrame: m.face.innerMouthPoints,
                                         frameToFace: toFaceDense
                                     )
                                     metalProcessor.processDense(
