@@ -75,14 +75,45 @@ final class FaceScanner {
                 guard warpedOK else { continue }
                 guard let emb = try? recognizer.embedding(planarRGB: crop) else { continue }
 
-                // dedupe
-                var duplicate = false
-                for existing in found where MLUtil.cosine(existing.embedding, emb) > 0.42 {
-                    duplicate = true
-                    break
+                // Multi-pass identity consolidation: merge repeated sightings into an averaged L2 embedding
+                // and keep the clearest, most front-facing frame as each person's reference thumbnail.
+                var matchedIdx: Int? = nil
+                var bestSim: Float = 0.42
+                for (idx, existing) in found.enumerated() {
+                    let sim = MLUtil.cosine(existing.embedding, emb)
+                    if sim > bestSim {
+                        bestSim = sim
+                        matchedIdx = idx
+                    }
                 }
-                if duplicate { continue }
+                if let mIdx = matchedIdx {
+                    var avgEmb = found[mIdx].embedding
+                    if avgEmb.count == emb.count {
+                        var nSq: Float = 0
+                        for k in 0..<avgEmb.count {
+                            avgEmb[k] = avgEmb[k] * 0.72 + emb[k] * 0.28
+                            nSq += avgEmb[k] * avgEmb[k]
+                        }
+                        let inv = nSq > 1e-12 ? 1.0 / sqrt(nSq) : 1.0
+                        for k in 0..<avgEmb.count { avgEmb[k] *= inv }
+                    }
+                    let betterFrame = face.box.width > found[mIdx].box.width * 1.08 && abs(face.yawDeg) < 28.0
+                    let bestThumb = betterFrame ? (FrameImage.thumbnail(from: buffer, face: face.box) ?? found[mIdx].image) : found[mIdx].image
+                    let bestBox = betterFrame ? face.box : found[mIdx].box
+                    let bestNorm = betterFrame ? CGRect(x: face.box.origin.x / CGFloat(cg.width),
+                                                        y: face.box.origin.y / CGFloat(cg.height),
+                                                        width: face.box.width / CGFloat(cg.width),
+                                                        height: face.box.height / CGFloat(cg.height)) : found[mIdx].normalizedBox
+                    let bestTime = betterFrame ? time : found[mIdx].time
+                    found[mIdx] = FaceCandidate(image: bestThumb,
+                                                box: bestBox,
+                                                normalizedBox: bestNorm,
+                                                time: bestTime,
+                                                embedding: avgEmb)
+                    continue
+                }
 
+                guard found.count < maxFaces else { continue }
                 guard let thumb = FrameImage.thumbnail(from: buffer, face: face.box) else { continue }
                 let normBox = CGRect(x: face.box.origin.x / CGFloat(cg.width),
                                      y: face.box.origin.y / CGFloat(cg.height),
@@ -93,9 +124,7 @@ final class FaceScanner {
                                            normalizedBox: normBox,
                                            time: time,
                                            embedding: emb))
-                if found.count >= maxFaces { break }
             }
-            if found.count >= maxFaces { break }
         }
 
         // biggest face first

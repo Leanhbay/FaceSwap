@@ -37,6 +37,7 @@ struct SwapOptions {
     var colorMatch: Bool = true
     var hairProtection: Bool = true
     var occlusionShield: Bool = true
+    var expressionRelief: Bool = true
     var sharpenStrength: Float = 0.65
     var enhancerBlend: Float = 0.70
     var blendStrength: Double = 0.96
@@ -462,7 +463,9 @@ final class VideoPipeline {
                                         sharpenAmount: options.sharpenStrength * 0.45,
                                         grainAmount: 0.14,
                                         hairProtect: options.hairProtection,
-                                        occlusionShield: options.occlusionShield
+                                        occlusionShield: options.occlusionShield,
+                                        expressionRelief: options.expressionRelief,
+                                        expression: m.face.expression
                                     )
                                     if let prev = prevFaceCache[m.targetIndex], prev.count == enhanced512.count {
                                         ImageOps.temporalStabilize(current: &enhanced512, previous: prev, alpha: 0.84)
@@ -507,7 +510,9 @@ final class VideoPipeline {
                                         sharpenAmount: options.sharpenStrength,
                                         grainAmount: 0.14,
                                         hairProtect: options.hairProtection,
-                                        occlusionShield: options.occlusionShield
+                                        occlusionShield: options.occlusionShield,
+                                        expressionRelief: options.expressionRelief,
+                                        expression: m.face.expression
                                     )
                                     if let prev = prevFaceCache[m.targetIndex], prev.count == faceBufDense.count {
                                         ImageOps.temporalStabilize(current: &faceBufDense, previous: prev, alpha: 0.84)

@@ -5,6 +5,14 @@ import CoreImage
 import CoreGraphics
 import UIKit
 
+struct FaceExpressionMetrics {
+    let smileIntensity: Float   // 0..1 (smile width + mouth corner lift)
+    let mouthOpenRatio: Float   // 0..1 (inner lips vertical opening)
+    let eyeOpenRatio: Float     // 0..1 (average eye openness, drops on blink/squint)
+
+    static let neutral = FaceExpressionMetrics(smileIntensity: 0.25, mouthOpenRatio: 0.0, eyeOpenRatio: 0.85)
+}
+
 struct DetectedFace {
     /// Pixel rect in the (already upright) frame, top-left origin.
     let box: CGRect
@@ -15,6 +23,7 @@ struct DetectedFace {
     let contourPoints: [CGPoint]
     /// Inner mouth cavity polygon (for preserving real teeth, tongue, and crisp lip-sync).
     let innerMouthPoints: [CGPoint]
+    let expression: FaceExpressionMetrics
     let score: Float
     let yawDeg: Double
     let pitchDeg: Double
@@ -60,6 +69,7 @@ final class FaceDetector {
             guard let pts = fivePoints(obs, width: width, height: height) else { continue }
             let contour = facePolygon(obs, width: width, height: height)
             let innerMouth = innerMouthPolygon(obs, width: width, height: height)
+            let expr = computeExpression(obs, points: pts, width: width, height: height)
 
             let yawDeg: Double
             if let y = obs.yaw?.doubleValue {
@@ -84,6 +94,7 @@ final class FaceDetector {
                 points: pts,
                 contourPoints: contour,
                 innerMouthPoints: innerMouth,
+                expression: expr,
                 score: obs.confidence,
                 yawDeg: yawDeg,
                 pitchDeg: pitchDeg
@@ -96,6 +107,52 @@ final class FaceDetector {
         let nx = b.minX + p.x * b.width
         let ny = b.minY + p.y * b.height
         return CGPoint(x: nx * CGFloat(width), y: (1 - ny) * CGFloat(height))
+    }
+
+
+    private static func computeExpression(_ obs: VNFaceObservation,
+                                          points pts: [CGPoint],
+                                          width: Int,
+                                          height: Int) -> FaceExpressionMetrics {
+        guard let lm = obs.landmarks, pts.count == 5 else { return .neutral }
+        let b = obs.boundingBox
+        let eyeDist = max(1.0, hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y))
+
+        // 1. Smile intensity: mouth width relative to inter-eye distance + upward corner lift
+        let mouthWidth = hypot(pts[4].x - pts[3].x, pts[4].y - pts[3].y)
+        let widthRatio = Float(mouthWidth / eyeDist)
+        var smile = min(max((widthRatio - 0.62) / 0.36, 0.0), 1.0)
+        if let outer = lm.outerLips, outer.pointCount >= 6 {
+            let oPts = outer.normalizedPoints.map { toPixel($0, box: b, width: width, height: height) }
+            let meanY = oPts.reduce(CGFloat(0)) { $0 + $1.y } / CGFloat(oPts.count)
+            let cornerY = (pts[3].y + pts[4].y) * 0.5
+            let lift = Float((meanY - cornerY) / eyeDist)
+            let liftBonus = min(max((lift + 0.02) / 0.12, 0.0), 1.0)
+            smile = min(max(smile * 0.65 + liftBonus * 0.35, 0.0), 1.0)
+        }
+
+        // 2. Mouth open ratio from innerLips vertical span
+        var mouthOpen: Float = 0.0
+        if let inner = lm.innerLips, inner.pointCount >= 4 {
+            let iPts = inner.normalizedPoints.map { toPixel($0, box: b, width: width, height: height) }
+            let minY = iPts.map(\.y).min() ?? 0
+            let maxY = iPts.map(\.y).max() ?? 0
+            mouthOpen = min(max(Float((maxY - minY) / eyeDist) / 0.35, 0.0), 1.0)
+        }
+
+        // 3. Eye openness ratio (detects blinking / smiling squint)
+        func eyeOpen(_ region: VNFaceLandmarkRegion2D?) -> Float? {
+            guard let r = region, r.pointCount >= 4 else { return nil }
+            let ep = r.normalizedPoints.map { toPixel($0, box: b, width: width, height: height) }
+            let w = max(1.0, (ep.map(\.x).max() ?? 0) - (ep.map(\.x).min() ?? 0))
+            let h = max(0.0, (ep.map(\.y).max() ?? 0) - (ep.map(\.y).min() ?? 0))
+            return min(max(Float(h / w) / 0.36, 0.0), 1.0)
+        }
+        let eL = eyeOpen(lm.leftEye) ?? 0.85
+        let eR = eyeOpen(lm.rightEye) ?? 0.85
+        let avgEye = (eL + eR) * 0.5
+
+        return FaceExpressionMetrics(smileIntensity: smile, mouthOpenRatio: mouthOpen, eyeOpenRatio: avgEye)
     }
 
     private static func innerMouthPolygon(_ obs: VNFaceObservation, width: Int, height: Int) -> [CGPoint] {

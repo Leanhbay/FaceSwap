@@ -10,6 +10,10 @@ private struct FacePostParamsSwift {
     var hairProtectEnabled: Float
     var occlusionEnabled: Float
     var shadingMatchAmount: Float
+    var expressionReliefEnabled: Float
+    var smileIntensity: Float
+    var mouthOpenRatio: Float
+    var eyeOpenRatio: Float
     var _pad0: Float = 0.0
     var origLabMean: SIMD3<Float>
     var origLabStd: SIMD3<Float>
@@ -67,7 +71,9 @@ final class MetalFaceProcessor {
                       sharpenAmount: Float,
                       grainAmount: Float,
                       hairProtect: Bool,
-                      occlusionShield: Bool) {
+                      occlusionShield: Bool,
+                      expressionRelief: Bool = true,
+                      expression: FaceExpressionMetrics = .neutral) {
         let plane = size * size
         guard orig.count == plane * 3, gen.count == plane * 3, baseMask.count == plane else { return }
         if outMask.count != plane { outMask = baseMask }
@@ -95,6 +101,10 @@ final class MetalFaceProcessor {
             hairProtectEnabled: hairProtect ? 1.0 : 0.0,
             occlusionEnabled: occlusionShield ? 1.0 : 0.0,
             shadingMatchAmount: 0.24,
+            expressionReliefEnabled: expressionRelief ? 1.0 : 0.0,
+            smileIntensity: expression.smileIntensity,
+            mouthOpenRatio: expression.mouthOpenRatio,
+            eyeOpenRatio: expression.eyeOpenRatio,
             origLabMean: oMean,
             origLabStd: oStd,
             genLabMean: gMean,
