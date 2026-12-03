@@ -137,12 +137,14 @@ final class SwapViewModel: ObservableObject {
                     meta = String(format: "%.0f×%.0f · %.0f FPS · %.1fs", abs(sz.width), abs(sz.height), fps, dur)
                 }
 
-                let faces = try await FaceScanner().scan(url: url, maxFaces: 5, sampleCount: 12)
+                let maxAllowedDuration = 300.0 // Tối đa 5 phút (300 giây)
+                let adaptiveSamples = min(30, max(12, Int(min(dur, maxAllowedDuration) / 10.0)))
+                let faces = try await FaceScanner().scan(url: url, maxFaces: 5, sampleCount: adaptiveSamples)
                 await MainActor.run {
                     self.videoDuration = dur
-                    self.videoMetaSummary = meta
+                    self.videoMetaSummary = dur > maxAllowedDuration ? "\(meta) · Cắt tối đa 5p" : meta
                     self.options.trimStartSeconds = 0
-                    self.options.trimEndSeconds = min(dur, 60.0)
+                    self.options.trimEndSeconds = min(dur, maxAllowedDuration)
                     self.candidates = faces
                     if let first = faces.first { self.selectedIDs = [first.id] }
                     if faces.isEmpty {
