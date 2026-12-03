@@ -483,25 +483,18 @@ kernel void facePostProcessKernel(
         gen = clamp(gen + highFreq * (p.grainAmount * m), 0.0f, 1.0f);
     }
 
-    // 4. Per-Part Anatomical Sculpting & 2-Band Seamless Fusion (eliminates flat "pasted mask" look)
-    {
+    // 4. Single-Pass 2-Band Seamless Fusion (Poisson-style low-frequency ambient border match, ZERO double-alpha ghosting!)
+    if (m > 0.005f && gid.x > 2 && gid.y > 2 && gid.x + 3 < p.size && gid.y + 3 < p.size) {
         float2 uv = float2((float(gid.x) + 0.5f) / float(p.size), (float(gid.y) + 0.5f) / float(p.size));
         float partW = anatomicalPartWeight(uv);
-        // Keep full sculpted identity on eyes/brows/nose/lips, taper smoothly into real skin on cheeks/jaw/forehead
-        float organMix = clamp(partW * m, 0.0f, 1.0f);
-        if (gid.x > 1 && gid.y > 1 && gid.x + 2 < p.size && gid.y + 2 < p.size) {
-            uint off2 = 2 * p.size;
-            float3 oLow = (loadRGB(origPlanar, plane, idx - 2) + loadRGB(origPlanar, plane, idx + 2)
-                         + loadRGB(origPlanar, plane, idx - off2) + loadRGB(origPlanar, plane, idx + off2)) * 0.25f;
-            float3 gLow = (loadRGB(genPlanar,  plane, idx - 2) + loadRGB(genPlanar,  plane, idx + 2)
-                         + loadRGB(genPlanar,  plane, idx - off2) + loadRGB(genPlanar,  plane, idx + off2)) * 0.25f;
-            // Outer transition band fuses real skin ambient shading with sculpted high-frequency features
-            float borderBand = clamp((1.0f - partW) * m, 0.0f, 0.55f);
-            float3 seamless = clamp(gen + (oLow - gLow) * (borderBand * 0.45f), 0.0f, 1.0f);
-            gen = mix(orig, seamless, organMix);
-        } else {
-            gen = mix(orig, gen, organMix);
-        }
+        uint off2 = 2 * p.size;
+        float3 oLow = (loadRGB(origPlanar, plane, idx - 2) + loadRGB(origPlanar, plane, idx + 2)
+                     + loadRGB(origPlanar, plane, idx - off2) + loadRGB(origPlanar, plane, idx + off2)) * 0.25f;
+        float3 gLow = (loadRGB(genPlanar,  plane, idx - 2) + loadRGB(genPlanar,  plane, idx + 2)
+                     + loadRGB(genPlanar,  plane, idx - off2) + loadRGB(genPlanar,  plane, idx + off2)) * 0.25f;
+        // Blend only low-frequency ambient shading at outer cheeks/jaw/forehead while keeping crisp sculpted organs
+        float borderBand = clamp((1.0f - partW) * 0.65f, 0.0f, 0.50f);
+        gen = clamp(gen + (oLow - gLow) * (borderBand * 0.48f), 0.0f, 1.0f);
     }
 
     outPlanar[idx] = gen.r;
