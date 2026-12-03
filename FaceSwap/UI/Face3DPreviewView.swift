@@ -168,7 +168,7 @@ struct Face3DPreviewSheet: View {
                             Text("Ảnh nguồn ↔ Video đích").font(.system(size: 10)).foregroundStyle(.white.opacity(0.5))
                         }
                         Spacer()
-                        Text(String(format: "Rộng %+.0f%% · Dài %+.0f%%", min(max(wDiff, -12), 12), min(max(lDiff, -12), 12)))
+                        Text(String(format: "Rộng %+.0f%% · Dài %+.0f%%", Double(min(max(wDiff, -12), 12)), Double(min(max(lDiff, -12), 12))))
                             .font(.caption2.bold().monospacedDigit())
                             .foregroundStyle(.green)
                     }

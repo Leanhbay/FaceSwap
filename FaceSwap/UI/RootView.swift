@@ -97,124 +97,32 @@ struct RootView: View {
             if let url = shareURL { ShareSheet(items: [url]) }
         }
         .sheet(isPresented: Binding(get: { mappingTargetID != nil }, set: { if !$0 { mappingTargetID = nil } })) {
-            if let tid = mappingTargetID,
-               let idx = vm.candidates.firstIndex(where: { $0.id == tid }) {
-                let targetFace = vm.candidates[idx]
-                ZStack {
-                    LiquidGlassBackdrop()
-                    VStack(spacing: 14) {
-                        HStack {
-                            Text("Ghép mặt vào Người #\(idx + 1)")
-                                .font(.headline.bold()).foregroundStyle(.white)
-                            Spacer()
-                            Button { mappingTargetID = nil } label: {
-                                FSIcon(kind: .close, size: 13, lineWidth: 2.0)
-                                    .foregroundStyle(.white)
-                                    .frame(width: 32, height: 32)
-                                    .liquidGlassPill(isActive: false)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                        .padding(.horizontal, 16).padding(.top, 16)
-
-                        HStack(spacing: 12) {
-                            Image(uiImage: targetFace.image).resizable().scaledToFill()
-                                .frame(width: 56, height: 56)
-                                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                            FSIcon(kind: .swap, size: 18).foregroundStyle(.cyan)
-                            if let cImg = vm.customSources[tid]?.thumb ?? vm.slots[.front]?.thumb {
-                                Image(uiImage: cImg).resizable().scaledToFill()
-                                    .frame(width: 56, height: 56)
-                                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                            } else {
-                                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                    .fill(Color.white.opacity(0.08))
-                                    .frame(width: 56, height: 56)
-                                    .overlay(FSIcon(kind: .facePlus, size: 20).foregroundStyle(.white.opacity(0.4)))
-                            }
-                        }
-                        .padding(12)
-                        .liquidGlassCard(cornerRadius: 18)
-
-                        HStack(spacing: 8) {
-                            Button {
-                                vm.activeTargetFaceID = tid
-                                mappingTargetID = nil
-                                showCustomFacePicker = true
-                            } label: {
-                                HStack(spacing: 6) {
-                                    FSIcon(kind: .facePlus, size: 14)
-                                    Text("Tải ảnh mới").font(.caption.bold())
-                                }
-                                .frame(maxWidth: .infinity).padding(.vertical, 10)
-                                .foregroundStyle(.white)
-                                .liquidGlassPill(isActive: true, accent: .cyan)
-                            }
-                            .buttonStyle(.plain)
-
-                            Button {
-                                vm.clearCustomSource(for: tid)
-                                vm.selectedIDs.insert(tid)
-                                mappingTargetID = nil
-                            } label: {
-                                Text("Dùng mặt chính")
-                                    .font(.caption.bold())
-                                    .frame(maxWidth: .infinity).padding(.vertical, 10)
-                                    .foregroundStyle(.white.opacity(0.85))
-                                    .liquidGlassPill(isActive: false)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                        .padding(.horizontal, 16)
-
-                        if !vm.savedFaces.isEmpty {
-                            VStack(alignment: .leading, spacing: 8) {
-                                Text("Hoặc chọn nhanh từ Mặt đã lưu:")
-                                    .font(.caption.bold()).foregroundStyle(.white.opacity(0.75))
-                                ScrollView {
-                                    let cols = [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)]
-                                    LazyVGrid(columns: cols, spacing: 10) {
-                                        ForEach(vm.savedFaces) { prof in
-                                            Button {
-                                                vm.assignSavedFace(prof, to: tid)
-                                                mappingTargetID = nil
-                                            } label: {
-                                                VStack(spacing: 5) {
-                                                    if let img = LocalVaultStore.shared.faceThumb(fileName: prof.primaryThumbFileName) {
-                                                        Image(uiImage: img).resizable().scaledToFill()
-                                                            .frame(width: 66, height: 66)
-                                                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                                                    }
-                                                    Text(prof.name)
-                                                        .font(.system(size: 10, weight: .semibold))
-                                                        .foregroundStyle(.white).lineLimit(1)
-                                                }
-                                                .padding(8)
-                                                .frame(maxWidth: .infinity)
-                                                .liquidGlassCard(cornerRadius: 16)
-                                            }
-                                            .buttonStyle(.plain)
-                                        }
-                                    }
-                                }
-                            }
-                            .padding(.horizontal, 16)
-                        }
-                        Spacer(minLength: 0)
-                    }
-                }
-                .preferredColorScheme(.dark)
+            if let tid = mappingTargetID {
+                mappingSheetView(tid: tid)
             }
         }
         .sheet(isPresented: Binding(get: { !vm.pendingPhotoFaces.isEmpty }, set: { if !$0 { vm.pendingPhotoFaces = [] } })) {
+            photoFacePickerSheetView
+        }
+        .sheet(isPresented: $show3DPreview) {
+            preview3DSheetView
+        }
+    }
+
+    // MARK: - Extracted Modal Sheets (Fast SwiftUI Type-Checking)
+
+    @ViewBuilder
+    private func mappingSheetView(tid: UUID) -> some View {
+        if let idx = vm.candidates.firstIndex(where: { $0.id == tid }) {
+            let targetFace = vm.candidates[idx]
             ZStack {
                 LiquidGlassBackdrop()
                 VStack(spacing: 14) {
                     HStack {
-                        Text("Chọn 1 khuôn mặt trong ảnh")
+                        Text("Ghép mặt vào Người #\(idx + 1)")
                             .font(.headline.bold()).foregroundStyle(.white)
                         Spacer()
-                        Button { vm.pendingPhotoFaces = [] } label: {
+                        Button { mappingTargetID = nil } label: {
                             FSIcon(kind: .close, size: 13, lineWidth: 2.0)
                                 .foregroundStyle(.white)
                                 .frame(width: 32, height: 32)
@@ -224,44 +132,152 @@ struct RootView: View {
                     }
                     .padding(.horizontal, 16).padding(.top, 16)
 
-                    let cols = [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)]
-                    LazyVGrid(columns: cols, spacing: 12) {
-                        ForEach(Array(vm.pendingPhotoFaces.enumerated()), id: \.element.id) { idx, pf in
-                            Button {
-                                vm.applyExtractedPhotoFace(pf, targetFaceID: vm.pendingAssignmentTargetID, slot: vm.pendingAssignmentSlot)
-                            } label: {
-                                VStack(spacing: 6) {
-                                    Image(uiImage: pf.thumb).resizable().scaledToFill()
-                                        .frame(width: 96, height: 96)
-                                        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-                                    Text("Mặt #\(idx + 1)")
-                                        .font(.caption.bold()).foregroundStyle(.white)
-                                }
-                                .padding(10)
-                                .frame(maxWidth: .infinity)
-                                .liquidGlassCard(cornerRadius: 20, tint: .cyan)
-                            }
-                            .buttonStyle(.plain)
+                    HStack(spacing: 12) {
+                        Image(uiImage: targetFace.image).resizable().scaledToFill()
+                            .frame(width: 56, height: 56)
+                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        FSIcon(kind: .swap, size: 18).foregroundStyle(.cyan)
+                        if let cImg = vm.customSources[tid]?.thumb ?? vm.slots[.front]?.thumb {
+                            Image(uiImage: cImg).resizable().scaledToFill()
+                                .frame(width: 56, height: 56)
+                                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        } else {
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .fill(Color.white.opacity(0.08))
+                                .frame(width: 56, height: 56)
+                                .overlay(FSIcon(kind: .facePlus, size: 20).foregroundStyle(.white.opacity(0.4)))
                         }
                     }
+                    .padding(12)
+                    .liquidGlassCard(cornerRadius: 18)
+
+                    HStack(spacing: 8) {
+                        Button {
+                            vm.activeTargetFaceID = tid
+                            mappingTargetID = nil
+                            showCustomFacePicker = true
+                        } label: {
+                            HStack(spacing: 6) {
+                                FSIcon(kind: .facePlus, size: 14)
+                                Text("Tải ảnh mới").font(.caption.bold())
+                            }
+                            .frame(maxWidth: .infinity).padding(.vertical, 10)
+                            .foregroundStyle(.white)
+                            .liquidGlassPill(isActive: true, accent: .cyan)
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            vm.clearCustomSource(for: tid)
+                            vm.selectedIDs.insert(tid)
+                            mappingTargetID = nil
+                        } label: {
+                            Text("Dùng mặt chính")
+                                .font(.caption.bold())
+                                .frame(maxWidth: .infinity).padding(.vertical, 10)
+                                .foregroundStyle(.white.opacity(0.85))
+                                .liquidGlassPill(isActive: false)
+                        }
+                        .buttonStyle(.plain)
+                    }
                     .padding(.horizontal, 16)
+
+                    if !vm.savedFaces.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("Hoặc chọn nhanh từ Mặt đã lưu:")
+                                .font(.caption.bold()).foregroundStyle(.white.opacity(0.75))
+                            ScrollView {
+                                let cols = [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)]
+                                LazyVGrid(columns: cols, spacing: 10) {
+                                    ForEach(vm.savedFaces) { prof in
+                                        Button {
+                                            vm.assignSavedFace(prof, to: tid)
+                                            mappingTargetID = nil
+                                        } label: {
+                                            VStack(spacing: 5) {
+                                                if let img = LocalVaultStore.shared.faceThumb(fileName: prof.primaryThumbFileName) {
+                                                    Image(uiImage: img).resizable().scaledToFill()
+                                                        .frame(width: 66, height: 66)
+                                                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                                }
+                                                Text(prof.name)
+                                                    .font(.system(size: 10, weight: .semibold))
+                                                    .foregroundStyle(.white).lineLimit(1)
+                                            }
+                                            .padding(8)
+                                            .frame(maxWidth: .infinity)
+                                            .liquidGlassCard(cornerRadius: 16)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                    }
                     Spacer(minLength: 0)
                 }
             }
             .preferredColorScheme(.dark)
         }
-        .sheet(isPresented: $show3DPreview) {
-            let srcSlot = vm.slots[.front] ?? vm.slots.values.first(where: { $0.isValid })
-            let vidCand = vm.candidates.first(where: { vm.selectedIDs.contains($0.id) }) ?? vm.candidates.first
-            Face3DPreviewSheet(
-                sourceImage: srcSlot?.thumb,
-                sourceGeometry: srcSlot?.geometry ?? .neutral,
-                sourceAngleCount: vm.validAngleCount,
-                videoImage: vidCand?.image,
-                videoGeometry: vidCand?.geometry ?? .neutral,
-                onClose: { show3DPreview = false }
-            )
+    }
+
+    private var photoFacePickerSheetView: some View {
+        ZStack {
+            LiquidGlassBackdrop()
+            VStack(spacing: 14) {
+                HStack {
+                    Text("Chọn 1 khuôn mặt trong ảnh")
+                        .font(.headline.bold()).foregroundStyle(.white)
+                    Spacer()
+                    Button { vm.pendingPhotoFaces = [] } label: {
+                        FSIcon(kind: .close, size: 13, lineWidth: 2.0)
+                            .foregroundStyle(.white)
+                            .frame(width: 32, height: 32)
+                            .liquidGlassPill(isActive: false)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 16).padding(.top, 16)
+
+                let cols = [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)]
+                LazyVGrid(columns: cols, spacing: 12) {
+                    ForEach(Array(vm.pendingPhotoFaces.enumerated()), id: \.element.id) { idx, pf in
+                        Button {
+                            vm.applyExtractedPhotoFace(pf, targetFaceID: vm.pendingAssignmentTargetID, slot: vm.pendingAssignmentSlot)
+                        } label: {
+                            VStack(spacing: 6) {
+                                Image(uiImage: pf.thumb).resizable().scaledToFill()
+                                    .frame(width: 96, height: 96)
+                                    .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                                Text("Mặt #\(idx + 1)")
+                                    .font(.caption.bold()).foregroundStyle(.white)
+                            }
+                            .padding(10)
+                            .frame(maxWidth: .infinity)
+                            .liquidGlassCard(cornerRadius: 20, tint: .cyan)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 16)
+                Spacer(minLength: 0)
+            }
         }
+        .preferredColorScheme(.dark)
+    }
+
+    private var preview3DSheetView: some View {
+        let srcSlot = vm.slots[.front] ?? vm.slots.values.first(where: { $0.isValid })
+        let vidCand = vm.candidates.first(where: { vm.selectedIDs.contains($0.id) }) ?? vm.candidates.first
+        return Face3DPreviewSheet(
+            sourceImage: srcSlot?.thumb,
+            sourceGeometry: srcSlot?.geometry ?? .neutral,
+            sourceAngleCount: vm.validAngleCount,
+            videoImage: vidCand?.image,
+            videoGeometry: vidCand?.geometry ?? .neutral,
+            onClose: { show3DPreview = false }
+        )
     }
 
     // MARK: - Header & Floating Glass Tab Bar
