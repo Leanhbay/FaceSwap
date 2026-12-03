@@ -2,6 +2,7 @@ import Foundation
 import AVFoundation
 import UIKit
 import CoreVideo
+import CoreImage
 
 /// One face found in the video, shown as a thumbnail the user can pick.
 struct FaceCandidate: Identifiable {

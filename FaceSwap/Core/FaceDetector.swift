@@ -1,6 +1,7 @@
 import Foundation
 import Vision
 import CoreVideo
+import CoreImage
 import CoreGraphics
 import UIKit
 

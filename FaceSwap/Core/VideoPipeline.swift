@@ -2,6 +2,7 @@ import Foundation
 import AVFoundation
 import CoreVideo
 import CoreImage
+import ImageIO
 import UIKit
 
 enum PipelineError: LocalizedError {
@@ -331,7 +332,7 @@ final class VideoPipeline {
                 guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &dstOut) == kCVReturnSuccess,
                       let dst = dstOut else { return nil }
 
-                let ci = CIImage(cvPixelBuffer: srcBuffer).oriented(forExifOrientation: exif)
+                let ci = CIImage(cvPixelBuffer: srcBuffer).oriented(exif)
                 let extent = ci.extent
                 let shifted = ci.transformed(by: CGAffineTransform(translationX: -extent.origin.x,
                                                                    y: -extent.origin.y))
