@@ -18,6 +18,10 @@ struct FacePostParams {
     float motionBlurY;
     float vfxRealismEnabled;
     float _pad0;
+    float leftBrowDeltaY;
+    float rightBrowDeltaY;
+    float faceWidthScale;
+    float faceHeightScale;
     float3 origLabMean;
     float3 origLabStd;
     float3 genLabMean;
@@ -76,6 +80,24 @@ static inline float3 rgbToYCbCr(float3 rgb) {
 static inline float3 loadRGB(device const float* planar, uint plane, uint idx) {
     return float3(planar[idx], planar[plane + idx], planar[2 * plane + idx]);
 }
+
+static inline float3 samplePlanarBilinear(device const float* planar, uint size, float2 uv) {
+    uint plane = size * size;
+    float fx = clamp(uv.x * float(size) - 0.5f, 0.0f, float(size - 1));
+    float fy = clamp(uv.y * float(size) - 0.5f, 0.0f, float(size - 1));
+    uint x0 = uint(floor(fx));
+    uint y0 = uint(floor(fy));
+    uint x1 = min(x0 + 1, size - 1);
+    uint y1 = min(y0 + 1, size - 1);
+    float ax = fx - float(x0);
+    float ay = fy - float(y0);
+    float3 c00 = loadRGB(planar, plane, y0 * size + x0);
+    float3 c10 = loadRGB(planar, plane, y0 * size + x1);
+    float3 c01 = loadRGB(planar, plane, y1 * size + x0);
+    float3 c11 = loadRGB(planar, plane, y1 * size + x1);
+    return mix(mix(c00, c10, ax), mix(c01, c11, ax), ay);
+}
+
 
 /// Stage 1 GPU Kernel: Per-Pixel Occlusion Scanner (Glasses, Masks, Scarves, Hands, Hair, Objects).
 /// Computes continuous visibility mask in [0, 1] where 0 = occluded (keep original object), 1 = exposed face skin.
@@ -271,9 +293,35 @@ kernel void facePostProcessKernel(
     uint plane = p.size * p.size;
     uint idx = gid.y * p.size + gid.x;
 
-    float3 gen  = loadRGB(genPlanar,  plane, idx);
     float3 orig = loadRGB(origPlanar, plane, idx);
     float m = maskBuf[idx];
+
+    // Safe interior face-proportion scaling (Width/Height +-10% tapered to 0 at face border -> ZERO background/video warp)
+    // + Dynamic Eyebrow Vertical Lock (keeps swapped brows locked onto real brow ridge during expressions)
+    float2 pxUV = float2((float(gid.x) + 0.5f) / float(p.size), (float(gid.y) + 0.5f) / float(p.size));
+    float2 sampleUV = pxUV;
+    float wScale = clamp(p.faceWidthScale, 0.90f, 1.10f);
+    float hScale = clamp(p.faceHeightScale, 0.90f, 1.10f);
+    if (abs(wScale - 1.0f) > 0.002f || abs(hScale - 1.0f) > 0.002f) {
+        float2 pivot = float2(0.50f, 0.48f);
+        float2 rel = pxUV - pivot;
+        // Smooth radial falloff so outer jawline/edges stay anchored cleanly with zero distortion
+        float rad = length(float2(rel.x / 0.36f, rel.y / 0.42f));
+        float safeT = (1.0f - smoothstep(0.62f, 1.05f, rad)) * m;
+        float effW = mix(1.0f, wScale, safeT);
+        float effH = mix(1.0f, hScale, safeT);
+        sampleUV = pivot + float2(rel.x / effW, rel.y / effH);
+    }
+    // Eyebrow-locked vertical micro-shift in left/right brow bands (prevents floating/drifting brows)
+    float dBrowL = length(float2((pxUV.x - 0.355f) / 0.115f, (pxUV.y - 0.305f) / 0.052f));
+    float dBrowR = length(float2((pxUV.x - 0.645f) / 0.115f, (pxUV.y - 0.305f) / 0.052f));
+    float wBrowL = (1.0f - smoothstep(0.45f, 1.15f, dBrowL)) * m;
+    float wBrowR = (1.0f - smoothstep(0.45f, 1.15f, dBrowR)) * m;
+    sampleUV.y -= (wBrowL * clamp(p.leftBrowDeltaY, -0.042f, 0.042f) + wBrowR * clamp(p.rightBrowDeltaY, -0.042f, 0.042f));
+
+    float3 gen = (length(sampleUV - pxUV) > 0.0005f)
+        ? samplePlanarBilinear(genPlanar, p.size, sampleUV)
+        : loadRGB(genPlanar, plane, idx);
 
     // 1a. Edge-Preserving 3x3 Bilateral Anti-Noise Denoise (removes 128x128 blockiness without blurring eyes/lips)
     if (gid.x > 0 && gid.y > 0 && gid.x + 1 < p.size && gid.y + 1 < p.size) {
@@ -354,7 +402,11 @@ kernel void facePostProcessKernel(
 
                 float smileBoost = 0.35f + 0.65f * clamp(p.smileIntensity, 0.0f, 1.0f);
                 float squintBoost = max(p.smileIntensity, 1.0f - clamp(p.eyeOpenRatio, 0.0f, 1.0f));
-                float exprZoneW = clamp(max(max(nasoW * smileBoost, eyeCreaseW * (0.28f + 0.55f * squintBoost)), foreheadW * 0.65f), 0.0f, 1.0f);
+                // Eyebrow hair-ridge luminance anchor (eliminates double-brow ghosting during frowns/raised brows)
+                float browZoneW = max(1.0f - smoothstep(0.45f, 1.05f, length(float2((uv.x - 0.355f) / 0.105f, (uv.y - 0.308f) / 0.042f))),
+                                      1.0f - smoothstep(0.45f, 1.05f, length(float2((uv.x - 0.645f) / 0.105f, (uv.y - 0.308f) / 0.042f))));
+                float exprZoneW = clamp(max(max(nasoW * smileBoost, eyeCreaseW * (0.28f + 0.55f * squintBoost)),
+                                            max(foreheadW * 0.65f, browZoneW * 0.72f)), 0.0f, 1.0f);
 
                 if (exprZoneW > 0.01f) {
                     float origL = rgbToLab(orig).x;
