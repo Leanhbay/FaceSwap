@@ -36,6 +36,7 @@ struct RootView: View {
     @State private var shareURL: URL? = nil
     @State private var previewURL: URL? = nil
     @State private var showOriginalPreview = false
+    @State private var show3DPreview = false
 
     var body: some View {
         ZStack {
@@ -94,6 +95,18 @@ struct RootView: View {
         .sheet(isPresented: Binding(get: { shareURL != nil }, set: { if !$0 { shareURL = nil } })) {
             if let url = shareURL { ShareSheet(items: [url]) }
         }
+        .sheet(isPresented: $show3DPreview) {
+            let srcSlot = vm.slots[.front] ?? vm.slots.values.first(where: { $0.isValid })
+            let vidCand = vm.candidates.first(where: { vm.selectedIDs.contains($0.id) }) ?? vm.candidates.first
+            Face3DPreviewSheet(
+                sourceImage: srcSlot?.thumb,
+                sourceGeometry: srcSlot?.geometry ?? .neutral,
+                sourceAngleCount: vm.validAngleCount,
+                videoImage: vidCand?.image,
+                videoGeometry: vidCand?.geometry ?? .neutral,
+                onClose: { show3DPreview = false }
+            )
+        }
     }
 
     // MARK: - Header & Floating Glass Tab Bar
@@ -118,6 +131,21 @@ struct RootView: View {
                 }
             }
             Spacer()
+            if vm.slots[.front]?.isValid == true || !vm.candidates.isEmpty {
+                Button {
+                    show3DPreview = true
+                } label: {
+                    HStack(spacing: 4) {
+                        FSIcon(kind: .cube3D, size: 13, lineWidth: 1.8)
+                        Text("3D").font(.system(size: 11, weight: .bold))
+                    }
+                    .padding(.horizontal, 10)
+                    .frame(height: 34)
+                    .foregroundStyle(.cyan)
+                    .liquidGlassPill(isActive: true, accent: .cyan)
+                }
+                .buttonStyle(.plain)
+            }
             Button {
                 vm.reset()
                 activeTab = .create

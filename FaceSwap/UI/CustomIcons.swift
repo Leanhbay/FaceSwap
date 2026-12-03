@@ -23,6 +23,7 @@ enum FSIconKind {
     case share
     case trash
     case play
+    case cube3D
 }
 
 struct FSIcon: View {
@@ -186,6 +187,18 @@ private struct FSIconShape: Shape {
             p.move(to: CGPoint(x: w * 0.36, y: h * 0.16))
             p.addLine(to: CGPoint(x: w * 0.64, y: h * 0.16))
             p.addRoundedRect(in: CGRect(x: w * 0.26, y: h * 0.28, width: w * 0.48, height: h * 0.56), cornerSize: CGSize(width: w * 0.08, height: h * 0.08))
+
+        case .cube3D:
+            let top = CGPoint(x: w * 0.50, y: h * 0.12)
+            let leftT = CGPoint(x: w * 0.16, y: h * 0.30)
+            let rightT = CGPoint(x: w * 0.84, y: h * 0.30)
+            let mid = CGPoint(x: w * 0.50, y: h * 0.48)
+            let leftB = CGPoint(x: w * 0.16, y: h * 0.70)
+            let rightB = CGPoint(x: w * 0.84, y: h * 0.70)
+            let bot = CGPoint(x: w * 0.50, y: h * 0.88)
+            p.move(to: top); p.addLine(to: rightT); p.addLine(to: rightB); p.addLine(to: bot); p.addLine(to: leftB); p.addLine(to: leftT); p.closeSubpath()
+            p.move(to: leftT); p.addLine(to: mid); p.addLine(to: rightT)
+            p.move(to: mid); p.addLine(to: bot)
 
         case .play:
             p.move(to: CGPoint(x: w * 0.30, y: h * 0.20))
