@@ -1,5 +1,7 @@
 import Foundation
 import SwiftUI
+import UIKit
+import CoreVideo
 import Photos
 import AVFoundation
 
