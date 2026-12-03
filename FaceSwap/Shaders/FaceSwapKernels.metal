@@ -7,10 +7,14 @@ struct FacePostParams {
     float grainAmount;
     float colorMatchEnabled;
     float hairProtectEnabled;
+    float occlusionEnabled;
+    float shadingMatchAmount;
+    float _pad0;
     float3 origLabMean;
     float3 origLabStd;
     float3 genLabMean;
     float3 genLabStd;
+    float3 skinYCbCrMean;
 };
 
 static inline float3 srgbToLinear(float3 c) {
@@ -54,8 +58,167 @@ static inline float3 labToRgb(float3 lab) {
     return linearToSrgb(lin);
 }
 
-/// GPU Compute Kernel: CIE LAB Color Transfer + Contrast Adaptive Sharpening (CAS)
-/// + Original High-Frequency Film Grain + Forehead Hair Occlusion Shadow Preservation.
+static inline float3 rgbToYCbCr(float3 rgb) {
+    float y  =  0.299f * rgb.r + 0.587f * rgb.g + 0.114f * rgb.b;
+    float cb = -0.168736f * rgb.r - 0.331264f * rgb.g + 0.5f * rgb.b + 0.5f;
+    float cr =  0.5f * rgb.r - 0.418688f * rgb.g - 0.081312f * rgb.b + 0.5f;
+    return float3(y, cb, cr);
+}
+
+static inline float3 loadRGB(device const float* planar, uint plane, uint idx) {
+    return float3(planar[idx], planar[plane + idx], planar[2 * plane + idx]);
+}
+
+/// Stage 1 GPU Kernel: Per-Pixel Occlusion Scanner (Glasses, Masks, Scarves, Hands, Hair, Objects).
+/// Computes continuous visibility mask in [0, 1] where 0 = occluded (keep original object), 1 = exposed face skin.
+kernel void occlusionDetectKernel(
+    device const float* origPlanar [[buffer(0)]],
+    device const float* genPlanar  [[buffer(1)]],
+    device const float* baseMask   [[buffer(2)]],
+    device float* rawVisMask       [[buffer(3)]],
+    constant FacePostParams& p     [[buffer(4)]],
+    uint2 gid                      [[thread_position_in_grid]]
+) {
+    if (gid.x >= p.size || gid.y >= p.size) return;
+    uint plane = p.size * p.size;
+    uint idx = gid.y * p.size + gid.x;
+    float m = baseMask[idx];
+    if (m <= 0.002f) {
+        rawVisMask[idx] = 0.0f;
+        return;
+    }
+
+    if (p.occlusionEnabled < 0.5f) {
+        rawVisMask[idx] = m;
+        return;
+    }
+
+    float nx = (float(gid.x) + 0.5f) / float(p.size);
+    float ny = (float(gid.y) + 0.5f) / float(p.size);
+
+    float3 orig = loadRGB(origPlanar, plane, idx);
+    float3 gen  = loadRGB(genPlanar,  plane, idx);
+    float3 origLab = rgbToLab(orig);
+    float3 origYcc = rgbToYCbCr(orig);
+    float origLuma = origYcc.x;
+    float genLuma  = dot(gen, float3(0.299f, 0.587f, 0.114f));
+
+    // Normalized distances to key natural facial features (in ArcFace 128-template coords)
+    // Left eye ~(0.30, 0.40), Right eye ~(0.70, 0.40), Mouth ~(0.50, 0.72)
+    float dEyeL = length(float2((nx - 0.305f) / 0.095f, (ny - 0.402f) / 0.055f));
+    float dEyeR = length(float2((nx - 0.695f) / 0.095f, (ny - 0.402f) / 0.055f));
+    float inEyeCore = max(1.0f - smoothstep(0.65f, 1.15f, dEyeL),
+                          1.0f - smoothstep(0.65f, 1.15f, dEyeR));
+    float dMouth = length(float2((nx - 0.500f) / 0.165f, (ny - 0.725f) / 0.075f));
+    float inMouthCore = 1.0f - smoothstep(0.70f, 1.15f, dMouth);
+
+    // Local gradient magnitude (detects crisp rims of glasses, mask borders, fingers, objects)
+    float gradMag = 0.0f;
+    if (gid.x > 0 && gid.y > 0 && gid.x + 1 < p.size && gid.y + 1 < p.size) {
+        float lL = dot(loadRGB(origPlanar, plane, idx - 1), float3(0.299f, 0.587f, 0.114f));
+        float lR = dot(loadRGB(origPlanar, plane, idx + 1), float3(0.299f, 0.587f, 0.114f));
+        float lU = dot(loadRGB(origPlanar, plane, idx - p.size), float3(0.299f, 0.587f, 0.114f));
+        float lD = dot(loadRGB(origPlanar, plane, idx + p.size), float3(0.299f, 0.587f, 0.114f));
+        gradMag = hypot(lR - lL, lD - lU);
+    }
+
+    // 1. Skin chrominance distance (YCbCr + CIE LAB) relative to adaptive target face skin
+    float dCb = (origYcc.y - p.skinYCbCrMean.y) / 0.055f;
+    float dCr = (origYcc.z - p.skinYCbCrMean.z) / 0.055f;
+    float chromaDistYcc = hypot(dCb, dCr);
+
+    float dA = (origLab.y - p.origLabMean.y) / max(p.origLabStd.y * 1.45f, 6.0f);
+    float dB = (origLab.z - p.origLabMean.z) / max(p.origLabStd.z * 1.45f, 6.5f);
+    float dL = (origLab.x - p.origLabMean.x) / max(p.origLabStd.x * 1.85f, 14.0f);
+    float labChromaDist = hypot(dA, dB);
+
+    // Blue/green/cyan/white/black/bright-cloth mask or scarf or non-skin object score
+    float nonSkinScore = smoothstep(2.15f, 3.65f, chromaDistYcc) * 0.65f
+                       + smoothstep(2.10f, 3.60f, labChromaDist) * 0.55f;
+
+    // Very white/gray cloth mask or bright plastic object (low chroma + high Luma)
+    float chromaMag = hypot(origLab.y, origLab.z);
+    float paleNonSkin = smoothstep(10.0f, 4.5f, chromaMag) * smoothstep(74.0f, 90.0f, origLab.x);
+    // Very dark/black mask, scarf, sunglasses lens, or dark object (much darker than skin & gen)
+    float darkNonSkin = smoothstep(0.18f, 0.36f, genLuma - origLuma) * smoothstep(0.42f, 0.16f, origLuma);
+
+    // Lower-face mask & scarf zone (ny > 0.48): strong protection against surgical/cloth masks & scarves
+    float lowerZone = smoothstep(0.45f, 0.56f, ny);
+    float maskScarfOcc = lowerZone * clamp(
+        nonSkinScore * 1.15f + paleNonSkin * 0.95f + darkNonSkin * (1.0f - inMouthCore * 0.70f),
+        0.0f, 1.0f
+    );
+
+    // 2. Eyeglasses / Sunglasses / Frames zone (ny in [0.22, 0.54])
+    float eyeBand = smoothstep(0.18f, 0.27f, ny) * (1.0f - smoothstep(0.49f, 0.57f, ny));
+    // Strong rim edge + dark frame OR lens specular highlight OR dark tinted lens
+    float frameEdgeOcc = eyeBand * smoothstep(0.11f, 0.25f, gradMag) * (1.0f - inEyeCore * 0.55f);
+    float lensGlareOcc = eyeBand * smoothstep(82.0f, 94.0f, origLab.x) * smoothstep(12.0f, 4.0f, chromaMag);
+    float sunglassTintOcc = eyeBand * smoothstep(0.20f, 0.38f, genLuma - origLuma) * smoothstep(0.36f, 0.14f, origLuma);
+    float glassesOcc = clamp(max(max(frameEdgeOcc * 0.90f, lensGlareOcc * 0.92f), sunglassTintOcc * 0.95f), 0.0f, 1.0f);
+
+    // 3. General foreign objects across any part of the face (cups, hands, microphones, phones)
+    float featureGuard = clamp(inEyeCore * 0.80f + inMouthCore * 0.65f, 0.0f, 0.85f);
+    float generalObjOcc = clamp(
+        (nonSkinScore * 0.95f + smoothstep(2.6f, 4.2f, abs(dL)) * 0.45f * smoothstep(0.08f, 0.20f, gradMag))
+        * (1.0f - featureGuard),
+        0.0f, 1.0f
+    );
+
+    // 4. Full-face Hair Occlusion (forehead bangs + side temples)
+    float hairOcc = 0.0f;
+    if (p.hairProtectEnabled > 0.5f) {
+        float topZone = 1.0f - smoothstep(0.32f, 0.45f, ny);
+        float sideZone = max(1.0f - smoothstep(0.14f, 0.26f, nx), smoothstep(0.74f, 0.86f, nx));
+        float hairRegion = clamp(max(topZone, sideZone * 0.85f), 0.0f, 1.0f);
+        hairOcc = hairRegion * clamp((genLuma - origLuma - 0.12f) * 3.8f, 0.0f, 1.0f) * (1.0f - inEyeCore * 0.85f);
+    }
+
+    float occ = clamp(max(max(maskScarfOcc, glassesOcc), max(generalObjOcc, hairOcc)), 0.0f, 1.0f);
+    rawVisMask[idx] = m * (1.0f - occ);
+}
+
+/// Stage 2 GPU Kernel: Edge-Preserving Joint-Bilateral Mask Refinement (5x5 guided by orig luminance).
+/// Keeps crisp boundaries around glasses frames, masks, scarves, hair, and hands with zero halo.
+kernel void smoothOcclusionMaskKernel(
+    device const float* origPlanar [[buffer(0)]],
+    device const float* rawVisMask [[buffer(1)]],
+    device float* smoothVisMask    [[buffer(2)]],
+    constant FacePostParams& p     [[buffer(3)]],
+    uint2 gid                      [[thread_position_in_grid]]
+) {
+    if (gid.x >= p.size || gid.y >= p.size) return;
+    uint plane = p.size * p.size;
+    uint idx = gid.y * p.size + gid.x;
+
+    if (p.occlusionEnabled < 0.5f) {
+        smoothVisMask[idx] = rawVisMask[idx];
+        return;
+    }
+
+    float centerL = dot(loadRGB(origPlanar, plane, idx), float3(0.299f, 0.587f, 0.114f));
+    float wSum = 0.0f;
+    float vSum = 0.0f;
+    int s = int(p.size);
+
+    for (int dy = -2; dy <= 2; ++dy) {
+        int ny = clamp(int(gid.y) + dy, 0, s - 1);
+        for (int dx = -2; dx <= 2; ++dx) {
+            int nx = clamp(int(gid.x) + dx, 0, s - 1);
+            uint nIdx = uint(ny * s + nx);
+            float nL = dot(loadRGB(origPlanar, plane, nIdx), float3(0.299f, 0.587f, 0.114f));
+            float spatialW = exp(-float(dx * dx + dy * dy) / 4.5f);
+            float rangeW   = exp(-((nL - centerL) * (nL - centerL)) / 0.008f);
+            float w = spatialW * rangeW;
+            wSum += w;
+            vSum += rawVisMask[nIdx] * w;
+        }
+    }
+    smoothVisMask[idx] = (wSum > 1e-5f) ? clamp(vSum / wSum, 0.0f, 1.0f) : rawVisMask[idx];
+}
+
+/// Stage 3 GPU Kernel: Dense Per-Pixel CIE LAB Color Match + Directional Shading Match +
+/// Contrast Adaptive Sharpening (CAS) + High-Frequency Film Grain.
 kernel void facePostProcessKernel(
     device const float* origPlanar [[buffer(0)]],
     device const float* genPlanar  [[buffer(1)]],
@@ -68,51 +231,77 @@ kernel void facePostProcessKernel(
     uint plane = p.size * p.size;
     uint idx = gid.y * p.size + gid.x;
 
-    float3 gen = float3(genPlanar[idx], genPlanar[plane + idx], genPlanar[2 * plane + idx]);
-    float3 orig = float3(origPlanar[idx], origPlanar[plane + idx], origPlanar[2 * plane + idx]);
+    float3 gen  = loadRGB(genPlanar,  plane, idx);
+    float3 orig = loadRGB(origPlanar, plane, idx);
     float m = maskBuf[idx];
 
-    // 1. Contrast Adaptive Sharpening (CAS) on interior pixels
+    // 1a. Edge-Preserving 3x3 Bilateral Anti-Noise Denoise (removes 128x128 blockiness without blurring eyes/lips)
+    if (gid.x > 0 && gid.y > 0 && gid.x + 1 < p.size && gid.y + 1 < p.size) {
+        float3 bSum = gen * 1.4f;
+        float wSum = 1.4f;
+        int s = int(p.size);
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                if (dx == 0 && dy == 0) continue;
+                uint nIdx = uint((int(gid.y) + dy) * s + (int(gid.x) + dx));
+                float3 nc = loadRGB(genPlanar, plane, nIdx);
+                float3 diff = nc - gen;
+                float dist2 = dot(diff, diff);
+                float rw = exp(-dist2 / 0.0045f);
+                float sw = (dx == 0 || dy == 0) ? 0.85f : 0.60f;
+                float w = rw * sw;
+                bSum += nc * w;
+                wSum += w;
+            }
+        }
+        gen = clamp(bSum / max(wSum, 1e-5f), 0.0f, 1.0f);
+    }
+
+    // 1b. Contrast Adaptive Sharpening (CAS) on clean denoised dense pixels (crisp eyes/lips, zero noise amplification)
     if (p.sharpenAmount > 0.01f && gid.x > 0 && gid.y > 0 && gid.x + 1 < p.size && gid.y + 1 < p.size) {
         uint iL = idx - 1, iR = idx + 1, iU = idx - p.size, iD = idx + p.size;
-        float3 cL = float3(genPlanar[iL], genPlanar[plane + iL], genPlanar[2 * plane + iL]);
-        float3 cR = float3(genPlanar[iR], genPlanar[plane + iR], genPlanar[2 * plane + iR]);
-        float3 cU = float3(genPlanar[iU], genPlanar[plane + iU], genPlanar[2 * plane + iU]);
-        float3 cD = float3(genPlanar[iD], genPlanar[plane + iD], genPlanar[2 * plane + iD]);
+        float3 cL = loadRGB(genPlanar, plane, iL);
+        float3 cR = loadRGB(genPlanar, plane, iR);
+        float3 cU = loadRGB(genPlanar, plane, iU);
+        float3 cD = loadRGB(genPlanar, plane, iD);
         float3 mn = min(gen, min(min(cL, cR), min(cU, cD)));
         float3 mx = max(gen, max(max(cL, cR), max(cU, cD)));
         float3 amp = sqrt(clamp(min(mn, 1.0f - mx) / max(mx, float3(1e-4f)), 0.0f, 1.0f));
-        float3 w = -amp * (p.sharpenAmount * 0.25f);
+        float3 w = -amp * (p.sharpenAmount * 0.24f);
         gen = clamp((gen + (cL + cR + cU + cD) * w) / (1.0f + 4.0f * w), 0.0f, 1.0f);
     }
 
-    // 2. CIE LAB Skin Color Matching
-    if (p.colorMatchEnabled > 0.5f && m > 0.001f) {
+    // 2. Occlusion-Safe CIE LAB Skin Color & Directional Illumination Transfer (tight safe clamps = zero color blowout)
+    if (p.colorMatchEnabled > 0.5f && m > 0.005f) {
         float3 lab = rgbToLab(gen);
-        float3 ratio = clamp(p.origLabStd / max(p.genLabStd, float3(1e-3f)), float3(0.65f), float3(1.40f));
+        float3 ratio = clamp(p.origLabStd / max(p.genLabStd, float3(1e-3f)), float3(0.76f), float3(1.24f));
         float3 matchedLab = (lab - p.genLabMean) * ratio + p.origLabMean;
+        matchedLab.x = clamp(matchedLab.x, 4.0f, 97.0f);
+        matchedLab.y = clamp(matchedLab.y, -28.0f, 48.0f);
+        matchedLab.z = clamp(matchedLab.z, -24.0f, 52.0f);
+
+        // Subtle local shading match (preserves directional light/shadow across head angles)
+        if (p.shadingMatchAmount > 0.01f && gid.x > 2 && gid.y > 2 && gid.x + 2 < p.size && gid.y + 2 < p.size) {
+            uint off2 = 2 * p.size;
+            float3 oLow = (loadRGB(origPlanar, plane, idx - 2) + loadRGB(origPlanar, plane, idx + 2)
+                         + loadRGB(origPlanar, plane, idx - off2) + loadRGB(origPlanar, plane, idx + off2)) * 0.25f;
+            float3 gLow = (loadRGB(genPlanar,  plane, idx - 2) + loadRGB(genPlanar,  plane, idx + 2)
+                         + loadRGB(genPlanar,  plane, idx - off2) + loadRGB(genPlanar,  plane, idx + off2)) * 0.25f;
+            float oLowL = rgbToLab(oLow).x;
+            float gLowL = rgbToLab(gLow).x;
+            float shadeDelta = clamp((oLowL - p.origLabMean.x) - (gLowL - p.genLabMean.x), -14.0f, 14.0f);
+            matchedLab.x = clamp(matchedLab.x + shadeDelta * p.shadingMatchAmount * m, 0.0f, 100.0f);
+        }
         gen = labToRgb(matchedLab);
     }
 
-    // 3. Frequency-Separation Film Grain Injection (removes plastic skin look)
+    // 3. Frequency-Separation Film Grain / Skin Micro-Texture Injection
     if (p.grainAmount > 0.01f && gid.x > 0 && gid.y > 0 && gid.x + 1 < p.size && gid.y + 1 < p.size) {
         uint iL = idx - 1, iR = idx + 1, iU = idx - p.size, iD = idx + p.size;
-        float3 oBlur = (
-            float3(origPlanar[iL], origPlanar[plane + iL], origPlanar[2 * plane + iL]) +
-            float3(origPlanar[iR], origPlanar[plane + iR], origPlanar[2 * plane + iR]) +
-            float3(origPlanar[iU], origPlanar[plane + iU], origPlanar[2 * plane + iU]) +
-            float3(origPlanar[iD], origPlanar[plane + iD], origPlanar[2 * plane + iD])
-        ) * 0.25f;
+        float3 oBlur = (loadRGB(origPlanar, plane, iL) + loadRGB(origPlanar, plane, iR)
+                      + loadRGB(origPlanar, plane, iU) + loadRGB(origPlanar, plane, iD)) * 0.25f;
         float3 highFreq = orig - oBlur;
-        gen = clamp(gen + highFreq * p.grainAmount, 0.0f, 1.0f);
-    }
-
-    // 4. Forehead & Bangs Hair Occlusion Protection (preserves dark hair strands overlapping upper face)
-    if (p.hairProtectEnabled > 0.5f && gid.y < (p.size * 38) / 100) {
-        float origLuma = dot(orig, float3(0.299f, 0.587f, 0.114f));
-        float genLuma = dot(gen, float3(0.299f, 0.587f, 0.114f));
-        float hairDiff = clamp((genLuma - origLuma - 0.14f) * 3.8f, 0.0f, 1.0f);
-        gen = mix(gen, orig, hairDiff * 0.85f);
+        gen = clamp(gen + highFreq * (p.grainAmount * m), 0.0f, 1.0f);
     }
 
     outPlanar[idx] = gen.r;
