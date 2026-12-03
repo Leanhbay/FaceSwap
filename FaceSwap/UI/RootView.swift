@@ -198,7 +198,7 @@ struct RootView: View {
                         }
                         HStack(spacing: 10) {
                             Text("Cuối").font(.caption2).foregroundStyle(.white.opacity(0.5))
-                            Slider(value: $vm.options.trimEndSeconds, in: min(vm.videoDuration, vm.options.trimStartSeconds + 0.5)...vm.videoDuration)
+                            Slider(value: $vm.options.trimEndSeconds, in: min(vm.videoDuration, vm.options.trimStartSeconds + 0.5)...min(vm.videoDuration, vm.options.trimStartSeconds + 300.0))
                         }
                     }
                     .padding(10)
@@ -248,7 +248,7 @@ struct RootView: View {
     // MARK: - Section 4: Quick Tuning Sliders
 
     private var stepQuickTuning: some View {
-        card(index: "4", title: "Tinh chỉnh siêu nét (Metal GPU)", subtitle: vm.hasEnhancer ? "Đã kích hoạt GFPGAN 512x512 Enhancer" : "CAS Sharpen + CIE LAB + Film Grain") {
+        card(index: "4", title: "Tinh chỉnh siêu nét (Metal GPU)", subtitle: vm.hasEnhancer ? "GFPGAN 512x512 • Chống vật cản GPU" : "Quét pixel 256x256 • Chống vật cản • CIE LAB") {
             VStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 3) {
                     HStack {
@@ -272,7 +272,9 @@ struct RootView: View {
                 }
                 Toggle("Cân màu da CIE LAB theo ánh sáng video", isOn: $vm.options.colorMatch)
                     .font(.caption)
-                Toggle("Bảo vệ tóc mái che khuất trán", isOn: $vm.options.hairProtection)
+                Toggle("Tự quét vật cản (kính, khẩu trang, khăn, tay)", isOn: $vm.options.occlusionShield)
+                    .font(.caption)
+                Toggle("Bảo vệ tóc mái & tóc che hai bên mặt", isOn: $vm.options.hairProtection)
                     .font(.caption)
                 Picker("Chất lượng xuất", selection: $vm.options.maxDimension) {
                     Text("720p").tag(CGFloat(1280))
