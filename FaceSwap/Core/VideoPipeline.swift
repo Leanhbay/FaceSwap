@@ -102,7 +102,7 @@ final class TargetTracker {
         guard !faces.isEmpty else {
             for t in 0..<boxes.count {
                 misses[t] += 1
-                if misses[t] > 4 {
+                if misses[t] > 8 {
                     boxes[t] = nil
                     euroFilters[t].reset()
                 }
@@ -140,11 +140,25 @@ final class TargetTracker {
                     let iou = TargetTracker.iou(known, f.box)
                     if iou > bestScore { bestScore = iou; best = i }
                 }
-                if bestScore < 0.18 { best = -1; bestScore = 0 }
+                if bestScore < 0.14 { best = -1; bestScore = 0 }
+
+                // Small-face center-proximity fallback (prevents dropping tiny distant faces that shift by >15px)
+                if best < 0 {
+                    let maxDist = max(known.width, known.height) * 1.85
+                    var bestProx: CGFloat = 0
+                    for (i, f) in faces.enumerated() where !used.contains(i) {
+                        let dist = hypot(f.center.x - known.midX, f.center.y - known.midY)
+                        let sizeRatio = min(f.box.width, known.width) / max(1, max(f.box.width, known.width))
+                        if dist < maxDist && sizeRatio > 0.45 {
+                            let score = (1.0 - dist / maxDist) * sizeRatio
+                            if score > bestProx { bestProx = score; best = i }
+                        }
+                    }
+                }
             }
 
             if best < 0, !embeddings[t].isEmpty {
-                var bestCos: Float = 0.34
+                var bestCos: Float = 0.27 // Sensitive threshold handles both close-up and small/distant faces
                 for i in 0..<faces.count where !used.contains(i) {
                     if let emb = embeddingForFace(i) {
                         let sim = MLUtil.cosine(embeddings[t], emb)
@@ -196,7 +210,7 @@ final class TargetTracker {
                 result.append((targetIndex: t, face: f, smoothPoints: filtered))
             } else {
                 misses[t] += 1
-                if misses[t] > 4 {
+                if misses[t] > 8 {
                     boxes[t] = nil
                     prevPoints[t] = nil
                     euroFilters[t].reset()

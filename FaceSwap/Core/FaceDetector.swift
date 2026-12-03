@@ -46,28 +46,196 @@ struct DetectedFace {
     var center: CGPoint { CGPoint(x: box.midX, y: box.midY) }
 }
 
-/// Thin wrapper around Vision. No bundled detection model needed -> saves ~340MB.
+/// High-Sensitivity Coarse-to-Fine Vision Face Detector:
+/// - Full-frame Vision Revision 3 pass for normal/large faces
+/// - Automatic VNDetectFaceRectanglesRequest + 2x2 overlapping tiled rescue for tiny/distant faces
+/// - Automatic 320x320 magnified ROI re-detection on small faces (<110px) for sub-pixel landmarks & micro-expressions!
 final class FaceDetector {
-    private let request = VNDetectFaceLandmarksRequest()
+    private let landmarksRequest = VNDetectFaceLandmarksRequest()
+    private let rectRequest = VNDetectFaceRectanglesRequest()
     private let sequenceHandler = VNSequenceRequestHandler()
+    private let roiContext = CIContext(options: [.useSoftwareRenderer: false, .cacheIntermediates: false])
 
     init() {
-        request.revision = VNDetectFaceLandmarksRequestRevision3
+        landmarksRequest.revision = VNDetectFaceLandmarksRequestRevision3
+        rectRequest.revision = VNDetectFaceRectanglesRequestRevision3
     }
 
-    func detect(in pixelBuffer: CVPixelBuffer) throws -> [DetectedFace] {
+    func detect(in pixelBuffer: CVPixelBuffer, deepSmallFaceScan: Bool = true) throws -> [DetectedFace] {
+        let w = CVPixelBufferGetWidth(pixelBuffer)
+        let h = CVPixelBufferGetHeight(pixelBuffer)
         let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: .up, options: [:])
-        try handler.perform([request])
-        return try Self.parse(request.results, width: CVPixelBufferGetWidth(pixelBuffer), height: CVPixelBufferGetHeight(pixelBuffer))
+        try handler.perform([landmarksRequest])
+        var faces = Self.parse(landmarksRequest.results, width: w, height: h)
+
+        if deepSmallFaceScan {
+            faces = rescueAndRefineSmallFaces(pixelBuffer: pixelBuffer, existing: faces, width: w, height: h, allowTiledSearch: true)
+        }
+        return faces.sorted { $0.area > $1.area }
     }
 
-    /// Detect on consecutive frames reusing the previous frame as a hint (faster + more stable).
+    /// Detect on consecutive frames reusing the previous frame as a hint + automatic small-face ROI refinement.
     func detectTracked(in pixelBuffer: CVPixelBuffer) throws -> [DetectedFace] {
-        try sequenceHandler.perform([request], on: pixelBuffer, orientation: .up)
-        return try Self.parse(request.results, width: CVPixelBufferGetWidth(pixelBuffer), height: CVPixelBufferGetHeight(pixelBuffer))
+        let w = CVPixelBufferGetWidth(pixelBuffer)
+        let h = CVPixelBufferGetHeight(pixelBuffer)
+        try sequenceHandler.perform([landmarksRequest], on: pixelBuffer, orientation: .up)
+        var faces = Self.parse(landmarksRequest.results, width: w, height: h)
+
+        // If full-frame missed small faces or detected small faces (<105px), run fast coarse-to-fine ROI rescue
+        let needsRescue = faces.isEmpty || faces.contains(where: { min($0.box.width, $0.box.height) < 105 })
+        if needsRescue {
+            faces = rescueAndRefineSmallFaces(pixelBuffer: pixelBuffer, existing: faces, width: w, height: h, allowTiledSearch: faces.isEmpty)
+        }
+        return faces.sorted { $0.area > $1.area }
     }
 
-    private static func parse(_ observations: [VNFaceObservation]?, width: Int, height: Int) throws -> [DetectedFace] {
+    /// Finds tiny faces missed by full-frame landmarking and magnifies small face ROIs to 320x320 for ultra-sharp landmarks.
+    private func rescueAndRefineSmallFaces(pixelBuffer: CVPixelBuffer,
+                                           existing: [DetectedFace],
+                                           width: Int,
+                                           height: Int,
+                                           allowTiledSearch: Bool) -> [DetectedFace] {
+        var result: [DetectedFace] = []
+        result.reserveCapacity(max(existing.count, 4))
+
+        let fullCI = CIImage(cvPixelBuffer: pixelBuffer)
+        let fullRect = CGRect(x: 0, y: 0, width: width, height: height)
+
+        // 1. Refine any already-detected small faces (< 105px) on a magnified 320x320 crop
+        for f in existing {
+            if min(f.box.width, f.box.height) < 105 {
+                if let refined = detectInMagnifiedROI(fullCI: fullCI, frameRect: fullRect, approxBox: f.box) {
+                    result.append(refined)
+                } else {
+                    result.append(f)
+                }
+            } else {
+                result.append(f)
+            }
+        }
+
+        // 2. Run sensitive VNDetectFaceRectanglesRequest to catch tiny faces that VNDetectFaceLandmarksRequest skipped
+        let rectHandler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: .up, options: [:])
+        if (try? rectHandler.perform([rectRequest])) != nil, let rects = rectRequest.results {
+            for obs in rects {
+                let nb = obs.boundingBox
+                let box = CGRect(x: nb.minX * CGFloat(width),
+                                 y: (1 - nb.maxY) * CGFloat(height),
+                                 width: nb.width * CGFloat(width),
+                                 height: nb.height * CGFloat(height))
+                guard box.width >= 10, box.height >= 10 else { continue }
+                let alreadyFound = result.contains { Self.iou($0.box, box) > 0.25 }
+                if !alreadyFound, let refined = detectInMagnifiedROI(fullCI: fullCI, frameRect: fullRect, approxBox: box) {
+                    result.append(refined)
+                }
+            }
+        }
+
+        // 3. If still zero faces on wide/distant shots, scan 4 overlapping high-res tiles (2x effective resolution!)
+        if result.isEmpty && allowTiledSearch {
+            let tw = CGFloat(width) * 0.58
+            let th = CGFloat(height) * 0.58
+            let tiles: [CGRect] = [
+                CGRect(x: 0, y: 0, width: tw, height: th),
+                CGRect(x: CGFloat(width) - tw, y: 0, width: tw, height: th),
+                CGRect(x: 0, y: CGFloat(height) - th, width: tw, height: th),
+                CGRect(x: CGFloat(width) - tw, y: CGFloat(height) - th, width: tw, height: th)
+            ]
+            for tile in tiles {
+                let tileFound = detectInCrop(fullCI: fullCI, frameRect: fullRect, cropTopLeft: tile, targetMaxDim: 960)
+                for tf in tileFound {
+                    if !result.contains(where: { Self.iou($0.box, tf.box) > 0.25 }) {
+                        // Further magnify tiny tile detections for sub-pixel landmarks
+                        if min(tf.box.width, tf.box.height) < 95,
+                           let refined = detectInMagnifiedROI(fullCI: fullCI, frameRect: fullRect, approxBox: tf.box) {
+                            result.append(refined)
+                        } else {
+                            result.append(tf)
+                        }
+                    }
+                }
+            }
+        }
+
+        return result
+    }
+
+    private func detectInMagnifiedROI(fullCI: CIImage, frameRect: CGRect, approxBox: CGRect) -> DetectedFace? {
+        let pad = max(approxBox.width, approxBox.height) * 1.15
+        let roi = CGRect(
+            x: approxBox.midX - pad,
+            y: approxBox.midY - pad,
+            width: pad * 2.0,
+            height: pad * 2.0
+        ).intersection(frameRect).integral
+        guard roi.width >= 14, roi.height >= 14 else { return nil }
+        let found = detectInCrop(fullCI: fullCI, frameRect: frameRect, cropTopLeft: roi, targetMaxDim: 320)
+        // Pick face closest to approxBox center
+        return found.min { a, b in
+            hypot(a.center.x - approxBox.midX, a.center.y - approxBox.midY) <
+            hypot(b.center.x - approxBox.midX, b.center.y - approxBox.midY)
+        }
+    }
+
+    private func detectInCrop(fullCI: CIImage, frameRect: CGRect, cropTopLeft: CGRect, targetMaxDim: CGFloat) -> [DetectedFace] {
+        // CIImage uses bottom-left origin; convert top-left crop rect -> CIImage bottom-left rect
+        let ciCrop = CGRect(
+            x: cropTopLeft.origin.x,
+            y: frameRect.height - cropTopLeft.maxY,
+            width: cropTopLeft.width,
+            height: cropTopLeft.height
+        )
+        let cropped = fullCI.cropped(to: ciCrop)
+        let shifted = cropped.transformed(by: CGAffineTransform(translationX: -ciCrop.origin.x, y: -ciCrop.origin.y))
+        let scale = max(1.0, targetMaxDim / max(cropTopLeft.width, cropTopLeft.height))
+        let upscaled = shifted.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        let outW = max(16, Int((cropTopLeft.width * scale).rounded()))
+        let outH = max(16, Int((cropTopLeft.height * scale).rounded()))
+        guard let cg = roiContext.createCGImage(upscaled, from: CGRect(x: 0, y: 0, width: outW, height: outH)) else {
+            return []
+        }
+
+        let req = VNDetectFaceLandmarksRequest()
+        req.revision = VNDetectFaceLandmarksRequestRevision3
+        let handler = VNImageRequestHandler(cgImage: cg, orientation: .up, options: [:])
+        guard (try? handler.perform([req])) != nil else { return [] }
+
+        let localFaces = Self.parse(req.results, width: outW, height: outH)
+        let invScale = 1.0 / scale
+        return localFaces.map { lf in
+            let mapPt: (CGPoint) -> CGPoint = { p in
+                CGPoint(x: cropTopLeft.origin.x + p.x * invScale,
+                        y: cropTopLeft.origin.y + p.y * invScale)
+            }
+            let mappedBox = CGRect(
+                x: cropTopLeft.origin.x + lf.box.origin.x * invScale,
+                y: cropTopLeft.origin.y + lf.box.origin.y * invScale,
+                width: lf.box.width * invScale,
+                height: lf.box.height * invScale
+            )
+            return DetectedFace(
+                box: mappedBox,
+                points: lf.points.map(mapPt),
+                contourPoints: lf.contourPoints.map(mapPt),
+                innerMouthPoints: lf.innerMouthPoints.map(mapPt),
+                expression: lf.expression,
+                geometry: lf.geometry,
+                score: lf.score,
+                yawDeg: lf.yawDeg,
+                pitchDeg: lf.pitchDeg
+            )
+        }
+    }
+
+    private static func iou(_ a: CGRect, _ b: CGRect) -> CGFloat {
+        let inter = a.intersection(b)
+        guard !inter.isNull, inter.width > 0, inter.height > 0 else { return 0 }
+        let i = inter.width * inter.height
+        let u = a.width * a.height + b.width * b.height - i
+        return u > 0 ? i / u : 0
+    }
+
+    private static func parse(_ observations: [VNFaceObservation]?, width: Int, height: Int) -> [DetectedFace] {
         guard let observations = observations, !observations.isEmpty else { return [] }
         var out: [DetectedFace] = []
         out.reserveCapacity(observations.count)
@@ -78,7 +246,7 @@ final class FaceDetector {
                              y: (1 - nb.maxY) * CGFloat(height),
                              width: nb.width * CGFloat(width),
                              height: nb.height * CGFloat(height))
-            guard box.width > 12, box.height > 12 else { continue }
+            guard box.width >= 10, box.height >= 10 else { continue }
 
             guard let pts = fivePoints(obs, width: width, height: height) else { continue }
             let contour = facePolygon(obs, width: width, height: height)
@@ -125,8 +293,6 @@ final class FaceDetector {
         return CGPoint(x: nx * CGFloat(width), y: (1 - ny) * CGFloat(height))
     }
 
-
-
     private static func computeGeometry(points pts: [CGPoint], contour: [CGPoint]) -> FaceGeometryMetrics {
         guard pts.count == 5, contour.count >= 5 else { return .neutral }
         let eyeDist = max(1.0, hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y))
@@ -147,7 +313,6 @@ final class FaceDetector {
         let b = obs.boundingBox
         let eyeDist = max(1.0, hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y))
 
-        // 1. Smile intensity: mouth width relative to inter-eye distance + upward corner lift
         let mouthWidth = hypot(pts[4].x - pts[3].x, pts[4].y - pts[3].y)
         let widthRatio = Float(mouthWidth / eyeDist)
         var smile = min(max((widthRatio - 0.62) / 0.36, 0.0), 1.0)
@@ -160,7 +325,6 @@ final class FaceDetector {
             smile = min(max(smile * 0.65 + liftBonus * 0.35, 0.0), 1.0)
         }
 
-        // 2. Mouth open ratio from innerLips vertical span
         var mouthOpen: Float = 0.0
         if let inner = lm.innerLips, inner.pointCount >= 4 {
             let iPts = inner.normalizedPoints.map { toPixel($0, box: b, width: width, height: height) }
@@ -169,7 +333,6 @@ final class FaceDetector {
             mouthOpen = min(max(Float((maxY - minY) / eyeDist) / 0.35, 0.0), 1.0)
         }
 
-        // 3. Eye openness ratio (detects blinking / smiling squint)
         func eyeOpen(_ region: VNFaceLandmarkRegion2D?) -> Float? {
             guard let r = region, r.pointCount >= 4 else { return nil }
             let ep = r.normalizedPoints.map { toPixel($0, box: b, width: width, height: height) }
@@ -181,14 +344,12 @@ final class FaceDetector {
         let eR = eyeOpen(lm.rightEye) ?? 0.85
         let avgEye = (eL + eR) * 0.5
 
-        // 4. Per-side eyebrow vertical lock (prevents eyebrow drift/double-brow during expressions)
         func browOffsetY(_ reg: VNFaceLandmarkRegion2D?, eyeRefY: CGFloat) -> (gap: Float, delta: Float) {
             guard let r = reg, r.pointCount > 0 else { return (0.24, 0.0) }
             var sumY: CGFloat = 0
             for np in r.normalizedPoints { sumY += toPixel(np, box: b, width: width, height: height).y }
             let meanY = sumY / CGFloat(r.pointCount)
             let gap = Float((eyeRefY - meanY) / eyeDist)
-            // Neutral brow-to-eye gap is ~0.24 * eyeDist; convert deviation into clamped aligned-UV shift
             let rawDelta = (0.24 - gap) * 0.26
             let clamped = min(max(rawDelta, -0.042), 0.042)
             return (gap, clamped)
@@ -214,7 +375,6 @@ final class FaceDetector {
         return inner.normalizedPoints.map { toPixel($0, box: b, width: width, height: height) }
     }
 
-    /// Builds a closed polygon from Vision's faceContour + extrapolated forehead above eyebrows.
     private static func facePolygon(_ obs: VNFaceObservation, width: Int, height: Int) -> [CGPoint] {
         guard let lm = obs.landmarks, let contour = lm.faceContour, contour.pointCount >= 5 else {
             return []
@@ -263,7 +423,6 @@ final class FaceDetector {
               let eyeR = centroid(lm.rightPupil) ?? centroid(lm.rightEye),
               let noseCenter = centroid(lm.nose) else { return nil }
 
-        // Use exact nose tip (end of noseCrest blended with nose centroid) for zero nose/mouth vertical drift
         let nose: CGPoint
         if let crest = lm.noseCrest, crest.pointCount > 0, let tipNorm = crest.normalizedPoints.last {
             let tip = px(tipNorm)
@@ -285,17 +444,17 @@ final class FaceDetector {
         let (e1, e2) = eyeL.x <= eyeR.x ? (eyeL, eyeR) : (eyeR, eyeL)
         let (m1, m2) = leftCorner.x <= rightCorner.x ? (leftCorner, rightCorner) : (rightCorner, leftCorner)
 
-        // Geometric sanity guard: prevent collapsed/crossed landmarks from causing warped or distorted swaps
+        // Small-face-friendly sanity guard (works cleanly down to 16px distant faces!)
         let eyeDist = hypot(e2.x - e1.x, e2.y - e1.y)
         let mouthDist = hypot(m2.x - m1.x, m2.y - m1.y)
         let eyeMidY = (e1.y + e2.y) * 0.5
         let mouthMidY = (m1.y + m2.y) * 0.5
         let boxW = b.width * CGFloat(width)
-        guard eyeDist >= max(6.0, boxW * 0.14),
-              mouthDist >= max(4.0, eyeDist * 0.25),
-              mouthMidY > eyeMidY + eyeDist * 0.30,
-              nose.y > eyeMidY - eyeDist * 0.15,
-              nose.y < mouthMidY + eyeDist * 0.15 else {
+        guard eyeDist >= max(3.5, boxW * 0.12),
+              mouthDist >= max(2.5, eyeDist * 0.22),
+              mouthMidY > eyeMidY + eyeDist * 0.25,
+              nose.y > eyeMidY - eyeDist * 0.18,
+              nose.y < mouthMidY + eyeDist * 0.18 else {
             return nil
         }
 
@@ -318,7 +477,6 @@ enum FrameImage {
         return UIImage(cgImage: cg)
     }
 
-    /// Crops a square-ish thumbnail around a face box.
     static func thumbnail(from pixelBuffer: CVPixelBuffer, face: CGRect, size: CGFloat = 220) -> UIImage? {
         guard let cg = cgImage(from: pixelBuffer) else { return nil }
         let full = CGRect(x: 0, y: 0, width: cg.width, height: cg.height)

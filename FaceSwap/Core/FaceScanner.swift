@@ -36,7 +36,7 @@ final class FaceScanner {
         generator.appliesPreferredTrackTransform = true
         generator.requestedTimeToleranceBefore = CMTime(seconds: 0.15, preferredTimescale: 600)
         generator.requestedTimeToleranceAfter = CMTime(seconds: 0.15, preferredTimescale: 600)
-        generator.maximumSize = CGSize(width: 1280, height: 1280)
+        generator.maximumSize = CGSize(width: 1920, height: 1920)
 
         var found: [FaceCandidate] = []
 
@@ -46,11 +46,11 @@ final class FaceScanner {
             guard let cg = try? await generator.image(at: time).image else { continue }
 
             let buffer = try Self.pixelBuffer(from: cg)
-            guard let faces = try? detector.detect(in: buffer), !faces.isEmpty else { continue }
+            guard let faces = try? detector.detect(in: buffer, deepSmallFaceScan: true), !faces.isEmpty else { continue }
 
             for face in faces {
                 // skip tiny background faces
-                let minSide = min(CGFloat(cg.width), CGFloat(cg.height)) * 0.06
+                let minSide = max(16.0, min(CGFloat(cg.width), CGFloat(cg.height)) * 0.018)
                 if face.box.width < minSide { continue }
 
                 guard let toFace = FaceAlign.similarity(from: face.points,
