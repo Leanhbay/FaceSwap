@@ -102,7 +102,8 @@ final class LocalVaultStore {
         let sizeMB = bytes / (1024.0 * 1024.0)
 
         let asset = AVURLAsset(url: dstURL)
-        let dur = (try? await CMTimeGetSeconds(asset.load(.duration))) ?? 0
+        let durCM = (try? await asset.load(.duration)) ?? .zero
+        let dur = CMTimeGetSeconds(durCM)
         let gen = AVAssetImageGenerator(asset: asset)
         gen.appliesPreferredTrackTransform = true
         gen.maximumSize = CGSize(width: 480, height: 480)
