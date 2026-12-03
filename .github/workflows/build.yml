@@ -1,0 +1,85 @@
+name: Build FaceSwap Pro Unsigned IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      include_enhancer:
+        description: "Tích hợp thêm GFPGANv1.4 Enhancer 512x512 (siêu nét hơn, file IPA nặng hơn ~95MB)"
+        required: false
+        default: true
+        type: boolean
+  push:
+    branches: [main, master]
+
+concurrency:
+  group: ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 150
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Cache Core ML models
+        uses: actions/cache@v4
+        with:
+          path: FaceSwap/Resources/Models
+          key: coreml-pro-v3-${{ inputs.include_enhancer || 'true' }}-${{ hashFiles('tools/convert_models.py') }}
+
+      - name: Download ONNX & Convert to Core ML (.mlpackage)
+        run: |
+          set -euo pipefail
+          mkdir -p FaceSwap/Resources/Models
+          ENH_FLAG=""
+          if [ "${{ inputs.include_enhancer }}" != "false" ]; then
+            ENH_FLAG="--with-enhancer"
+          fi
+          if [ -f FaceSwap/Resources/Models/inswapper.mlpackage/Manifest.json ] &&              [ -f FaceSwap/Resources/Models/w600k_r50.mlpackage/Manifest.json ] &&              [ -f FaceSwap/Resources/Models/emap.bin ]; then
+            echo "== Core ML models loaded from cache =="
+          else
+            python -m pip install --upgrade pip
+            python -m pip install -r tools/requirements.txt
+            python tools/convert_models.py --out FaceSwap/Resources/Models $ENH_FLAG
+          fi
+          du -sh FaceSwap/Resources/Models
+          ls -la FaceSwap/Resources/Models
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate --spec project.yml
+
+      - name: Build unsigned iOS app (Swift + C++17 + Metal + CoreML)
+        run: |
+          set -euo pipefail
+          xcodebuild             -project FaceSwap.xcodeproj             -target FaceSwap             -configuration Release             -sdk iphoneos             ARCHS=arm64             ONLY_ACTIVE_ARCH=NO             SYMROOT="$PWD/build"             CODE_SIGNING_ALLOWED=NO             CODE_SIGNING_REQUIRED=NO             CODE_SIGN_IDENTITY=""             build
+
+      - name: Package unsigned .ipa
+        run: |
+          set -euo pipefail
+          APP=$(find build -name "FaceSwap.app" -maxdepth 5 -print -quit)
+          echo "App bundle: $APP"
+          test -d "$APP"
+          rm -rf out && mkdir -p out/Payload
+          cp -R "$APP" out/Payload/
+          cd out
+          zip -qry FaceSwap-Pro-unsigned.ipa Payload
+          ls -lh FaceSwap-Pro-unsigned.ipa
+
+      - name: Upload FaceSwap-Pro-unsigned.ipa
+        uses: actions/upload-artifact@v4
+        with:
+          name: FaceSwap-Pro-unsigned-ipa
+          path: out/FaceSwap-Pro-unsigned.ipa
+          retention-days: 30
+          if-no-files-found: error
