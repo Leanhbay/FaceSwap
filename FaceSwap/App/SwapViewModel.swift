@@ -80,6 +80,19 @@ final class SwapViewModel: ObservableObject {
     @Published var thermalWarning: Bool = false
     @Published var outputURL: URL?
     @Published var hint: String = ""
+    @Published var backgroundEnabled: Bool = true
+    @Published var savedVideos: [SavedSwapVideo] = []
+    @Published var savedFaces: [SavedFaceProfile] = []
+
+    init() {
+        reloadVault()
+        BackgroundRenderManager.shared.requestNotificationPermission()
+    }
+
+    func reloadVault() {
+        savedVideos = LocalVaultStore.shared.loadVideos()
+        savedFaces = LocalVaultStore.shared.loadFaces()
+    }
 
     private var pipeline: VideoPipeline?
     private var workTask: Task<Void, Never>?
@@ -195,7 +208,9 @@ final class SwapViewModel: ObservableObject {
                         statusText: angleNote,
                         isValid: true
                     )
-                    self.hint = "Đã nhận mặt \(slot.rawValue) (\(angleNote)) · Độ chính xác 3D: \(self.accuracyPercent)%"
+                    self.hint = "Đã lưu góc \(slot.rawValue) · 3D: \(self.accuracyPercent)%"
+                    LocalVaultStore.shared.saveFaceProfile(name: "", slots: self.slots)
+                    self.savedFaces = LocalVaultStore.shared.loadFaces()
                 }
             } catch {
                 await MainActor.run {
@@ -228,7 +243,9 @@ final class SwapViewModel: ObservableObject {
                         isValid: true
                     )
                     self.selectedIDs.insert(targetID)
-                    self.hint = "Đã gắn ảnh khuôn mặt riêng cho người được chọn ✔"
+                    self.hint = "Đã gắn & lưu khuôn mặt riêng ✔"
+                    LocalVaultStore.shared.saveSingleFace(name: "", thumb: thumb, embedding: emb, yaw: yaw, pitch: pitch)
+                    self.savedFaces = LocalVaultStore.shared.loadFaces()
                 }
             } catch {
                 await MainActor.run {
@@ -331,6 +348,71 @@ final class SwapViewModel: ObservableObject {
         return (emb, thumb, face.yawDeg, face.pitchDeg)
     }
 
+    // MARK: - Vault (Saved Faces & Saved Videos)
+
+    func applySavedFace(_ profile: SavedFaceProfile) {
+        var loaded: [SourceAngleSlot: SourceSlotState] = [:]
+        for angle in profile.angles {
+            if let slot = SourceAngleSlot(rawValue: angle.slotRaw) {
+                loaded[slot] = SourceSlotState(
+                    thumb: LocalVaultStore.shared.faceThumb(fileName: angle.thumbFileName),
+                    embedding: angle.embedding,
+                    detectedYaw: angle.yawDeg,
+                    detectedPitch: angle.pitchDeg,
+                    statusText: "Đã lưu",
+                    isValid: true
+                )
+            }
+        }
+        if !loaded.isEmpty {
+            slots = loaded
+            hint = "Đã nạp \(profile.name) (\(profile.angleCount) góc · 3D \(accuracyPercent)%)"
+        }
+    }
+
+    func assignSavedFace(_ profile: SavedFaceProfile, to targetID: UUID) {
+        guard let primary = profile.angles.first(where: { $0.slotRaw == SourceAngleSlot.front.rawValue }) ?? profile.angles.first else { return }
+        customSources[targetID] = SourceSlotState(
+            thumb: LocalVaultStore.shared.faceThumb(fileName: primary.thumbFileName),
+            embedding: primary.embedding,
+            detectedYaw: primary.yawDeg,
+            detectedPitch: primary.pitchDeg,
+            statusText: profile.name,
+            isValid: true
+        )
+        selectedIDs.insert(targetID)
+        hint = "Đã ghép \(profile.name) vào người được chọn"
+    }
+
+    func deleteSavedFace(_ profile: SavedFaceProfile) {
+        LocalVaultStore.shared.deleteFace(profile)
+        savedFaces = LocalVaultStore.shared.loadFaces()
+    }
+
+    func deleteSavedVideo(_ item: SavedSwapVideo) {
+        if outputURL == LocalVaultStore.shared.videoURL(for: item) {
+            outputURL = nil
+        }
+        LocalVaultStore.shared.deleteVideo(item)
+        savedVideos = LocalVaultStore.shared.loadVideos()
+    }
+
+    func saveVideoToPhotos(_ url: URL) {
+        PHPhotoLibrary.requestAuthorization(for: .addOnly) { [weak self] status in
+            guard status == .authorized || status == .limited else {
+                Task { @MainActor in self?.hint = "Chưa cấp quyền Ảnh" }
+                return
+            }
+            PHPhotoLibrary.shared().performChanges {
+                PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: url)
+            } completionHandler: { ok, err in
+                Task { @MainActor in
+                    self?.hint = ok ? "Đã lưu vào Thư viện Ảnh ✔" : (err?.localizedDescription ?? "Lưu thất bại")
+                }
+            }
+        }
+    }
+
     // MARK: - Run Render
 
     func start() {
@@ -358,7 +440,11 @@ final class SwapViewModel: ObservableObject {
         workTask = Task { [weak self] in
             guard let self = self else { return }
             do {
-                await MainActor.run { UIApplication.shared.isIdleTimerDisabled = true }
+                let useBg = await MainActor.run {
+                    UIApplication.shared.isIdleTimerDisabled = true
+                    return self.backgroundEnabled
+                }
+                BackgroundRenderManager.shared.beginBackgroundWork(keepAliveAudio: useBg)
                 let pipe = VideoPipeline()
                 await MainActor.run { self.pipeline = pipe }
                 let customMap = await MainActor.run { self.customSources }
@@ -397,14 +483,19 @@ final class SwapViewModel: ObservableObject {
                     }
                 }
 
+                let archived = await LocalVaultStore.shared.archiveSwappedVideo(from: outURL, title: self.videoName)
+                let finalURL = archived.map { LocalVaultStore.shared.videoURL(for: $0) } ?? outURL
+                BackgroundRenderManager.shared.endBackgroundWork(notifySuccess: true)
                 await MainActor.run {
                     UIApplication.shared.isIdleTimerDisabled = false
-                    self.outputURL = outURL
+                    self.outputURL = finalURL
+                    self.savedVideos = LocalVaultStore.shared.loadVideos()
                     self.progress = 1
                     self.phase = .done
-                    self.hint = "Hoàn tất! Kéo thanh so sánh Trước/Sau hoặc lưu về Photos."
+                    self.hint = "Hoàn tất & đã lưu vào Kho ✔"
                 }
             } catch {
+                BackgroundRenderManager.shared.endBackgroundWork(notifySuccess: false)
                 await MainActor.run {
                     UIApplication.shared.isIdleTimerDisabled = false
                     self.phase = .failed(error.localizedDescription)
@@ -416,6 +507,7 @@ final class SwapViewModel: ObservableObject {
 
     func cancel() {
         UIApplication.shared.isIdleTimerDisabled = false
+        BackgroundRenderManager.shared.endBackgroundWork(notifySuccess: false)
         pipeline?.isCancelled = true
         workTask?.cancel()
         phase = .idle
