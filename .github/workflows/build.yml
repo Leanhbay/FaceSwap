@@ -11,6 +11,9 @@ on:
   push:
     branches: [main, master]
 
+permissions:
+  contents: write
+
 concurrency:
   group: ipa-${{ github.ref }}
   cancel-in-progress: true
@@ -83,7 +86,7 @@ jobs:
             CODE_SIGN_IDENTITY="" \
             build
 
-      - name: Package unsigned .ipa
+      - name: Package & verify unsigned .ipa
         run: |
           set -euo pipefail
           APP=$(find build -name "FaceSwap.app" -maxdepth 5 -print -quit)
@@ -97,12 +100,31 @@ jobs:
           cp -R "$APP" out/Payload/
           cd out
           zip -qry FaceSwap-Pro-unsigned.ipa Payload
+          unzip -tq FaceSwap-Pro-unsigned.ipa
           ls -lh FaceSwap-Pro-unsigned.ipa
 
-      - name: Upload FaceSwap-Pro-unsigned.ipa
+      - name: Publish direct .ipa to GitHub Releases (no ZIP wrapper)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="latest-ipa"
+          NOTES="Build #${{ github.run_number }} (${{ github.sha }}) — Tải thẳng file FaceSwap-Pro-unsigned.ipa bên dưới, không cần giải nén."
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" out/FaceSwap-Pro-unsigned.ipa --clobber
+            gh release edit "$TAG" --title "FaceSwap Pro Unsigned IPA (Latest)" --notes "$NOTES" --latest
+          else
+            gh release create "$TAG" out/FaceSwap-Pro-unsigned.ipa \
+              --title "FaceSwap Pro Unsigned IPA (Latest)" \
+              --notes "$NOTES" \
+              --latest
+          fi
+
+      - name: Upload FaceSwap-Pro-unsigned.ipa (Artifact backup)
         uses: actions/upload-artifact@v4
         with:
           name: FaceSwap-Pro-unsigned-ipa
           path: out/FaceSwap-Pro-unsigned.ipa
+          compression-level: 0
           retention-days: 30
           if-no-files-found: error
