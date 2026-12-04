@@ -26,10 +26,12 @@ HYPERSWAP_URLS = [
 ]
 
 XSEG_URLS = [
+    "https://huggingface.co/facefusion/models-3.2.0/resolve/main/xseg_3.onnx",
     "https://huggingface.co/facefusion/models-3.1.0/resolve/main/xseg_1.onnx",
 ]
 
 BISENET_URLS = [
+    "https://huggingface.co/facefusion/models-3.0.0/resolve/main/bisenet_resnet_34.onnx",
     "https://huggingface.co/facefusion/models-3.1.0/resolve/main/bisenet_resnet_18.onnx",
 ]
 
