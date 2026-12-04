@@ -40,14 +40,15 @@ final class FaceFusionMasker {
             self.xsegModel = nil; self.xsegInName = nil; self.xsegOutName = nil; self.xsegNHWC = true; self.xsegInput = nil
         }
 
-        // Load BiSeNet ResNet-18 19-Class Face Parser (512x512)
+        // Load BiSeNet ResNet-34/18 19-Class Face Parser (512x512)
+        // Always sort output keys so we pick the primary feat_out head (e.g. var_785), never auxiliary heads!
         if let url = FaceModels.faceParser,
            let m = try? MLModel(contentsOf: url, configuration: cfg),
            let inp = m.modelDescription.inputDescriptionsByName.first,
-           let out = m.modelDescription.outputDescriptionsByName.first {
+           let primaryOut = m.modelDescription.outputDescriptionsByName.keys.sorted().first {
             self.bisenetModel = m
             self.bisenetInName = inp.key
-            self.bisenetOutName = out.key
+            self.bisenetOutName = primaryOut
             self.bisenetInput = try? MLUtil.makeInput(shape: [1, 3, 512, 512])
         } else {
             self.bisenetModel = nil; self.bisenetInName = nil; self.bisenetOutName = nil; self.bisenetInput = nil
