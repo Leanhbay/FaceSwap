@@ -1,5 +1,6 @@
 numpy<2
 onnx>=1.15
+onnxsim>=0.4.36
 onnx2torch>=1.5
 torch>=2.1
 coremltools>=8.0

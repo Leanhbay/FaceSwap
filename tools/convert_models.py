@@ -1,8 +1,25 @@
 #!/usr/bin/env python3
 """
-Chuyển đổi trọn bộ model chuẩn FaceFusion sang Core ML cho iOS (v8.1 — Subprocess-Isolated, Zero OOM):
-Mỗi model chạy trong một tiến trình con độc lập để giải phóng 100% RAM sau mỗi model,
-tránh lỗi GitHub Actions runner bị tràn bộ nhớ (lost communication with the server).
+Chuyển đổi trọn bộ model chuẩn FaceFusion + InsightFace SCRFD-10GF sang Core ML cho iOS
+(v12.0 — Full Bundle, Subprocess-Isolated, Zero OOM, ONNX Graph Sanitizer, Smart 1.65 GB Budget):
+
+- Mỗi model chạy trong tiến trình con độc lập -> giải phóng 100% RAM sau từng model.
+- Tích hợp trọn bộ:
+  1. w600k_r50.mlpackage      (ArcFace ResNet-50 512-d identity, FP16 ANE)
+  2. scrfd_10g.mlpackage      (SCRFD-10GF 640px neural face detector + 5 keypoints, trích từ buffalo_l.zip, FP16 ANE)
+  3. hyperswap_256.mlpackage  (HyperSwap 1C/1B 256px face swapper, fallback inswapper_128)
+  4. xseg_1.mlpackage         (XSeg-1 neural occluder 256px, FP16 ANE)
+  5. xseg_3.mlpackage         (XSeg-3 dual-occluder ensemble 256px, FP16 ANE)
+  6. bisenet_18.mlpackage     (BiSeNet ResNet-34/18 19-class face parser 512px, FP16 ANE)
+  7. fan68.mlpackage          (2DFAN4 68-point 3D facial landmarker 256px, FP16 ANE)
+  8. gpen_512.mlpackage       (GPEN-BFR-512 face restorer, fallback gpen_256, FP16 Metal GPU)
+  9. span_x4.mlpackage        (SPAN Kendata x4 super-resolution 128px tile, ~1 MB FP16 ANE)
+ 10. lp_feature / lp_motion / lp_stitcher / lp_eye_retarget / lp_lip_retarget / lp_generator
+                              (LivePortrait 6-model neural expression restorer & retargeter)
+ 11. codeformer.mlpackage     (CodeFormer Transformer codebook restorer 512px)
+- Tự động chuẩn hóa đồ thị ONNX (đóng băng shape động, nâng FP16 -> FP32 trước trace, onnxsim simplify,
+  tự thử chuyển đổi opset 17 / 13 nếu onnx2torch kén opset) để tối đa hóa tỉ lệ convert thành công.
+- Giới hạn ngân sách tổng dung lượng <= 1.65 GB để file .ipa luôn an toàn dưới mức 2.0 GB của GitHub Releases.
 """
 
 import argparse
@@ -15,9 +32,12 @@ from pathlib import Path
 
 import numpy as np
 import onnx
-from onnx import TensorProto, numpy_helper
+from onnx import TensorProto, numpy_helper, shape_inference, version_converter
 
 BUFFALO_URL = "https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_l.zip"
+SCRFD_FALLBACK_URLS = [
+    "https://huggingface.co/RuteNL/SCRFD-face-detection-ONNX/resolve/main/10g_bnkps.onnx",
+]
 
 HYPERSWAP_URLS = [
     "https://huggingface.co/facefusion/models-3.3.0/resolve/main/hyperswap_1c_256.onnx",
@@ -52,9 +72,20 @@ INSWAPPER_FALLBACK_URLS = [
     "https://huggingface.co/ezioruan/inswapper_128.onnx/resolve/main/inswapper_128.onnx",
 ]
 
+# Keep total uncompressed Core ML models <= 1.65 GB so unsigned .ipa stays safely under GitHub Releases' 2.0 GB limit
+MAX_TOTAL_BYTES = 1_650_000_000
+
 
 def log(msg):
     print(f"[facefusion-ios] {msg}", flush=True)
+
+
+def dir_size_bytes(path: Path) -> int:
+    if not path.exists():
+        return 0
+    if path.is_file():
+        return path.stat().st_size
+    return sum(f.stat().st_size for f in path.rglob("*") if f.is_file())
 
 
 def download(url, dest: Path, min_bytes=1024):
@@ -65,8 +96,8 @@ def download(url, dest: Path, min_bytes=1024):
     tmp = dest.with_suffix(dest.suffix + ".part")
     log(f"tải {url}")
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "FaceFusion-iOS/8.1"})
-        with urllib.request.urlopen(req, timeout=180) as r, open(tmp, "wb") as f:
+        req = urllib.request.Request(url, headers={"User-Agent": "FaceFusion-iOS/12.0"})
+        with urllib.request.urlopen(req, timeout=240) as r, open(tmp, "wb") as f:
             total = int(r.headers.get("Content-Length", 0))
             done = 0
             while True:
@@ -118,16 +149,87 @@ def cast_onnx_fp16_to_fp32(model_onnx):
     return model_onnx
 
 
-def infer_input_specs(model_onnx, size_override=None):
+def freeze_dynamic_inputs(model_onnx, size_override=None):
+    """Replace dynamic symbolic dims (?, N, H, W) with static concrete dims before onnxsim & onnx2torch."""
+    initializer_names = {init.name for init in model_onnx.graph.initializer}
+    input_shapes = {}
     specs = []
     for inp in model_onnx.graph.input:
-        dims = [d.dim_value if d.dim_value > 0 else 1 for d in inp.type.tensor_type.shape.dim]
+        if inp.name in initializer_names:
+            continue
+        raw_dims = [d.dim_value if d.dim_value > 0 else 0 for d in inp.type.tensor_type.shape.dim]
+        dims = [d if d > 0 else 1 for d in raw_dims]
         if len(dims) == 4 and size_override:
-            dims = [1, 3, size_override, size_override] if (dims[1] in (1, 3)) else [1, size_override, size_override, 3]
-        elif len(dims) == 2 and dims[1] in (1, 512):
+            if raw_dims[1] in (1, 3):
+                dims = [1, raw_dims[1], size_override, size_override]
+            elif raw_dims[3] in (1, 3):
+                dims = [1, size_override, size_override, raw_dims[3]]
+            else:
+                dims = [1, 3, size_override, size_override]
+        elif len(dims) == 2 and raw_dims[1] in (0, 512):
             dims = [1, 512]
+        elif len(dims) == 3 and raw_dims[1] == 21 and raw_dims[2] == 3:
+            dims = [1, 21, 3]
+        # Write frozen dims directly into graph input tensor_type
+        for dim_proto, val in zip(inp.type.tensor_type.shape.dim, dims):
+            dim_proto.ClearField("dim_param")
+            dim_proto.dim_value = int(val)
+        input_shapes[inp.name] = dims
         specs.append({"name": inp.name, "shape": tuple(dims)})
-    return specs
+    return specs, input_shapes
+
+
+def sanitize_onnx_for_torch(model_onnx, size_override=None):
+    """Prepare ONNX graph so onnx2torch + torch.jit.trace succeed across diverse FaceFusion/InsightFace opsets."""
+    model_onnx = cast_onnx_fp16_to_fp32(model_onnx)
+    specs, input_shapes = freeze_dynamic_inputs(model_onnx, size_override=size_override)
+
+    # Run ONNX shape inference safely
+    try:
+        model_onnx = shape_inference.infer_shapes(model_onnx)
+    except Exception as e:
+        log(f"  [info] infer_shapes skipped: {e}")
+
+    # Run onnxsim with frozen concrete shapes (eliminates dynamic Reshape/Shape/ConstantOfShape chains!)
+    try:
+        import onnxsim
+        sim_model, ok_sim = onnxsim.simplify(
+            model_onnx,
+            overwrite_input_shapes=input_shapes,
+            perform_optimization=True,
+        )
+        if ok_sim:
+            model_onnx = sim_model
+            log("  onnxsim simplified graph cleanly")
+    except Exception as e:
+        log(f"  [info] onnxsim skipped: {e}")
+
+    return model_onnx, specs
+
+
+def onnx_to_torch_with_retry(model_onnx):
+    """Try onnx2torch directly; if opset/op mismatch occurs, retry after converting to opset 17 or 13."""
+    from onnx2torch import convert as onnx2torch
+
+    last_err = None
+    candidates = [("original", model_onnx)]
+    for target_opset in (17, 13):
+        try:
+            converted = version_converter.convert_version(model_onnx, target_opset)
+            candidates.append((f"opset-{target_opset}", converted))
+        except Exception:
+            pass
+
+    for label, candidate in candidates:
+        try:
+            tm = onnx2torch(candidate)
+            if label != "original":
+                log(f"  onnx2torch succeeded via {label}")
+            return tm
+        except Exception as e:
+            last_err = e
+            log(f"  onnx2torch ({label}) failed: {e}")
+    raise RuntimeError(f"onnx2torch failed on all opset variants: {last_err}")
 
 
 def verify_coreml_numerical(out_pkg: Path, specs, expect_non_black=False):
@@ -166,22 +268,13 @@ def verify_coreml_numerical(out_pkg: Path, specs, expect_non_black=False):
 
 def convert_single(onnx_path: Path, out_pkg: Path, size_override=None, fp32=False, expect_non_black=False):
     import torch
-    from onnx2torch import convert as onnx2torch
     import coremltools as ct
 
     prec_label = "FP32" if fp32 else "FP16"
     log(f"chuyển {onnx_path.name} ({onnx_path.stat().st_size/1e6:.1f} MB) -> {out_pkg.name} ({prec_label})")
-    model_onnx = cast_onnx_fp16_to_fp32(onnx.load(str(onnx_path)))
-    try:
-        import onnxsim
-        sim_model, ok_sim = onnxsim.simplify(model_onnx)
-        if ok_sim:
-            model_onnx = sim_model
-            log("  onnxsim simplified graph cleanly")
-    except Exception:
-        pass
-    specs = infer_input_specs(model_onnx, size_override=size_override)
-    torch_model = onnx2torch(model_onnx)
+    model_onnx = onnx.load(str(onnx_path))
+    model_onnx, specs = sanitize_onnx_for_torch(model_onnx, size_override=size_override)
+    torch_model = onnx_to_torch_with_retry(model_onnx)
     torch_model.eval()
     del model_onnx
 
@@ -207,7 +300,7 @@ def convert_single(onnx_path: Path, out_pkg: Path, size_override=None, fp32=Fals
     if not verify_coreml_numerical(out_pkg, specs, expect_non_black=expect_non_black):
         shutil.rmtree(out_pkg, ignore_errors=True)
         raise RuntimeError(f"{out_pkg.name} failed self-test ({prec_label})")
-    log(f"  OK {out_pkg.name}")
+    log(f"  OK {out_pkg.name} ({dir_size_bytes(out_pkg)/1e6:.1f} MB)")
 
 
 def run_isolated_convert(onnx_path: Path, out_pkg: Path, size=None, fp32=False, expect_non_black=False) -> bool:
@@ -235,9 +328,14 @@ def extract_emap(swapper_path: Path, out_bin: Path):
     arr.tofile(str(out_bin))
 
 
-def try_optional_model(urls, onnx_path: Path, out_pkg: Path, size, min_bytes: int, expect_non_black=False):
+def try_optional_model(urls, onnx_path: Path, out_pkg: Path, size, min_bytes: int,
+                       out_root: Path, expect_non_black=False, allow_fp32_fallback=True):
     if out_pkg.exists():
         return True
+    current_total = dir_size_bytes(out_root)
+    if current_total >= MAX_TOTAL_BYTES:
+        log(f"Bỏ qua {out_pkg.name} (đã chạm trần dung lượng {current_total/1e6:.0f} MB / {MAX_TOTAL_BYTES/1e6:.0f} MB)")
+        return False
     for url in urls:
         if download(url, onnx_path, min_bytes):
             break
@@ -245,9 +343,16 @@ def try_optional_model(urls, onnx_path: Path, out_pkg: Path, size, min_bytes: in
         log(f"Bỏ qua {out_pkg.name} (không tải được)")
         return False
     ok = False
-    for fp32 in (False, True):
+    precisions = (False, True) if allow_fp32_fallback else (False,)
+    for fp32 in precisions:
         if run_isolated_convert(onnx_path, out_pkg, size=size, fp32=fp32, expect_non_black=expect_non_black):
-            ok = True
+            # Guard against a single huge FP32 fallback blowing the 2 GB GitHub Release cap
+            if dir_size_bytes(out_root) > MAX_TOTAL_BYTES:
+                log(f"  [BUDGET] {out_pkg.name} vượt trần 1.65 GB -> gỡ bỏ để bảo toàn .ipa < 2 GB")
+                shutil.rmtree(out_pkg, ignore_errors=True)
+                ok = False
+            else:
+                ok = True
             break
     # Clean up downloaded .onnx immediately to keep runner disk free
     onnx_path.unlink(missing_ok=True)
@@ -286,29 +391,47 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     work.mkdir(parents=True, exist_ok=True)
 
-    # 1. ArcFace w600k_r50
+    # 1. Extract BOTH ArcFace w600k_r50 AND SCRFD-10GF (det_10g.onnx) from buffalo_l.zip
     rec_pkg = out / "w600k_r50.mlpackage"
+    scrfd_pkg = out / "scrfd_10g.mlpackage"
+    arcface_onnx = work / "w600k_r50.onnx"
+    scrfd_onnx = work / "det_10g.onnx"
+
+    if not rec_pkg.exists() or not scrfd_pkg.exists():
+        buffalo_zip = work / "buffalo_l.zip"
+        if download(BUFFALO_URL, buffalo_zip, 50_000_000):
+            with zipfile.ZipFile(buffalo_zip) as z:
+                for name in z.namelist():
+                    if name.endswith("w600k_r50.onnx") and not rec_pkg.exists():
+                        with z.open(name) as src, open(arcface_onnx, "wb") as dst:
+                            shutil.copyfileobj(src, dst)
+                    elif name.endswith("det_10g.onnx") and not scrfd_pkg.exists():
+                        with z.open(name) as src, open(scrfd_onnx, "wb") as dst:
+                            shutil.copyfileobj(src, dst)
+            buffalo_zip.unlink(missing_ok=True)
+
     if not rec_pkg.exists():
-        arcface_onnx = work / "w600k_r50.onnx"
-        if not arcface_onnx.exists():
-            buffalo_zip = work / "buffalo_l.zip"
-            if download(BUFFALO_URL, buffalo_zip, 50_000_000):
-                with zipfile.ZipFile(buffalo_zip) as z:
-                    for name in z.namelist():
-                        if name.endswith("w600k_r50.onnx"):
-                            with z.open(name) as src, open(arcface_onnx, "wb") as dst:
-                                shutil.copyfileobj(src, dst)
-                            break
-                buffalo_zip.unlink(missing_ok=True)
         if not arcface_onnx.exists():
             raise SystemExit("Không tải được w600k_r50.onnx")
         if not run_isolated_convert(arcface_onnx, rec_pkg, size=112, fp32=False):
             raise SystemExit("Lỗi chuyển w600k_r50")
         arcface_onnx.unlink(missing_ok=True)
 
-    # 2. HyperSwap 1C/1B 256px
+    # 1b. SCRFD-10GF Neural Face Detector + 5 Keypoints (640x640, ~8.5 MB FP16 on Apple Neural Engine!)
+    if not scrfd_pkg.exists():
+        if scrfd_onnx.exists():
+            if not run_isolated_convert(scrfd_onnx, scrfd_pkg, size=640, fp32=False):
+                run_isolated_convert(scrfd_onnx, scrfd_pkg, size=640, fp32=True)
+            scrfd_onnx.unlink(missing_ok=True)
+        else:
+            try_optional_model(SCRFD_FALLBACK_URLS, scrfd_onnx, scrfd_pkg, size=640, min_bytes=5_000_000, out_root=out)
+
+    # 2. HyperSwap 1C/1B 256px (Core Swapper)
     hyper_pkg = out / "hyperswap_256.mlpackage"
-    hyper_ok = try_optional_model(HYPERSWAP_URLS, work / "hyperswap_256.onnx", hyper_pkg, size=256, min_bytes=250_000_000, expect_non_black=True)
+    hyper_ok = try_optional_model(
+        HYPERSWAP_URLS, work / "hyperswap_256.onnx", hyper_pkg,
+        size=256, min_bytes=250_000_000, out_root=out, expect_non_black=True
+    )
 
     if not hyper_ok:
         log("Dự phòng sang inswapper_128 (FP32)...")
@@ -323,41 +446,53 @@ def main():
             raise SystemExit("Lỗi chuyển inswapper_128")
         ins_onnx.unlink(missing_ok=True)
 
-    # 3. Dual XSeg Occluders (XSeg-1 + XSeg-3)
-    try_optional_model(XSEG1_URLS, work / "xseg_1.onnx", out / "xseg_1.mlpackage", size=256, min_bytes=40_000_000)
-    try_optional_model(XSEG3_URLS, work / "xseg_3.onnx", out / "xseg_3.mlpackage", size=256, min_bytes=40_000_000)
+    # 3. Dual XSeg Occluders (XSeg-1 + XSeg-3) — critical for hair/hands/glasses occlusion
+    try_optional_model(XSEG1_URLS, work / "xseg_1.onnx", out / "xseg_1.mlpackage", size=256, min_bytes=40_000_000, out_root=out)
+    try_optional_model(XSEG3_URLS, work / "xseg_3.onnx", out / "xseg_3.mlpackage", size=256, min_bytes=40_000_000, out_root=out)
 
     # 4. BiSeNet ResNet-34/18 Face Parser
-    try_optional_model(BISENET_URLS, work / "bisenet.onnx", out / "bisenet_18.mlpackage", size=512, min_bytes=30_000_000)
+    try_optional_model(BISENET_URLS, work / "bisenet.onnx", out / "bisenet_18.mlpackage", size=512, min_bytes=30_000_000, out_root=out)
 
     # 5. 2DFAN4 68-Point 3D Landmarker
-    try_optional_model(FAN68_URLS, work / "2dfan4.onnx", out / "fan68.mlpackage", size=256, min_bytes=50_000_000)
+    try_optional_model(FAN68_URLS, work / "2dfan4.onnx", out / "fan68.mlpackage", size=256, min_bytes=50_000_000, out_root=out)
 
-    # 6. GPEN-BFR-512 (fallback GPEN-BFR-256)
+    # 6. SPAN Kendata x4 Frame Enhancer (~1 MB FP16 ANE)
+    try_optional_model(SPAN_X4_URLS, work / "span_kendata_x4.onnx", out / "span_x4.mlpackage", size=128, min_bytes=500_000, out_root=out, expect_non_black=True)
+
+    # 7. GPEN-BFR-512 (fallback GPEN-BFR-256) — pores, eyelashes, teeth micro-detail
     if args.with_enhancer:
-        ok512 = try_optional_model(GPEN512_URLS, work / "gpen_bfr_512.onnx", out / "gpen_512.mlpackage", size=512, min_bytes=150_000_000, expect_non_black=True)
+        ok512 = try_optional_model(
+            GPEN512_URLS, work / "gpen_bfr_512.onnx", out / "gpen_512.mlpackage",
+            size=512, min_bytes=150_000_000, out_root=out, expect_non_black=True, allow_fp32_fallback=False
+        )
         if not ok512:
-            try_optional_model(GPEN256_URLS, work / "gpen_bfr_256.onnx", out / "gpen_256.mlpackage", size=256, min_bytes=50_000_000, expect_non_black=True)
-
-    # 6b. CodeFormer Transformer Face Restorer (512x512, controllable fidelity w)
-    if args.with_enhancer:
-        try_optional_model(CODEFORMER_URLS, work / "codeformer.onnx", out / "codeformer.mlpackage", size=512, min_bytes=150_000_000, expect_non_black=True)
-
-    # 7. SPAN Kendata x4 Frame Enhancer (1.6 MB)
-    try_optional_model(SPAN_X4_URLS, work / "span_kendata_x4.onnx", out / "span_x4.mlpackage", size=128, min_bytes=500_000, expect_non_black=True)
+            try_optional_model(
+                GPEN256_URLS, work / "gpen_bfr_256.onnx", out / "gpen_256.mlpackage",
+                size=256, min_bytes=50_000_000, out_root=out, expect_non_black=True
+            )
 
     # 8. LivePortrait 6-Model Expression Restorer + Stitcher + Eye/Lip Retargeters
-    try_optional_model(LP_FEATURE_URLS, work / "lp_feature.onnx", out / "lp_feature.mlpackage", size=256, min_bytes=1_000_000)
-    try_optional_model(LP_MOTION_URLS, work / "lp_motion.onnx", out / "lp_motion.mlpackage", size=256, min_bytes=50_000_000)
-    try_optional_model(LP_STITCH_URLS, work / "lp_stitcher.onnx", out / "lp_stitcher.mlpackage", size=None, min_bytes=50_000)
-    try_optional_model(LP_EYE_URLS, work / "lp_eye_retarget.onnx", out / "lp_eye_retarget.mlpackage", size=None, min_bytes=100_000)
-    try_optional_model(LP_LIP_URLS, work / "lp_lip_retarget.onnx", out / "lp_lip_retarget.mlpackage", size=None, min_bytes=50_000)
-    try_optional_model(LP_GENERATOR_URLS, work / "lp_generator.onnx", out / "lp_generator.mlpackage", size=None, min_bytes=100_000_000)
+    try_optional_model(LP_FEATURE_URLS, work / "lp_feature.onnx", out / "lp_feature.mlpackage", size=256, min_bytes=1_000_000, out_root=out)
+    try_optional_model(LP_MOTION_URLS, work / "lp_motion.onnx", out / "lp_motion.mlpackage", size=256, min_bytes=50_000_000, out_root=out)
+    try_optional_model(LP_STITCH_URLS, work / "lp_stitcher.onnx", out / "lp_stitcher.mlpackage", size=None, min_bytes=50_000, out_root=out)
+    try_optional_model(LP_EYE_URLS, work / "lp_eye_retarget.onnx", out / "lp_eye_retarget.mlpackage", size=None, min_bytes=100_000, out_root=out)
+    try_optional_model(LP_LIP_URLS, work / "lp_lip_retarget.onnx", out / "lp_lip_retarget.mlpackage", size=None, min_bytes=50_000, out_root=out)
+    try_optional_model(LP_GENERATOR_URLS, work / "lp_generator.onnx", out / "lp_generator.mlpackage", size=None, min_bytes=100_000_000, out_root=out, allow_fp32_fallback=False)
 
-    log("--- kết quả model FaceFusion iOS v8.1 ---")
+    # 9. CodeFormer Transformer Face Restorer (512x512, controllable fidelity w)
+    if args.with_enhancer:
+        try_optional_model(
+            CODEFORMER_URLS, work / "codeformer.onnx", out / "codeformer.mlpackage",
+            size=512, min_bytes=150_000_000, out_root=out, expect_non_black=True, allow_fp32_fallback=False
+        )
+
+    log("--- kết quả trọn bộ model FaceSwap Pro iOS v12.0 ---")
+    total_bytes = 0
     for p in sorted(out.iterdir()):
-        size = p.stat().st_size if p.is_file() else sum(f.stat().st_size for f in p.rglob("*") if f.is_file())
-        log(f"  {p.name}: {size/1e6:.1f} MB")
+        sz = dir_size_bytes(p)
+        total_bytes += sz
+        log(f"  {p.name}: {sz/1e6:.1f} MB")
+    log(f"  TỔNG DUNG LƯỢNG MODEL: {total_bytes/1e6:.1f} MB")
 
 
 if __name__ == "__main__":
