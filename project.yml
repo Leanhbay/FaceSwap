@@ -25,15 +25,7 @@ targets:
       - path: FaceSwap
         excludes:
           - "Resources/Models/*"
-      - path: FaceSwap/Resources/Models/inswapper.mlpackage
-        type: file
-        buildPhase: resources
-        optional: true
       - path: FaceSwap/Resources/Models/w600k_r50.mlpackage
-        type: file
-        buildPhase: resources
-        optional: true
-      - path: FaceSwap/Resources/Models/emap.bin
         type: file
         buildPhase: resources
         optional: true
