@@ -36,7 +36,7 @@ struct RootView: View {
     @State private var shareURL: URL? = nil
     @State private var previewURL: URL? = nil
     @State private var showOriginalPreview = false
-    @State private var show3DPreview = false
+    @State private var showTargetPhotoPicker = false
     @State private var mappingTargetID: UUID? = nil
 
     var body: some View {
@@ -104,8 +104,8 @@ struct RootView: View {
         .sheet(isPresented: Binding(get: { !vm.pendingPhotoFaces.isEmpty }, set: { if !$0 { vm.pendingPhotoFaces = [] } })) {
             photoFacePickerSheetView
         }
-        .sheet(isPresented: $show3DPreview) {
-            preview3DSheetView
+        .sheet(isPresented: $showTargetPhotoPicker) {
+            ImagePicker { img in vm.loadTargetPhoto(img) }.ignoresSafeArea()
         }
     }
 
@@ -267,19 +267,6 @@ struct RootView: View {
         .preferredColorScheme(.dark)
     }
 
-    private var preview3DSheetView: some View {
-        let srcSlot = vm.slots[.front] ?? vm.slots.values.first(where: { $0.isValid })
-        let vidCand = vm.candidates.first(where: { vm.selectedIDs.contains($0.id) }) ?? vm.candidates.first
-        return Face3DPreviewSheet(
-            sourceImage: srcSlot?.thumb,
-            sourceGeometry: srcSlot?.geometry ?? .neutral,
-            sourceAngleCount: vm.validAngleCount,
-            videoImage: vidCand?.image,
-            videoGeometry: vidCand?.geometry ?? .neutral,
-            onClose: { show3DPreview = false }
-        )
-    }
-
     // MARK: - Header & Floating Glass Tab Bar
 
     private var glassHeader: some View {
@@ -296,27 +283,12 @@ struct RootView: View {
                     Text("FaceSwap Pro")
                         .font(.system(size: 19, weight: .bold, design: .rounded))
                         .foregroundStyle(.white)
-                    Text("3D VFX · Offline")
+                    Text("FaceFusion Core ML · Offline")
                         .font(.system(size: 10, weight: .medium))
                         .foregroundStyle(.white.opacity(0.55))
                 }
             }
             Spacer()
-            if vm.slots[.front]?.isValid == true || !vm.candidates.isEmpty {
-                Button {
-                    show3DPreview = true
-                } label: {
-                    HStack(spacing: 4) {
-                        FSIcon(kind: .cube3D, size: 13, lineWidth: 1.8)
-                        Text("3D").font(.system(size: 11, weight: .bold))
-                    }
-                    .padding(.horizontal, 10)
-                    .frame(height: 34)
-                    .foregroundStyle(.cyan)
-                    .liquidGlassPill(isActive: true, accent: .cyan)
-                }
-                .buttonStyle(.plain)
-            }
             Button {
                 vm.reset()
                 activeTab = .create
@@ -467,7 +439,48 @@ struct RootView: View {
     }
 
     private var videoCard: some View {
-        glassSection(title: "Video (tối đa 5p)", badge: vm.videoMetaSummary.isEmpty ? "Gốc" : vm.videoMetaSummary, badgeColor: .white.opacity(0.6)) {
+        glassSection(title: vm.isPhotoMode ? "Ảnh đích (Ảnh → Ảnh)" : "Video đích (tối đa 5p)",
+                     badge: vm.isPhotoMode ? "FaceFusion" : (vm.videoMetaSummary.isEmpty ? "Gốc" : vm.videoMetaSummary),
+                     badgeColor: .white.opacity(0.6)) {
+            Picker("Chế độ", selection: $vm.isPhotoMode) {
+                Text("Video").tag(false)
+                Text("Ảnh").tag(true)
+            }
+            .pickerStyle(.segmented)
+
+            if vm.isPhotoMode {
+                VStack(spacing: 8) {
+                    Button { showTargetPhotoPicker = true } label: {
+                        HStack(spacing: 6) {
+                            FSIcon(kind: .facePlus, size: 14, lineWidth: 1.7)
+                            Text(vm.targetPhoto == nil ? "Chọn ảnh cần ghép" : "Đổi ảnh đích").font(.caption.bold())
+                        }
+                        .frame(maxWidth: .infinity).padding(.vertical, 10)
+                        .foregroundStyle(.white)
+                        .liquidGlassPill(isActive: true, accent: .cyan)
+                    }
+                    .buttonStyle(.plain)
+
+                    if let img = vm.outputPhoto ?? vm.targetPhoto {
+                        Image(uiImage: img)
+                            .resizable().scaledToFit()
+                            .frame(maxHeight: 200)
+                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    }
+                    if let outImg = vm.outputPhoto {
+                        Button { vm.savePhotoToLibrary(outImg) } label: {
+                            HStack(spacing: 6) {
+                                FSIcon(kind: .save, size: 13)
+                                Text("Lưu ảnh kết quả").font(.caption.bold())
+                            }
+                            .frame(maxWidth: .infinity).padding(.vertical, 9)
+                            .foregroundStyle(.green)
+                            .liquidGlassPill(isActive: true, accent: .green)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            } else {
             VStack(spacing: 8) {
                 HStack(spacing: 8) {
                     Button {
@@ -535,6 +548,7 @@ struct RootView: View {
                     .background(Color.white.opacity(0.04))
                     .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                 }
+            }
             }
         }
     }
@@ -701,11 +715,24 @@ struct RootView: View {
                 .background(Color.white.opacity(0.04))
                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
 
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack {
+                        Text("Mờ viền mặt nạ").font(.caption2).foregroundStyle(.white.opacity(0.7))
+                        Spacer()
+                        Text("\(Int(vm.options.maskBlur * 100))%").font(.caption2.monospacedDigit()).foregroundStyle(.cyan)
+                    }
+                    Slider(value: $vm.options.maskBlur, in: 0.05...0.65).tint(.cyan)
+                }
+
                 let cols = [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)]
                 LazyVGrid(columns: cols, spacing: 8) {
+                    glassToggle("XSeg Vật cản", icon: .shield, isOn: $vm.options.xsegOcclusion)
+                    glassToggle("BiSeNet Vùng", icon: .faces, isOn: $vm.options.bisenetRegion)
+                    glassToggle("Giữ răng/miệng", icon: .smile, isOn: $vm.options.preserveInnerMouth)
                     glassToggle("Màu da", icon: .color, isOn: $vm.options.colorMatch)
                     glassToggle("Nét 2x (512)", icon: .spark, isOn: $vm.options.detailBoost2x)
-                    glassToggle("Chống rung", icon: .shield, isOn: $vm.options.temporalSmooth)
+                    glassToggle("Chống rung", icon: .tune, isOn: $vm.options.temporalSmooth)
+                    glassToggle("Khung Debug", icon: .create, isOn: $vm.options.faceDebugger)
                     glassToggle("Chạy nền", icon: .background, isOn: $vm.backgroundEnabled)
                 }
 
