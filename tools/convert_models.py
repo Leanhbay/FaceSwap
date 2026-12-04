@@ -172,6 +172,14 @@ def convert_single(onnx_path: Path, out_pkg: Path, size_override=None, fp32=Fals
     prec_label = "FP32" if fp32 else "FP16"
     log(f"chuyển {onnx_path.name} ({onnx_path.stat().st_size/1e6:.1f} MB) -> {out_pkg.name} ({prec_label})")
     model_onnx = cast_onnx_fp16_to_fp32(onnx.load(str(onnx_path)))
+    try:
+        import onnxsim
+        sim_model, ok_sim = onnxsim.simplify(model_onnx)
+        if ok_sim:
+            model_onnx = sim_model
+            log("  onnxsim simplified graph cleanly")
+    except Exception:
+        pass
     specs = infer_input_specs(model_onnx, size_override=size_override)
     torch_model = onnx2torch(model_onnx)
     torch_model.eval()
