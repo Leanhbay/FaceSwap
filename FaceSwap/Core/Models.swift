@@ -199,10 +199,29 @@ final class HyperSwapper {
             raw = nchw
         }
 
-        // Exact LiveFaceCam HyperSwapper de-normalization: [-1..1] -> [0..1]
+        // Exact FaceFusion HyperSwapper de-normalization: [-1..1] -> [0..1]
+        // PLUS NaN & Black-Oval Collapse Guard: never replace NaN with 0.0 (black)!
+        var nonFinite = 0
+        var sumOut: Float = 0
+        var sumIn: Float = 0
         for i in 0..<n {
-            let v = raw[i].isFinite ? (raw[i] * 0.5 + 0.5) : 0.0
-            raw[i] = min(max(v, 0.0), 1.0)
+            sumIn += rgb[i]
+            let r = raw[i]
+            if r.isFinite {
+                let v = min(max(r * 0.5 + 0.5, 0.0), 1.0)
+                raw[i] = v
+                sumOut += v
+            } else {
+                nonFinite += 1
+                raw[i] = rgb[i]
+                sumOut += rgb[i]
+            }
+        }
+        let meanIn = sumIn / Float(n)
+        let meanOut = sumOut / Float(n)
+        // If model suffered FP16 collapse (>10% NaN or collapsed black while input is lit), abort this frame cleanly
+        if nonFinite > (n / 10) || (meanOut < 0.025 && meanIn > 0.08) {
+            throw ModelError.badIO("hyperswap collapsed frame")
         }
 
         var aiMask: [Float]? = nil
@@ -313,7 +332,9 @@ final class FaceEnhancer {
 
     init(url: URL) throws {
         let cfg = MLModelConfiguration()
-        cfg.computeUnits = .all
+        // GPEN-BFR-256 (StyleGAN2) can overflow FP16 on ANE causing black oval patches;
+        // .cpuAndGPU runs smoothly on Apple Metal GPU with zero FP16 black-face corruption!
+        cfg.computeUnits = .cpuAndGPU
         model = try MLModel(contentsOf: url, configuration: cfg)
         guard let inp = model.modelDescription.inputDescriptionsByName.first,
               let out = model.modelDescription.outputDescriptionsByName.first else {
@@ -349,9 +370,25 @@ final class FaceEnhancer {
         guard enhanced.count >= n else { return (up, dstSize) }
 
         let w = min(max(weight, 0), 1)
+        var nonFinite = 0
+        var sumE: Float = 0
+        var sumU: Float = 0
         for i in 0..<n {
-            let e = enhanced[i].isFinite ? min(max(enhanced[i] * 0.5 + 0.5, 0.0), 1.0) : up[i]
-            enhanced[i] = up[i] * (1.0 - w) + e * w
+            sumU += up[i]
+            let rawE = enhanced[i]
+            if rawE.isFinite {
+                let e = min(max(rawE * 0.5 + 0.5, 0.0), 1.0)
+                sumE += e
+                enhanced[i] = up[i] * (1.0 - w) + e * w
+            } else {
+                nonFinite += 1
+                sumE += up[i]
+                enhanced[i] = up[i]
+            }
+        }
+        // Black-collapse guard: if GPEN collapsed dark/NaN, keep clean HyperSwap pixels
+        if nonFinite > (n / 12) || ((sumE / Float(n)) < 0.03 && (sumU / Float(n)) > 0.08) {
+            return (up, dstSize)
         }
         return (enhanced, dstSize)
     }

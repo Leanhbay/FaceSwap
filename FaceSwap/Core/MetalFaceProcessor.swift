@@ -10,14 +10,17 @@ private struct LiveFacePostParamsSwift {
     var brightnessOffset: Float
     var warmthOffset: Float
     var grainAmount: Float
-    var _pad0: Float = 0.0
+    var illumStrength: Float
     var origLabMean: SIMD3<Float>
     var origLabStd: SIMD3<Float>
     var genLabMean: SIMD3<Float>
     var genLabStd: SIMD3<Float>
 }
 
-/// Runs LiveFaceCam's clean GPU post-processing kernel (CIE LAB color match, skin smoothing, brightness, warmth, CAS sharpen).
+/// Pro GPU Post-Processor (v7.3):
+/// - Zero-NaN CIE LAB skin color matching (excludes dark eyes/brows/shadows from skin stats)
+/// - Low-frequency directional room-lighting transfer (matches left/right shadows & warmth)
+/// - Pre-color-match CAS sharpening (zero ringing/blocky edges) + bilateral skin smooth + sensor grain
 final class MetalFaceProcessor {
     private let device: MTLDevice?
     private let queue: MTLCommandQueue?
@@ -44,17 +47,21 @@ final class MetalFaceProcessor {
                  skinSmooth: Float,
                  brightness: Float,
                  warmth: Float,
-                 grainAmount: Float = 0.10) {
+                 grainAmount: Float = 0.09) {
         let plane = size * size
         guard orig.count == plane * 3, gen.count == plane * 3, mask.count == plane else { return }
 
         guard let dev = device, let q = queue, let pso = postPSO else {
             if colorMatch { ImageOps.matchColor(orig: orig, gen: &gen, mask: mask, size: size) }
-            if sharpenAmount > 0.01 { ImageOps.sharpenFace(&gen, size: size, amount: sharpenAmount * 0.4) }
+            if sharpenAmount > 0.01 { ImageOps.sharpenFace(&gen, size: size, amount: sharpenAmount * 0.32) }
             return
         }
 
-        let (oMean, oStd, gMean, gStd) = Self.computeLabStats(orig: orig, gen: gen, mask: mask, size: size)
+        let (oMean, oStd, gMean, gStd) = Self.computeSkinLabStats(orig: orig, gen: gen, mask: mask, size: size)
+        let illumDelta = colorMatch
+            ? Self.computeLowFreqIllumDelta(orig: orig, gen: gen, oMean: oMean, gMean: gMean, size: size)
+            : [Float](repeating: 0, count: plane * 3)
+
         var params = LiveFacePostParamsSwift(
             size: UInt32(size),
             colorMatchEnabled: colorMatch ? 1.0 : 0.0,
@@ -63,6 +70,7 @@ final class MetalFaceProcessor {
             brightnessOffset: brightness,
             warmthOffset: warmth,
             grainAmount: grainAmount,
+            illumStrength: colorMatch ? 0.58 : 0.0,
             origLabMean: oMean,
             origLabStd: oStd,
             genLabMean: gMean,
@@ -74,6 +82,7 @@ final class MetalFaceProcessor {
         guard let origBuf = dev.makeBuffer(bytes: orig, length: byteLen, options: .storageModeShared),
               let genBuf = dev.makeBuffer(bytes: gen, length: byteLen, options: .storageModeShared),
               let maskBuf = dev.makeBuffer(bytes: mask, length: maskLen, options: .storageModeShared),
+              let illumBuf = dev.makeBuffer(bytes: illumDelta, length: byteLen, options: .storageModeShared),
               let outBuf = dev.makeBuffer(length: byteLen, options: .storageModeShared),
               let cmd = q.makeCommandBuffer(),
               let enc = cmd.makeComputeCommandEncoder() else { return }
@@ -82,8 +91,9 @@ final class MetalFaceProcessor {
         enc.setBuffer(origBuf, offset: 0, index: 0)
         enc.setBuffer(genBuf, offset: 0, index: 1)
         enc.setBuffer(maskBuf, offset: 0, index: 2)
-        enc.setBuffer(outBuf, offset: 0, index: 3)
-        enc.setBytes(&params, length: MemoryLayout<LiveFacePostParamsSwift>.stride, index: 4)
+        enc.setBuffer(illumBuf, offset: 0, index: 3)
+        enc.setBuffer(outBuf, offset: 0, index: 4)
+        enc.setBytes(&params, length: MemoryLayout<LiveFacePostParamsSwift>.stride, index: 5)
         let w = pso.threadExecutionWidth
         let h = max(1, pso.maxTotalThreadsPerThreadgroup / w)
         enc.dispatchThreads(MTLSize(width: size, height: size, depth: 1),
@@ -97,30 +107,34 @@ final class MetalFaceProcessor {
     }
 
     private static func rgbToLab(_ r: Float, _ g: Float, _ b: Float) -> SIMD3<Float> {
-        let lr = pow(min(max(r, 0), 1), 2.2)
-        let lg = pow(min(max(g, 0), 1), 2.2)
-        let lb = pow(min(max(b, 0), 1), 2.2)
+        let lr = pow(min(max(r, 1e-6), 1), 2.2)
+        let lg = pow(min(max(g, 1e-6), 1), 2.2)
+        let lb = pow(min(max(b, 1e-6), 1), 2.2)
         let x = (lr * 0.4124564 + lg * 0.3575761 + lb * 0.1804375) / 0.95047
         let y = (lr * 0.2126729 + lg * 0.7151522 + lb * 0.0721750)
         let z = (lr * 0.0193339 + lg * 0.1191920 + lb * 0.9503041) / 1.08883
-        func f(_ t: Float) -> Float { t > 0.008856 ? pow(t, 1.0 / 3.0) : (7.787 * t + 16.0 / 116.0) }
+        func f(_ t: Float) -> Float { t > 0.008856 ? pow(max(t, 1e-6), 1.0 / 3.0) : (7.787 * t + 16.0 / 116.0) }
         let fx = f(x), fy = f(y), fz = f(z)
         return SIMD3<Float>(116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz))
     }
 
-    private static func computeLabStats(orig: [Float], gen: [Float], mask: [Float], size: Int)
+    /// Computes CIE LAB skin stats excluding extreme shadows (eyes/brows/mouth < 14) and specular highlights (> 92).
+    private static func computeSkinLabStats(orig: [Float], gen: [Float], mask: [Float], size: Int)
         -> (SIMD3<Float>, SIMD3<Float>, SIMD3<Float>, SIMD3<Float>) {
         let plane = size * size
         let step = max(2, size / 64)
         var oSum = SIMD3<Float>(0, 0, 0), oSq = SIMD3<Float>(0, 0, 0)
         var gSum = SIMD3<Float>(0, 0, 0), gSq = SIMD3<Float>(0, 0, 0)
         var n: Float = 0
+
         for y in stride(from: 0, to: size, by: step) {
             for x in stride(from: 0, to: size, by: step) {
                 let i = y * size + x
-                if mask[i] <= 0.50 { continue }
+                if mask[i] <= 0.55 { continue }
                 let ol = rgbToLab(orig[i], orig[plane + i], orig[2 * plane + i])
                 let gl = rgbToLab(gen[i], gen[plane + i], gen[2 * plane + i])
+                // Filter out dark pupils/brows/mouth cavity and blown white highlights
+                if ol.x < 14.0 || ol.x > 92.0 || gl.x < 14.0 || gl.x > 92.0 { continue }
                 oSum += ol; oSq += ol * ol
                 gSum += gl; gSq += gl * gl
                 n += 1
@@ -132,15 +146,101 @@ final class MetalFaceProcessor {
         }
         let om = oSum / n, gm = gSum / n
         let os = SIMD3<Float>(
-            sqrt(max(oSq.x / n - om.x * om.x, 1e-4)),
-            sqrt(max(oSq.y / n - om.y * om.y, 1e-4)),
-            sqrt(max(oSq.z / n - om.z * om.z, 1e-4))
+            sqrt(max(oSq.x / n - om.x * om.x, 2.0)),
+            sqrt(max(oSq.y / n - om.y * om.y, 2.0)),
+            sqrt(max(oSq.z / n - om.z * om.z, 2.0))
         )
         let gs = SIMD3<Float>(
-            sqrt(max(gSq.x / n - gm.x * gm.x, 1e-4)),
-            sqrt(max(gSq.y / n - gm.y * gm.y, 1e-4)),
-            sqrt(max(gSq.z / n - gm.z * gm.z, 1e-4))
+            sqrt(max(gSq.x / n - gm.x * gm.x, 2.0)),
+            sqrt(max(gSq.y / n - gm.y * gm.y, 2.0)),
+            sqrt(max(gSq.z / n - gm.z * gm.z, 2.0))
         )
         return (om, os, gm, gs)
+    }
+
+    /// Computes a ultra-fast 16x16 low-frequency spatial illumination delta field (orig - gen, zero-mean)
+    /// and upsamples bilinearly to `size x size`. Transfers room directional lighting & shadows cleanly!
+    private static func computeLowFreqIllumDelta(orig: [Float],
+                                                 gen: [Float],
+                                                 oMean: SIMD3<Float>,
+                                                 gMean: SIMD3<Float>,
+                                                 size: Int) -> [Float] {
+        let grid = 16
+        let cell = max(1, size / grid)
+        let plane = size * size
+        var gL = [Float](repeating: 0, count: grid * grid)
+        var gA = [Float](repeating: 0, count: grid * grid)
+        var gB = [Float](repeating: 0, count: grid * grid)
+
+        for gy in 0..<grid {
+            let y0 = gy * cell
+            let y1 = min(size, y0 + cell)
+            for gx in 0..<grid {
+                let x0 = gx * cell
+                let x1 = min(size, x0 + cell)
+                var sumD = SIMD3<Float>(0, 0, 0)
+                var cnt: Float = 0
+                let stridePx = max(1, cell / 4)
+                for y in stride(from: y0, to: y1, by: stridePx) {
+                    for x in stride(from: x0, to: x1, by: stridePx) {
+                        let i = y * size + x
+                        let ol = rgbToLab(orig[i], orig[plane + i], orig[2 * plane + i]) - oMean
+                        let gl = rgbToLab(gen[i], gen[plane + i], gen[2 * plane + i]) - gMean
+                        sumD += (ol - gl)
+                        cnt += 1
+                    }
+                }
+                if cnt > 0 {
+                    let gi = gy * grid + gx
+                    gL[gi] = sumD.x / cnt
+                    gA[gi] = sumD.y / cnt
+                    gB[gi] = sumD.z / cnt
+                }
+            }
+        }
+
+        // Smooth the 16x16 grid with a 3x3 box pass for buttery-smooth lighting transitions
+        func smoothGrid(_ src: [Float]) -> [Float] {
+            var dst = src
+            for y in 0..<grid {
+                for x in 0..<grid {
+                    var s: Float = 0, w: Float = 0
+                    for dy in -1...1 {
+                        let ny = min(max(y + dy, 0), grid - 1)
+                        for dx in -1...1 {
+                            let nx = min(max(x + dx, 0), grid - 1)
+                            let k: Float = (dx == 0 && dy == 0) ? 4.0 : 1.0
+                            s += src[ny * grid + nx] * k
+                            w += k
+                        }
+                    }
+                    dst[y * grid + x] = s / w
+                }
+            }
+            return dst
+        }
+        gL = smoothGrid(gL); gA = smoothGrid(gA); gB = smoothGrid(gB)
+
+        // Bilinearly upsample 16x16 -> size x size
+        var out = [Float](repeating: 0, count: plane * 3)
+        let scale = Float(grid - 1) / Float(max(size - 1, 1))
+        for y in 0..<size {
+            let fy = Float(y) * scale
+            let y0 = Int(fy), y1 = min(y0 + 1, grid - 1), ay = fy - Float(y0)
+            let row = y * size
+            for x in 0..<size {
+                let fx = Float(x) * scale
+                let x0 = Int(fx), x1 = min(x0 + 1, grid - 1), ax = fx - Float(x0)
+                let i00 = y0 * grid + x0, i10 = y0 * grid + x1
+                let i01 = y1 * grid + x0, i11 = y1 * grid + x1
+                let w00 = (1 - ax) * (1 - ay), w10 = ax * (1 - ay)
+                let w01 = (1 - ax) * ay, w11 = ax * ay
+                let idx = row + x
+                out[idx]             = gL[i00] * w00 + gL[i10] * w10 + gL[i01] * w01 + gL[i11] * w11
+                out[plane + idx]     = gA[i00] * w00 + gA[i10] * w10 + gA[i01] * w01 + gA[i11] * w11
+                out[2 * plane + idx] = gB[i00] * w00 + gB[i10] * w10 + gB[i01] * w01 + gB[i11] * w11
+            }
+        }
+        return out
     }
 }

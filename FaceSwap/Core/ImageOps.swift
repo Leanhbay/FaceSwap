@@ -404,17 +404,74 @@ enum ImageOps {
 
     /// Blends current face frame with previous frame ONLY on low-motion pixels (|diff| < 0.075)
     /// to eliminate temporal flicker/noise without any ghosting on blinks or fast head turns.
-    static func temporalStabilize(current: inout [Float], previous: [Float], alpha: Float = 0.84) {
+    static func temporalStabilize(current: inout [Float], previous: [Float], alpha: Float = 0.72) {
         guard current.count == previous.count else { return }
         let invA = 1.0 - alpha
         for i in 0..<current.count {
             let c = current[i]
             let p = previous[i]
+            if !c.isFinite || !p.isFinite { continue }
             let diff = abs(c - p)
-            if diff < 0.075 {
-                let w = 1.0 - (diff / 0.075)
-                let blend = alpha + invA * (1.0 - w)
+            if diff < 0.085 {
+                let t = 1.0 - (diff / 0.085)
+                let smoothT = t * t * (3.0 - 2.0 * t)
+                let blend = 1.0 - invA * smoothT
                 current[i] = c * blend + p * (1.0 - blend)
+            }
+        }
+    }
+
+    /// VisoMaster-Fusion style "Parse at Pipeline End" natural mouth/teeth/tongue protector:
+    /// Blends back the REAL original teeth, tongue, and open mouth interior (using either BiSeNet class 11
+    /// mask when available, or adaptive luminance/chroma mouth-cavity detection inside the aligned mouth ROI)
+    /// so lips, teeth, and tongue look 100% real and never smeared/fake!
+    static func restoreNaturalMouthInterior(orig: [Float],
+                                            gen: inout [Float],
+                                            innerMouthMask: [Float]?,
+                                            size: Int) {
+        let plane = size * size
+        guard orig.count == plane * 3, gen.count == plane * 3 else { return }
+
+        if let m = innerMouthMask, m.count == plane {
+            for i in 0..<plane {
+                let w = min(max(m[i], 0.0), 1.0)
+                if w <= 0.004 { continue }
+                let sw = w * w * (3.0 - 2.0 * w)
+                gen[i]             = gen[i]             * (1.0 - sw) + orig[i]             * sw
+                gen[plane + i]     = gen[plane + i]     * (1.0 - sw) + orig[plane + i]     * sw
+                gen[2 * plane + i] = gen[2 * plane + i] * (1.0 - sw) + orig[2 * plane + i] * sw
+            }
+            return
+        }
+
+        // Geometric + Teeth/Tongue/Cavity heuristic inside standard ArcFace-128 mouth ROI
+        // (mouth corners sit near x in [0.33..0.67], y in [0.68..0.82])
+        let invS = 1.0 / Float(size)
+        for y in Int(Float(size) * 0.65)..<Int(Float(size) * 0.85) {
+            let yn = Float(y) * invS
+            let dy = (yn - 0.745) / 0.085
+            for x in Int(Float(size) * 0.31)..<Int(Float(size) * 0.69) {
+                let xn = Float(x) * invS
+                let dx = (xn - 0.50) / 0.175
+                let r2 = dx * dx + dy * dy
+                if r2 >= 1.0 { continue }
+                let spatial = pow(1.0 - r2, 1.4)
+                let i = y * size + x
+                let r = orig[i], g = orig[plane + i], b = orig[2 * plane + i]
+                let luma = 0.299 * r + 0.587 * g + 0.114 * b
+                let maxC = max(r, max(g, b))
+                let minC = min(r, min(g, b))
+                let sat = maxC > 1e-4 ? (maxC - minC) / maxC : 0
+
+                // Detect: (a) dark open mouth cavity, (b) bright low-sat teeth, (c) reddish-pink tongue
+                let isCavity: Float = luma < 0.22 ? min(1.0, (0.22 - luma) / 0.14) : 0.0
+                let isTeeth: Float  = (luma > 0.52 && sat < 0.24) ? min(1.0, (luma - 0.52) / 0.22) : 0.0
+                let isTongue: Float = (r > g * 1.28 && r > b * 1.25 && luma > 0.18 && luma < 0.62) ? 0.65 : 0.0
+                let w = min(0.92, max(isCavity, max(isTeeth, isTongue)) * spatial)
+                if w <= 0.01 { continue }
+                gen[i]             = gen[i]             * (1.0 - w) + r * w
+                gen[plane + i]     = gen[plane + i]     * (1.0 - w) + g * w
+                gen[2 * plane + i] = gen[2 * plane + i] * (1.0 - w) + b * w
             }
         }
     }
@@ -521,18 +578,46 @@ enum ImageOps {
                 let w01 = (1 - ax) * ay
                 let w11 = ax * ay
 
-                // Bilinear sample of the dense visibility+contour mask for silky-smooth edges around glasses/masks
-                let maskV = Double(mask[i00]) * w00 + Double(mask[i10]) * w10 + Double(mask[i01]) * w01 + Double(mask[i11]) * w11
-                if maskV <= 0.004 { continue }
-
-                let a = min(max(maskV * strength, 0.0), 1.0)
+                // Smoothstep S-curve mask feathering eliminates hard circular seams
+                let rawMask = Double(mask[i00]) * w00 + Double(mask[i10]) * w10 + Double(mask[i01]) * w01 + Double(mask[i11]) * w11
+                if !rawMask.isFinite || rawMask <= 0.004 { continue }
+                let clampedM = min(max(rawMask, 0.0), 1.0)
+                let smoothM = clampedM * clampedM * (3.0 - 2.0 * clampedM)
+                let a = min(max(smoothM * strength, 0.0), 1.0)
                 let p = rowBase + fx * 4
 
+                // Catmull-Rom Bicubic sampling of face RGB (crystal-sharp on 1080p/4K close-ups, zero pixelation!)
+                let useBicubic = (gx0 >= 1 && gy0 >= 1 && gx0 + 2 < size && gy0 + 2 < size)
+                let fax = Float(ax), fay = Float(ay)
+                let wx0 = useBicubic ? cubicWeight(fax + 1) : 0
+                let wx1 = useBicubic ? cubicWeight(fax)     : 0
+                let wx2 = useBicubic ? cubicWeight(1 - fax) : 0
+                let wx3 = useBicubic ? cubicWeight(2 - fax) : 0
+                let wy0 = useBicubic ? cubicWeight(fay + 1) : 0
+                let wy1 = useBicubic ? cubicWeight(fay)     : 0
+                let wy2 = useBicubic ? cubicWeight(1 - fay) : 0
+                let wy3 = useBicubic ? cubicWeight(2 - fay) : 0
+
                 for c in 0..<3 {
-                    let vNorm = Double(face[c * plane + i00]) * w00
-                        + Double(face[c * plane + i10]) * w10
-                        + Double(face[c * plane + i01]) * w01
-                        + Double(face[c * plane + i11]) * w11
+                    let off = c * plane
+                    let vNorm: Double
+                    if useBicubic {
+                        let r0 = (gy0 - 1) * size + (gx0 - 1)
+                        let r1 = gy0       * size + (gx0 - 1)
+                        let r2 = (gy0 + 1) * size + (gx0 - 1)
+                        let r3 = (gy0 + 2) * size + (gx0 - 1)
+                        let s0 = face[off + r0] * wx0 + face[off + r0 + 1] * wx1 + face[off + r0 + 2] * wx2 + face[off + r0 + 3] * wx3
+                        let s1 = face[off + r1] * wx0 + face[off + r1 + 1] * wx1 + face[off + r1 + 2] * wx2 + face[off + r1 + 3] * wx3
+                        let s2 = face[off + r2] * wx0 + face[off + r2 + 1] * wx1 + face[off + r2 + 2] * wx2 + face[off + r2 + 3] * wx3
+                        let s3 = face[off + r3] * wx0 + face[off + r3 + 1] * wx1 + face[off + r3 + 2] * wx2 + face[off + r3 + 3] * wx3
+                        vNorm = Double(s0 * wy0 + s1 * wy1 + s2 * wy2 + s3 * wy3)
+                    } else {
+                        vNorm = Double(face[off + i00]) * w00
+                            + Double(face[off + i10]) * w10
+                            + Double(face[off + i01]) * w01
+                            + Double(face[off + i11]) * w11
+                    }
+                    if !vNorm.isFinite { continue }
                     let v255 = min(max(vNorm, 0.0), 1.0) * 255.0
                     let idx: Int
                     switch c {

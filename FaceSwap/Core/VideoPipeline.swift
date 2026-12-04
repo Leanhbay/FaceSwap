@@ -56,8 +56,8 @@ struct SwapOptions {
     var expressionLowerFace: Bool = true // Restore mouth & chin
     var frameEnhancer: Bool = false      // FaceFusion tiled full-frame SR (SPAN x4 / Real-ESRGAN x2)
     var frameEnhancerBlend: Float = 0.80 // FaceFusion default 80%
-    var maskBlur: Float = 0.30           // FaceFusion face_mask_blur (0.0 .. 0.65)
-    var sharpenStrength: Float = 0.45
+    var maskBlur: Float = 0.35           // FaceFusion face_mask_blur (0.0 .. 0.65)
+    var sharpenStrength: Float = 0.28
     var enhancerBlend: Float = 0.65      // GPEN-BFR-256 eye/teeth/skin detail blend
     var skinSmoothing: Float = 0.0       // 0..1
     var faceBrightness: Float = 0.0      // -0.5..+0.5
@@ -85,6 +85,9 @@ struct FaceTarget {
 
 final class TargetTracker {
     private var boxes: [CGRect?]
+    private var lastFaces: [DetectedFace?]
+    private var lastSmoothPoints: [[CGPoint]?]
+    private var lastEyeDist: [CGFloat?]
     private var euroFilters: [FSOneEuroFilterBridge]
     private var misses: [Int]
     private let embeddings: [[Float]]
@@ -92,7 +95,11 @@ final class TargetTracker {
 
     init(targets: [FaceTarget]) {
         boxes = targets.map { _ -> CGRect? in nil }
-        euroFilters = targets.map { _ in FSOneEuroFilterBridge(pointCount: 5, minCutoff: 1.4, beta: 0.022) }
+        lastFaces = targets.map { _ -> DetectedFace? in nil }
+        lastSmoothPoints = targets.map { _ -> [CGPoint]? in nil }
+        lastEyeDist = targets.map { _ -> CGFloat? in nil }
+        // Tighter One-Euro cutoff eliminates micro-jitter while keeping fast head turns responsive
+        euroFilters = targets.map { _ in FSOneEuroFilterBridge(pointCount: 5, minCutoff: 0.85, beta: 0.012) }
         misses = targets.map { _ in 0 }
         embeddings = targets.map { $0.embedding }
         seedNormBoxes = targets.map { $0.normalizedBox }
@@ -168,17 +175,54 @@ final class TargetTracker {
             if best >= 0 {
                 used.insert(best)
                 let f = faces[best]
-                if let prevBox = boxes[t], TargetTracker.iou(prevBox, f.box) < 0.20 {
+                if let prevBox = boxes[t], TargetTracker.iou(prevBox, f.box) < 0.15 {
                     euroFilters[t].reset()
+                    lastEyeDist[t] = nil
                 }
                 let nsPts = f.points.map { NSValue(cgPoint: $0) }
-                let filtered = euroFilters[t].filterPoints(nsPts, dt: max(dt, 1.0 / 60.0)).map { $0.cgPointValue }
+                var filtered = euroFilters[t].filterPoints(nsPts, dt: max(dt, 1.0 / 60.0)).map { $0.cgPointValue }
+
+                // Scale-lock stabilizer: prevents inter-ocular distance pulsing ("co giãn" / breathing face!)
+                if filtered.count >= 5 {
+                    let curEye = hypot(filtered[1].x - filtered[0].x, filtered[1].y - filtered[0].y)
+                    if curEye > 4.0 {
+                        if let prevEye = lastEyeDist[t], prevEye > 4.0 {
+                            let ratio = curEye / prevEye
+                            // Clamp per-frame scale change to +-3.5% unless big zoom/scene jump
+                            if ratio > 0.72 && ratio < 1.38 {
+                                let clampedRatio = min(max(ratio, 0.965), 1.035)
+                                let targetEye = prevEye * clampedRatio
+                                let scaleAdj = targetEye / curEye
+                                var cx: CGFloat = 0, cy: CGFloat = 0
+                                for pt in filtered { cx += pt.x; cy += pt.y }
+                                cx /= CGFloat(filtered.count); cy /= CGFloat(filtered.count)
+                                filtered = filtered.map {
+                                    CGPoint(x: cx + ($0.x - cx) * scaleAdj, y: cy + ($0.y - cy) * scaleAdj)
+                                }
+                                lastEyeDist[t] = prevEye * 0.72 + targetEye * 0.28
+                            } else {
+                                lastEyeDist[t] = curEye
+                            }
+                        } else {
+                            lastEyeDist[t] = curEye
+                        }
+                    }
+                }
+
                 boxes[t] = f.box
+                lastFaces[t] = f
+                lastSmoothPoints[t] = filtered
                 misses[t] = 0
                 result.append((targetIndex: t, face: f, smoothPoints: filtered))
             } else {
                 misses[t] += 1
-                if misses[t] > 8 { boxes[t] = nil; euroFilters[t].reset() }
+                // 3-frame coasting prevents single-frame face dropout flashing ("giật lag") during fast motion
+                if misses[t] <= 3, let lf = lastFaces[t], let lp = lastSmoothPoints[t] {
+                    result.append((targetIndex: t, face: lf, smoothPoints: lp))
+                } else if misses[t] > 8 {
+                    boxes[t] = nil; lastFaces[t] = nil; lastSmoothPoints[t] = nil; lastEyeDist[t] = nil
+                    euroFilters[t].reset()
+                }
             }
         }
         return result
@@ -423,8 +467,12 @@ final class VideoPipeline {
                                             brightness: options.faceBrightness,
                                             warmth: options.faceWarmth
                                         )
+                                        if options.preserveInnerMouth {
+                                            let mouthMask = options.bisenetRegion ? masker.createInnerMouthMask(origPlanarRGB: orig512, size: 512) : nil
+                                            ImageOps.restoreNaturalMouthInterior(orig: orig512, gen: &face, innerMouthMask: mouthMask, size: 512)
+                                        }
                                         if options.temporalSmooth, let prev = prevFaceCache[m.targetIndex], prev.count == face.count {
-                                            ImageOps.temporalStabilize(current: &face, previous: prev, alpha: 0.85)
+                                            ImageOps.temporalStabilize(current: &face, previous: prev, alpha: 0.72)
                                         }
                                         prevFaceCache[m.targetIndex] = face
                                         ImageOps.pasteBack(frame: ptr, width: outW, height: outH, bpr: bpr,
@@ -471,8 +519,12 @@ final class VideoPipeline {
                                             brightness: options.faceBrightness,
                                             warmth: options.faceWarmth
                                         )
+                                        if options.preserveInnerMouth {
+                                            let mouthMask = options.bisenetRegion ? masker.createInnerMouthMask(origPlanarRGB: orig256, size: outSize) : nil
+                                            ImageOps.restoreNaturalMouthInterior(orig: orig256, gen: &face, innerMouthMask: mouthMask, size: outSize)
+                                        }
                                         if options.temporalSmooth, let prev = prevFaceCache[m.targetIndex], prev.count == face.count {
-                                            ImageOps.temporalStabilize(current: &face, previous: prev, alpha: 0.85)
+                                            ImageOps.temporalStabilize(current: &face, previous: prev, alpha: 0.72)
                                         }
                                         prevFaceCache[m.targetIndex] = face
                                         ImageOps.pasteBack(frame: ptr, width: outW, height: outH, bpr: bpr,

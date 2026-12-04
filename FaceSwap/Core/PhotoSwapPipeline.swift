@@ -77,6 +77,10 @@ final class PhotoSwapPipeline {
                         colorMatch: options.colorMatch, sharpenAmount: options.sharpenStrength,
                         skinSmooth: options.skinSmoothing, brightness: options.faceBrightness, warmth: options.faceWarmth
                     )
+                    if options.preserveInnerMouth {
+                        let mouthMask = options.bisenetRegion ? masker.createInnerMouthMask(origPlanarRGB: orig256, size: 256) : nil
+                        ImageOps.restoreNaturalMouthInterior(orig: orig256, gen: &faceOut, innerMouthMask: mouthMask, size: 256)
+                    }
                     ImageOps.pasteBack(frame: ptr, width: w, height: h, bpr: bpr,
                                        faceToFrame: to256.inverse(), face: faceOut, size: 256,
                                        mask: mask, strength: options.blendStrength)
