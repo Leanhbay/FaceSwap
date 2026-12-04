@@ -85,7 +85,68 @@ final class SwapViewModel: ObservableObject {
     @Published var customSources: [UUID: SourceSlotState] = [:]
     @Published var activeTargetFaceID: UUID? = nil
 
+    enum CinemaPreset: String, CaseIterable, Identifiable {
+        case realistic = "Siêu thực"
+        case closeUp512 = "Cận mặt 512"
+        case glassesHair = "Kính / Tóc che"
+        var id: String { rawValue }
+    }
+
     @Published var options = SwapOptions()
+    @Published var activePreset: CinemaPreset = .realistic
+
+    func applyCinemaPreset(_ preset: CinemaPreset) {
+        activePreset = preset
+        var o = SwapOptions()
+        o.trimStartSeconds = options.trimStartSeconds
+        o.trimEndSeconds = options.trimEndSeconds
+        o.sceneMarkers = options.sceneMarkers
+        o.faceEditor = options.faceEditor
+        switch preset {
+        case .realistic:
+            o.detailBoost2x = false
+            o.twoPassTracking = true
+            o.expressionRestorer = true
+            o.expressionFactor = 0.85
+            o.laplacianBlend = true
+            o.opticalFlowSmooth = true
+            o.restoreEyesBlend = 0.28
+            o.textureTransfer = 0.34
+            o.sharpenStrength = 0.44
+            o.maskBlur = 0.28
+            o.blendStrength = 1.00
+        case .closeUp512:
+            o.detailBoost2x = true
+            o.twoPassTracking = true
+            o.expressionRestorer = true
+            o.expressionFactor = 0.88
+            o.laplacianBlend = true
+            o.opticalFlowSmooth = true
+            o.restoreEyesBlend = 0.26
+            o.textureTransfer = 0.38
+            o.sharpenStrength = 0.48
+            o.maskBlur = 0.25
+            o.blendStrength = 1.00
+        case .glassesHair:
+            o.detailBoost2x = false
+            o.twoPassTracking = true
+            o.expressionRestorer = true
+            o.expressionFactor = 0.82
+            o.xsegOcclusion = true
+            o.bisenetRegion = true
+            o.glassesReflection = true
+            o.differencingMask = true
+            o.laplacianBlend = true
+            o.opticalFlowSmooth = true
+            o.restoreEyesBlend = 0.28
+            o.textureTransfer = 0.34
+            o.sharpenStrength = 0.44
+            o.maskBlur = 0.24
+            o.blendStrength = 1.00
+        }
+        options = o
+        hint = "Đã bật chế độ \(preset.rawValue)"
+    }
     @Published var phase: Phase = .idle
     @Published var progress: Double = 0
     @Published var progressDetail: String = ""
