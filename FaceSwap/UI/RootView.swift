@@ -706,6 +706,31 @@ struct RootView: View {
                      badge: vm.hasHyperSwap ? "HyperSwap 256" : "InSwapper 128",
                      badgeColor: .cyan) {
             VStack(spacing: 11) {
+                // v10.7: 3 One-Tap Cinema Presets (Siêu thực · Cận mặt 512 · Kính / Tóc che)
+                HStack(spacing: 6) {
+                    ForEach(SwapViewModel.CinemaPreset.allCases) { preset in
+                        let isSel = (vm.activePreset == preset)
+                        Button {
+                            vm.applyCinemaPreset(preset)
+                        } label: {
+                            HStack(spacing: 4) {
+                                FSIcon(kind: preset == .closeUp512 ? .spark : (preset == .glassesHair ? .shield : .check), size: 11, lineWidth: 1.7)
+                                Text(preset.rawValue)
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .lineLimit(1)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 7)
+                            .foregroundStyle(isSel ? .black : .white.opacity(0.86))
+                            .background(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .fill(isSel ? Color.cyan : Color.white.opacity(0.08))
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
                 HStack(spacing: 12) {
                     VStack(alignment: .leading, spacing: 2) {
                         HStack {
