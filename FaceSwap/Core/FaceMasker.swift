@@ -264,24 +264,43 @@ final class FaceFusionMasker {
         let allowed = Set<Int>([1, 2, 3, 4, 5, 10, 11, 12, 13])
         _ = preserveInnerMouth
 
+        // v10.4 Uncertainty-Guided Softmax Alpha Matting (FaceMat, arXiv:2508.03055):
+        // Uses continuous softmax probability P(face+brows) instead of hard binary argmax so bangs crossing
+        // half an eyebrow NEVER flip-flop frame-to-frame or strip a halo exposing the old eyebrow!
         var rawMask = [Float](repeating: 0, count: outPlane)
         for i in 0..<outPlane {
-            var bestC = 0
-            var bestV: Float = -1e9
+            var maxL: Float = -1e9
             for c in 0..<classes {
                 let v = logits[c * outPlane + i]
-                if v > bestV { bestV = v; bestC = c }
+                if v > maxL { maxL = v }
             }
-            rawMask[i] = allowed.contains(bestC) ? 1.0 : 0.0
+            var sumFace: Float = 0
+            var sumAll: Float = 1e-6
+            for c in 0..<classes {
+                let e = exp(max(-16.0, logits[c * outPlane + i] - maxL))
+                sumAll += e
+                if allowed.contains(c) { sumFace += e }
+            }
+            rawMask[i] = sumFace / sumAll
         }
 
         let resized = (outW == size && outH == size) ? rawMask : Self.resizeMask(rawMask, fromSize: outW, toSize: size)
-        // Erode 2px around glasses/hair/accessories before smoothstep feathering -> zero halo/corruption
-        let eroded = Self.erodeMask(resized, size: size, radius: max(1, size / 128))
-        let blurred = Self.boxBlurMask(eroded, size: size, radius: max(3, size / 56))
+        // Preserve full eyebrow coverage (y: 0.20..0.38) without erosion so old eyebrows NEVER bleed through beside hair!
+        let eroded = Self.erodeMask(resized, size: size, radius: max(1, size / 160))
+        var protected = eroded
+        let browY0 = Int(Float(size) * 0.20), browY1 = min(size, Int(Float(size) * 0.38))
+        for y in browY0..<browY1 {
+            let row = y * size
+            for x in 0..<size {
+                let i = row + x
+                // Inside eyebrow band, keep continuous soft alpha without inward erosion
+                protected[i] = resized[i]
+            }
+        }
+        let blurred = Self.boxBlurMask(protected, size: size, radius: max(2, size / 85))
         var clean = [Float](repeating: 0, count: size * size)
         for i in 0..<(size * size) {
-            let v = max(0.0, min(1.0, (min(max(blurred[i], 0.45), 1.0) - 0.45) / 0.55))
+            let v = max(0.0, min(1.0, (blurred[i] - 0.22) / 0.62))
             clean[i] = v * v * (3.0 - 2.0 * v)
         }
         // v9.7 Anti-Flash Guard: a normal aligned face is 40-65% of crop; if BiSeNet glitches < 24%, skip so original face NEVER flashes through!

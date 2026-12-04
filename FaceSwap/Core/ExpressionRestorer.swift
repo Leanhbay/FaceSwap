@@ -505,22 +505,25 @@ final class ExpressionRestorer {
 
                 var zoneW: Float = 0.0
                 if upperFace {
-                    // Zone 0 (FACS AU1/AU2): Forehead horizontal expression creases (y: 0.14..0.26)
-                    let dFore  = hypot((xn - 0.50) / 0.26, (yn - 0.20) / 0.065)
-                    // Zone 1 (FACS AU4): Eyebrows & glabella furrow (y: 0.24..0.35)
-                    let dBrowL = hypot((xn - 0.34) / 0.145, (yn - 0.30) / 0.065)
-                    let dBrowR = hypot((xn - 0.66) / 0.145, (yn - 0.30) / 0.065)
-                    let dGlab  = hypot((xn - 0.50) / 0.085, (yn - 0.31) / 0.055)
-                    // Zone 2 (FACS AU5/AU6/AU7): Eyelid creases, eye corners & Duchenne crow's-feet (y: 0.35..0.47)
-                    let dEyeL  = hypot((xn - 0.335) / 0.145, (yn - 0.405) / 0.068)
-                    let dEyeR  = hypot((xn - 0.665) / 0.145, (yn - 0.405) / 0.068)
+                    // Zone 0 (FACS AU1/AU2): Forehead horizontal expression creases (y: 0.13..0.24)
+                    let dFore  = hypot((xn - 0.50) / 0.26, (yn - 0.185) / 0.055)
+                    // Zone 1 (FACS AU4): Glabella furrow ONLY between brows (NEVER stamp old eyebrow arcs on top of swapped brows!)
+                    let dGlab  = hypot((xn - 0.50) / 0.065, (yn - 0.31) / 0.050)
+                    // Zone 2 (FACS AU5/AU6/AU7): Eyelid creases, eye corners & Duchenne crow's-feet (y: 0.36..0.47)
+                    let dEyeL  = hypot((xn - 0.335) / 0.140, (yn - 0.41) / 0.058)
+                    let dEyeR  = hypot((xn - 0.665) / 0.140, (yn - 0.41) / 0.058)
                     // Zone 3 (FACS AU9): Nose bridge & alar wing wrinkles (y: 0.46..0.60)
                     let dNose  = hypot((xn - 0.50) / 0.11, (yn - 0.53) / 0.075)
-                    let minU = min(min(dFore, dNose), min(min(dBrowL, dBrowR), min(dGlab, min(dEyeL, dEyeR))))
-                    if minU < 1.0 {
-                        let t = 1.0 - minU * minU
-                        let cap: Float = (dFore < 1.0 && dFore == minU) ? 0.78 : 0.95
-                        zoneW = max(zoneW, t * t * cap)
+                    // v10.4 Anti-Double-Eyebrow Exclusion: suppress origHF inside left/right eyebrow hair arcs!
+                    let inBrowL = hypot((xn - 0.33) / 0.135, (yn - 0.30) / 0.055) < 1.0
+                    let inBrowR = hypot((xn - 0.67) / 0.135, (yn - 0.30) / 0.055) < 1.0
+                    if !inBrowL && !inBrowR {
+                        let minU = min(min(dFore, dNose), min(dGlab, min(dEyeL, dEyeR)))
+                        if minU < 1.0 {
+                            let t = 1.0 - minU * minU
+                            let cap: Float = (dFore < 1.0 && dFore == minU) ? 0.72 : 0.92
+                            zoneW = max(zoneW, t * t * cap)
+                        }
                     }
                 }
                 if lowerFace {

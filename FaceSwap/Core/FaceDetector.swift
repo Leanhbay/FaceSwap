@@ -478,7 +478,7 @@ final class FaceDetector {
         let b = obs.boundingBox
         var pts = contour.normalizedPoints.map { toPixel($0, box: b, width: width, height: height) }
         let faceH = b.height * CGFloat(height)
-        let lift = faceH * 0.13
+        let lift = faceH * 0.18
 
         for reg in [lm.leftEyebrow, lm.rightEyebrow] {
             if let r = reg, r.pointCount > 0 {
@@ -486,6 +486,34 @@ final class FaceDetector {
                     let p = toPixel(np, box: b, width: width, height: height)
                     pts.append(CGPoint(x: p.x, y: p.y - lift))
                 }
+            }
+        }
+
+        // v10.4 Hair-Occluded Eyebrow Guard: Add a rigid forehead arc anchored to the 2 eyes
+        // so when bangs cover half an eyebrow (causing eyebrow landmarks to drop/jitter),
+        // contourMask NEVER slices across the eyebrow or exposes a double eyebrow!
+        func regCenter(_ r: VNFaceLandmarkRegion2D?) -> CGPoint? {
+            guard let r, r.pointCount > 0 else { return nil }
+            var sx: CGFloat = 0, sy: CGFloat = 0
+            for p in r.normalizedPoints { sx += p.x; sy += p.y }
+            return toPixel(CGPoint(x: sx / CGFloat(r.pointCount), y: sy / CGFloat(r.pointCount)), box: b, width: width, height: height)
+        }
+        if let eL = regCenter(lm.leftEye), let eR = regCenter(lm.rightEye) {
+            let (p1, p2) = eL.x <= eR.x ? (eL, eR) : (eR, eL)
+            let eyeDist = max(8.0, hypot(p2.x - p1.x, p2.y - p1.y))
+            let ux = (p2.x - p1.x) / eyeDist
+            let uy = (p2.y - p1.y) / eyeDist
+            // Upward normal perpendicular to eye-line (top-left pixel coords: up = (uy, -ux))
+            let upX = uy
+            let upY = -ux
+            let midX = (p1.x + p2.x) * 0.5
+            let midY = (p1.y + p2.y) * 0.5
+            let arcSamples: [(CGFloat, CGFloat)] = [(-0.78, 0.52), (-0.42, 0.72), (0.0, 0.80), (0.42, 0.72), (0.78, 0.52)]
+            for (along, up) in arcSamples {
+                pts.append(CGPoint(
+                    x: midX + ux * (along * eyeDist) + upX * (up * eyeDist),
+                    y: midY + uy * (along * eyeDist) + upY * (up * eyeDist)
+                ))
             }
         }
         return convexHull(pts)
