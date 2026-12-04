@@ -78,6 +78,8 @@ final class SwapViewModel: ObservableObject {
 
     // 5-Angle Multi-Angle Source Face Slots (default source)
     @Published var slots: [SourceAngleSlot: SourceSlotState] = [:]
+    @Published var harvestedExtraPoses: [PoseReferenceFace] = []
+    @Published var isHarvestingSourceVideo: Bool = false
     @Published var activePickerSlot: SourceAngleSlot = .front
     // Per-person custom source photos mapped by detected FaceCandidate.id
     @Published var customSources: [UUID: SourceSlotState] = [:]
@@ -259,6 +261,41 @@ final class SwapViewModel: ObservableObject {
         }
     }
 
+
+    /// v9.9: Auto-harvest 5 UI slots + up to 12 sharp 3D yaw/pitch pose embeddings from a 5-20s source video!
+    func loadSourceFromVideo(_ url: URL) {
+        isHarvestingSourceVideo = true
+        hint = "Đang quét video nguồn trích xuất đa góc 3D…"
+        Task { [weak self] in
+            guard let self = self else { return }
+            do {
+                let res = try await SourceVideoHarvester.harvest(url: url, sampleCount: 36)
+                await MainActor.run {
+                    for (slot, angle) in res.slotBest {
+                        self.slots[slot] = SourceSlotState(
+                            thumb: angle.thumb,
+                            embedding: angle.embedding,
+                            detectedYaw: angle.yawDeg,
+                            detectedPitch: angle.pitchDeg,
+                            geometry: angle.geometry,
+                            statusText: "Video 3D",
+                            isValid: true
+                        )
+                    }
+                    self.harvestedExtraPoses = res.allPoses
+                    self.isHarvestingSourceVideo = false
+                    self.hint = "Đã trích xuất \(res.allPoses.count) góc 3D sắc nét từ video (\(res.slotBest.count)/5 ô chính) · 3D: \(self.accuracyPercent)%"
+                    LocalVaultStore.shared.saveFaceProfile(name: "", slots: self.slots)
+                    self.savedFaces = LocalVaultStore.shared.loadFaces()
+                }
+            } catch {
+                await MainActor.run {
+                    self.isHarvestingSourceVideo = false
+                    self.hint = error.localizedDescription
+                }
+            }
+        }
+    }
 
     func loadCustomSource(_ image: UIImage, for targetID: UUID) {
         hint = "Đang trích xuất khuôn mặt ảnh riêng…"
@@ -554,6 +591,9 @@ final class SwapViewModel: ObservableObject {
                 defaultPoseRefs.append(PoseReferenceFace(yawDeg: st.detectedYaw, pitchDeg: st.detectedPitch, embedding: emb, geometry: st.geometry))
             }
         }
+        if !harvestedExtraPoses.isEmpty {
+            defaultPoseRefs.append(contentsOf: harvestedExtraPoses)
+        }
         guard !defaultPoseRefs.isEmpty else { return }
 
         phase = .processing
@@ -609,6 +649,9 @@ final class SwapViewModel: ObservableObject {
             if let st = slots[slot], st.isValid, let emb = st.embedding {
                 defaultPoseRefs.append(PoseReferenceFace(yawDeg: st.detectedYaw, pitchDeg: st.detectedPitch, embedding: emb, geometry: st.geometry))
             }
+        }
+        if !harvestedExtraPoses.isEmpty {
+            defaultPoseRefs.append(contentsOf: harvestedExtraPoses)
         }
 
         phase = .processing
