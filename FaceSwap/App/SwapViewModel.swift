@@ -86,6 +86,7 @@ final class SwapViewModel: ObservableObject {
     @Published var activeTargetFaceID: UUID? = nil
 
     enum CinemaPreset: String, CaseIterable, Identifiable {
+        case ultraMax = "AI Tối Đa"
         case realistic = "Siêu thực"
         case closeUp512 = "Cận mặt 512"
         case glassesHair = "Kính / Tóc che"
@@ -93,9 +94,9 @@ final class SwapViewModel: ObservableObject {
     }
 
     @Published var options = SwapOptions()
-    @Published var activePreset: CinemaPreset = .realistic
+    @Published var activePreset: CinemaPreset = .ultraMax
     @Published var autoAITuning: Bool = true
-    @Published var autoTuneSummary: String = "AI tự chỉnh thông số tối ưu đang bật" 
+    @Published var autoTuneSummary: String = "Full AI Max + Tự hiệu chỉnh đang bật"
 
     func applyCinemaPreset(_ preset: CinemaPreset) {
         activePreset = preset
@@ -105,6 +106,38 @@ final class SwapViewModel: ObservableObject {
         o.sceneMarkers = options.sceneMarkers
         o.faceEditor = options.faceEditor
         switch preset {
+        case .ultraMax:
+            // v12.1: Force every bundled AI engine (SCRFD + 2DFAN4 + XSeg 1&3 + BiSeNet + HyperSwap 512 + GPEN-512 + CodeFormer + LivePortrait + SPAN x4)
+            autoAITuning = false
+            o.detailBoost2x = true
+            o.useCodeFormer = true
+            o.codeFormerFidelity = 0.68
+            o.enhancerBlend = 0.84
+            o.frameEnhancer = true
+            o.frameEnhancerBlend = 0.40
+            o.twoPassTracking = true
+            o.dense68Landmarks = true
+            o.xsegOcclusion = true
+            o.bisenetRegion = true
+            o.differencingMask = true
+            o.glassesReflection = true
+            o.expressionRestorer = true
+            o.expressionFactor = 0.88
+            o.laplacianBlend = true
+            o.opticalFlowSmooth = true
+            o.mklColorTransfer = true
+            o.physicsRelighting = true
+            o.motionBlurMatch = true
+            o.defocusMatch = true
+            o.spectralReGrain = true
+            o.identityAnchor = true
+            o.restoreEyes = true
+            o.restoreEyesBlend = 0.28
+            o.textureTransfer = 0.40
+            o.sharpenStrength = 0.48
+            o.maskBlur = 0.25
+            o.blendStrength = 1.00
+            autoTuneSummary = "Đã khóa toàn bộ 16 mô hình AI chạy tối đa (512px + CodeFormer + GPEN + LivePortrait + SPAN)"
         case .realistic:
             o.detailBoost2x = false
             o.twoPassTracking = true
