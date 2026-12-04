@@ -315,6 +315,97 @@ extension FaceDetector {
             }
             if !mapped.isEmpty { return mapped }
         }
+
+        // v11.0: +-45 degree diagonal roll rescue (closes Apple Vision's 40-65 deg diagonal blind spot for full 360 deg coverage!)
+        let diagAngles: [Double] = [45.0, -45.0]
+        let maxSide: CGFloat = 540.0
+        let sc = min(1.0, maxSide / CGFloat(max(w, h)))
+        let sw = max(32, Int((CGFloat(w) * sc).rounded()))
+        let sh = max(32, Int((CGFloat(h) * sc).rounded()))
+        let diagSide = Int(ceil(hypot(Double(sw), Double(sh))))
+        let cx = CGFloat(sw) * 0.5, cy = CGFloat(sh) * 0.5
+        let dcx = CGFloat(diagSide) * 0.5, dcy = CGFloat(diagSide) * 0.5
+        let diagCtx = CIContext(options: [.useSoftwareRenderer: BackgroundRenderManager.shared.isInBackground, .cacheIntermediates: false])
+        let baseCI = CIImage(cvPixelBuffer: pixelBuffer).transformed(by: CGAffineTransform(scaleX: sc, y: sc))
+
+        for deg in diagAngles {
+            let rad = CGFloat(deg * .pi / 180.0)
+            // Rotate around image center into a square canvas of size diagSide x diagSide
+            let t1 = CGAffineTransform(translationX: -cx, y: -cy)
+            let t2 = CGAffineTransform(rotationAngle: rad)
+            let t3 = CGAffineTransform(translationX: dcx, y: dcy)
+            let rotCI = baseCI.transformed(by: t1.concatenating(t2).concatenating(t3))
+            let bg = CIImage(color: .black).cropped(to: CGRect(x: 0, y: 0, width: diagSide, height: diagSide))
+            guard let cg = diagCtx.createCGImage(rotCI.composited(over: bg), from: CGRect(x: 0, y: 0, width: diagSide, height: diagSide)) else { continue }
+
+            let dReq = VNDetectFaceLandmarksRequest()
+            dReq.revision = VNDetectFaceLandmarksRequestRevision3
+            let dHandler = VNImageRequestHandler(cgImage: cg, orientation: .up, options: [:])
+            try? dHandler.perform([dReq])
+            guard let dResults = dReq.results, !dResults.isEmpty else { continue }
+
+            let cosA = cos(rad), sinA = sin(rad)
+            let invSc = 1.0 / sc
+            // Inverse map top-left pixel in rotated canvas -> top-left pixel in original frame
+            func unrotDiag(_ p: CGPoint) -> CGPoint {
+                // Convert top-left to CI bottom-left, invert rotation around center, convert back to top-left
+                let bx = p.x - dcx
+                let by = (CGFloat(diagSide) - p.y) - dcy
+                let ox = bx * cosA + by * sinA + cx
+                let oyBL = -bx * sinA + by * cosA + cy
+                let oyTL = CGFloat(sh) - oyBL
+                return CGPoint(x: ox * invSc, y: oyTL * invSc)
+            }
+
+            var diagMapped: [DetectedFace] = []
+            for obs in dResults {
+                guard let lm = obs.landmarks else { continue }
+                let b = obs.boundingBox
+                func px(_ np: CGPoint) -> CGPoint {
+                    CGPoint(x: (b.origin.x + np.x * b.width) * CGFloat(diagSide),
+                            y: (1.0 - (b.origin.y + np.y * b.height)) * CGFloat(diagSide))
+                }
+                func cent(_ r: VNFaceLandmarkRegion2D?) -> CGPoint? {
+                    guard let r, r.pointCount > 0 else { return nil }
+                    var sx: CGFloat = 0, sy: CGFloat = 0
+                    for p in r.normalizedPoints { sx += p.x; sy += p.y }
+                    return unrotDiag(px(CGPoint(x: sx / CGFloat(r.pointCount), y: sy / CGFloat(r.pointCount))))
+                }
+                guard let eL = cent(lm.leftPupil) ?? cent(lm.leftEye),
+                      let eR = cent(lm.rightPupil) ?? cent(lm.rightEye),
+                      let nose = cent(lm.nose) else { continue }
+                let dx = eR.x - eL.x, dy = eR.y - eL.y
+                let eyeMidX = (eL.x + eR.x) * 0.5, eyeMidY = (eL.y + eR.y) * 0.5
+                let mMidX = eyeMidX + (nose.x - eyeMidX) * 1.95
+                let mMidY = eyeMidY + (nose.y - eyeMidY) * 1.95
+                let mL = CGPoint(x: mMidX - dx * 0.42, y: mMidY - dy * 0.42)
+                let mR = CGPoint(x: mMidX + dx * 0.42, y: mMidY + dy * 0.42)
+
+                let corners = [
+                    unrotDiag(CGPoint(x: b.minX * CGFloat(diagSide), y: (1 - b.maxY) * CGFloat(diagSide))),
+                    unrotDiag(CGPoint(x: b.maxX * CGFloat(diagSide), y: (1 - b.maxY) * CGFloat(diagSide))),
+                    unrotDiag(CGPoint(x: b.minX * CGFloat(diagSide), y: (1 - b.minY) * CGFloat(diagSide))),
+                    unrotDiag(CGPoint(x: b.maxX * CGFloat(diagSide), y: (1 - b.minY) * CGFloat(diagSide)))
+                ]
+                let minX = corners.map(\.x).min() ?? 0, maxX = corners.map(\.x).max() ?? 0
+                let minY = corners.map(\.y).min() ?? 0, maxY = corners.map(\.y).max() ?? 0
+                let rect = CGRect(x: minX, y: minY, width: max(12, maxX - minX), height: max(12, maxY - minY))
+                diagMapped.append(DetectedFace(
+                    box: rect,
+                    points: [eL, eR, nose, mL, mR],
+                    contourPoints: (lm.faceContour?.normalizedPoints ?? []).map { unrotDiag(px($0)) },
+                    innerMouthPoints: (lm.innerLips?.normalizedPoints ?? []).map { unrotDiag(px($0)) },
+                    leftEyePoints: (lm.leftEye?.normalizedPoints ?? []).map { unrotDiag(px($0)) },
+                    rightEyePoints: (lm.rightEye?.normalizedPoints ?? []).map { unrotDiag(px($0)) },
+                    expression: .neutral,
+                    geometry: .neutral,
+                    score: obs.confidence,
+                    yawDeg: (obs.yaw?.doubleValue ?? 0) * 180.0 / .pi,
+                    pitchDeg: (obs.pitch?.doubleValue ?? 0) * 180.0 / .pi
+                ))
+            }
+            if !diagMapped.isEmpty { return diagMapped }
+        }
         return []
     }
 }
@@ -380,7 +471,7 @@ enum TwoPassBidirectionalSmoother {
                     if leftIdx >= 0, rightIdx < n,
                        let L = track[leftIdx], let R = track[rightIdx],
                        L.sceneId == R.sceneId,
-                       (rightIdx - leftIdx) <= 46,
+                       (rightIdx - leftIdx) <= 76,
                        L.smoothPoints.count == R.smoothPoints.count {
                         let span = Double(rightIdx - leftIdx)
                         for k in gapStart...gapEnd {
@@ -435,7 +526,7 @@ enum TwoPassBidirectionalSmoother {
             for i in 0..<n {
                 if track[i]?.isRealDetection == true { firstReal = i; break }
             }
-            if firstReal > 0 && firstReal <= 10, let anchor = track[firstReal] {
+            if firstReal > 0 && firstReal <= 15, let anchor = track[firstReal] {
                 for k in 0..<firstReal where track[k] == nil {
                     track[k] = PreScannedTargetMatch(
                         targetIndex: t, face: anchor.face, smoothPoints: anchor.smoothPoints,
@@ -447,7 +538,7 @@ enum TwoPassBidirectionalSmoother {
             for i in stride(from: n - 1, through: 0, by: -1) {
                 if track[i]?.isRealDetection == true { lastReal = i; break }
             }
-            if lastReal >= 0 && (n - 1 - lastReal) > 0 && (n - 1 - lastReal) <= 10, let anchor = track[lastReal] {
+            if lastReal >= 0 && (n - 1 - lastReal) > 0 && (n - 1 - lastReal) <= 15, let anchor = track[lastReal] {
                 for k in (lastReal + 1)..<n where track[k] == nil {
                     track[k] = PreScannedTargetMatch(
                         targetIndex: t, face: anchor.face, smoothPoints: anchor.smoothPoints,

@@ -843,6 +843,25 @@ final class VideoPipeline {
                                             poreStrength: max(0.18, options.textureTransfer * 0.75),
                                             crispAmount: 0.22
                                         )
+                                        // v11.0: Full Core Face Solidity Lock + Emergency Anti-Flash Fallback on 512x512 branch too!
+                                        let invS512 = 1.0 / Float(512)
+                                        for y in Int(512 * 0.28)..<Int(512 * 0.80) {
+                                            let dy = (Float(y) * invS512 - 0.54) / 0.26
+                                            let row = y * 512
+                                            for x in Int(512 * 0.26)..<Int(512 * 0.74) {
+                                                let dx = (Float(x) * invS512 - 0.50) / 0.24
+                                                let r2 = dx * dx + dy * dy
+                                                if r2 >= 1.0 { continue }
+                                                let idx = row + x
+                                                let cur = mask[idx]
+                                                if cur > 0.38 && cur < 0.98 {
+                                                    let boost = pow(1.0 - r2, 0.8) * 0.65
+                                                    mask[idx] = min(1.0, cur + (1.0 - cur) * boost)
+                                                }
+                                            }
+                                        }
+                                        let vis512 = mask.reduce(Float(0), +) / Float(max(1, mask.count))
+                                        if vis512 <= 0.08 { mask = ellipse512 }
                                         if options.laplacianBlend {
                                             ImageOps.laplacianPasteBack(frame: ptr, width: outW, height: outH, bpr: bpr,
                                                                         faceToFrame: to512.inverse(), face: face, size: 512,
@@ -1335,7 +1354,9 @@ final class VideoPipeline {
                         }
                     }
                 }
-                guard let (swappedTile, maskTile) = try? swapper.swap(targetPlanarRGB: tile) else { return nil }
+                let tileRes = try? swapper.swap(targetPlanarRGB: tile)
+                let swappedTile = tileRes?.face ?? tile
+                let maskTile = tileRes?.aiMask
                 for c in 0..<3 {
                     let sOff = c * sPlane, bOff = c * bPlane
                     for y in 0..<s {
