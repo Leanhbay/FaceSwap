@@ -35,6 +35,7 @@ struct RootView: View {
     @State private var activeTab: GlassTab = .create
     @State private var showVideoPicker = false
     @State private var showImagePicker = false
+    @State private var showSourceVideoPicker = false
     @State private var showCustomFacePicker = false
     @State private var shareURL: URL? = nil
     @State private var previewURL: URL? = nil
@@ -92,6 +93,9 @@ struct RootView: View {
         }
         .sheet(isPresented: $showImagePicker) {
             ImagePicker { img in vm.loadPhotoForMapping(img, targetFaceID: nil, slot: vm.activePickerSlot) }.ignoresSafeArea()
+        }
+        .sheet(isPresented: $showSourceVideoPicker) {
+            VideoPicker { url in vm.loadSourceFromVideo(url) }.ignoresSafeArea()
         }
         .sheet(isPresented: $showCustomFacePicker) {
             ImagePicker { img in
@@ -407,6 +411,42 @@ struct RootView: View {
                     }
                 }
             }
+
+            // v9.9: New Source-Video 3D Multi-Angle Harvester button (keeps 5-angle photo picker intact!)
+            Button {
+                showSourceVideoPicker = true
+            } label: {
+                HStack(spacing: 8) {
+                    if vm.isHarvestingSourceVideo {
+                        ProgressView().tint(.cyan).scaleEffect(0.8)
+                    } else {
+                        FSIcon(kind: .video, size: 14, lineWidth: 1.7)
+                            .foregroundStyle(.cyan)
+                    }
+                    Text(vm.isHarvestingSourceVideo
+                         ? "Đang quét đa góc 3D từ video…"
+                         : (vm.harvestedExtraPoses.isEmpty
+                            ? "Quét khuôn mặt đa góc từ Video (3D 12 góc)"
+                            : "Quét lại từ Video (đã có \(vm.harvestedExtraPoses.count) góc 3D)"))
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.92))
+                    Spacer()
+                    FSIcon(kind: .spark, size: 13, lineWidth: 1.6)
+                        .foregroundStyle(.cyan.opacity(0.85))
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Color.cyan.opacity(0.10))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .stroke(Color.cyan.opacity(0.28), lineWidth: 1)
+                        )
+                )
+            }
+            .buttonStyle(.plain)
+            .disabled(vm.isHarvestingSourceVideo)
         }
     }
 
