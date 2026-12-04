@@ -746,11 +746,14 @@ final class SwapViewModel: ObservableObject {
     // MARK: - [17] Live 1-Frame Preview Before Full Render
 
     func renderLivePreviewFrame() {
-        guard let url = videoURL, !defaultPoseRefs.isEmpty, !isRenderingPreview else { return }
+        let poses: [PoseReferenceFace] = SourceAngleSlot.allCases.compactMap { slot in
+            guard let st = slots[slot], st.isValid, let emb = st.embedding else { return nil }
+            return PoseReferenceFace(yawDeg: st.detectedYaw, pitchDeg: st.detectedPitch, embedding: emb, geometry: st.geometry)
+        }
+        guard let url = videoURL, !poses.isEmpty, !isRenderingPreview else { return }
         isRenderingPreview = true
         let targetTime = max(0, min(previewTimeSeconds, max(0, videoDuration - 0.1)))
         let opts = options
-        let poses = defaultPoseRefs
 
         Task {
             do {
