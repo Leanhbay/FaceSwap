@@ -59,7 +59,7 @@ final class MetalFaceProcessor {
 
         let (oMean, oStd, gMean, gStd) = Self.computeSkinLabStats(orig: orig, gen: gen, mask: mask, size: size)
         let illumDelta = colorMatch
-            ? Self.computeLowFreqIllumDelta(orig: orig, gen: gen, oMean: oMean, gMean: gMean, size: size)
+            ? Self.computeLowFreqIllumDelta(orig: orig, gen: gen, mask: mask, oMean: oMean, gMean: gMean, size: size)
             : [Float](repeating: 0, count: plane * 3)
 
         var params = LiveFacePostParamsSwift(
@@ -70,7 +70,7 @@ final class MetalFaceProcessor {
             brightnessOffset: brightness,
             warmthOffset: warmth,
             grainAmount: grainAmount,
-            illumStrength: colorMatch ? 0.58 : 0.0,
+            illumStrength: colorMatch ? 0.30 : 0.0,
             origLabMean: oMean,
             origLabStd: oStd,
             genLabMean: gMean,
@@ -162,6 +162,7 @@ final class MetalFaceProcessor {
     /// and upsamples bilinearly to `size x size`. Transfers room directional lighting & shadows cleanly!
     private static func computeLowFreqIllumDelta(orig: [Float],
                                                  gen: [Float],
+                                                 mask: [Float],
                                                  oMean: SIMD3<Float>,
                                                  gMean: SIMD3<Float>,
                                                  size: Int) -> [Float] {
@@ -179,22 +180,29 @@ final class MetalFaceProcessor {
                 let x0 = gx * cell
                 let x1 = min(size, x0 + cell)
                 var sumD = SIMD3<Float>(0, 0, 0)
-                var cnt: Float = 0
+                var wSum: Float = 0
                 let stridePx = max(1, cell / 4)
                 for y in stride(from: y0, to: y1, by: stridePx) {
                     for x in stride(from: x0, to: x1, by: stridePx) {
                         let i = y * size + x
-                        let ol = rgbToLab(orig[i], orig[plane + i], orig[2 * plane + i]) - oMean
-                        let gl = rgbToLab(gen[i], gen[plane + i], gen[2 * plane + i]) - gMean
-                        sumD += (ol - gl)
-                        cnt += 1
+                        let mw = mask[i]
+                        // CRITICAL: ONLY sample inside valid unoccluded skin (mask > 0.55)
+                        // so dark hair, glasses, or background NEVER create a dark ring over the face!
+                        if mw <= 0.55 { continue }
+                        let olRaw = rgbToLab(orig[i], orig[plane + i], orig[2 * plane + i])
+                        let glRaw = rgbToLab(gen[i], gen[plane + i], gen[2 * plane + i])
+                        if olRaw.x < 18.0 || glRaw.x < 18.0 { continue }
+                        let ol = olRaw - oMean
+                        let gl = glRaw - gMean
+                        sumD += (ol - gl) * mw
+                        wSum += mw
                     }
                 }
-                if cnt > 0 {
+                if wSum > 1.5 {
                     let gi = gy * grid + gx
-                    gL[gi] = sumD.x / cnt
-                    gA[gi] = sumD.y / cnt
-                    gB[gi] = sumD.z / cnt
+                    gL[gi] = min(max(sumD.x / wSum, -10.0), 10.0)
+                    gA[gi] = min(max(sumD.y / wSum, -6.0), 6.0)
+                    gB[gi] = min(max(sumD.z / wSum, -6.0), 6.0)
                 }
             }
         }

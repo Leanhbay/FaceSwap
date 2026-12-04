@@ -89,7 +89,8 @@ final class HyperSwapper {
 
     init(url: URL) throws {
         let cfg = MLModelConfiguration()
-        cfg.computeUnits = .all
+        // Use Metal GPU + CPU to prevent Apple Neural Engine FP16 dark/black oval corruption
+        cfg.computeUnits = .cpuAndGPU
         do {
             model = try MLModel(contentsOf: url, configuration: cfg)
         } catch {
@@ -220,23 +221,12 @@ final class HyperSwapper {
         let meanIn = sumIn / Float(n)
         let meanOut = sumOut / Float(n)
         // If model suffered FP16 collapse (>10% NaN or collapsed black while input is lit), abort this frame cleanly
-        if nonFinite > (n / 10) || (meanOut < 0.025 && meanIn > 0.08) {
+        if nonFinite > (n / 10) || (meanOut < 0.035 && meanIn > 0.08) || (meanIn > 0.18 && meanOut < meanIn * 0.25) {
             throw ModelError.badIO("hyperswap collapsed frame")
         }
 
-        var aiMask: [Float]? = nil
-        if let mName = maskOutName, let mArr = result.featureValue(for: mName)?.multiArrayValue {
-            let mRaw = MLUtil.readFloats(mArr)
-            if mRaw.count >= plane {
-                var cleanMask = [Float](repeating: 1.0, count: plane)
-                for i in 0..<plane {
-                    let v = mRaw[i]
-                    cleanMask[i] = v.isFinite ? min(max(v, 0.0), 1.0) : 1.0
-                }
-                aiMask = cleanMask
-            }
-        }
-        return (raw, aiMask)
+        // FaceFusion 3.9.2 uses outputs[0] + XSeg/BiSeNet; secondary mask tensors can be uncalibrated logits
+        return (raw, nil)
     }
 }
 

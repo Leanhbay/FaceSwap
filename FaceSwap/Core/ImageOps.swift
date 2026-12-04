@@ -432,46 +432,63 @@ enum ImageOps {
         let plane = size * size
         guard orig.count == plane * 3, gen.count == plane * 3 else { return }
 
+        // Helper: restore ONLY real teeth & warm pink/red tongue/lip micro-detail, NEVER pure black shadows!
+        // Also gently lifts crushed dead-black inside mouth cavity to warm natural oral shadow.
+        @inline(__always)
+        func blendMouthPixel(idx i: Int, maskWeight mw: Float) {
+            let r = orig[i], g = orig[plane + i], b = orig[2 * plane + i]
+            let luma = 0.299 * r + 0.587 * g + 0.114 * b
+            let maxC = max(r, max(g, b))
+            let minC = min(r, min(g, b))
+            let sat = maxC > 1e-4 ? (maxC - minC) / maxC : 0
+
+            // 1. Real teeth (bright ivory/white, low saturation)
+            let teethW: Float = (luma > 0.38 && sat < 0.28) ? min(1.0, (luma - 0.38) / 0.24) : 0.0
+            // 2. Real tongue / inner wet lip detail (warm pinkish-red, NOT black shadow)
+            let tongueW: Float = (r > g * 1.15 && r > b * 1.12 && luma > 0.16 && luma < 0.68) ? 0.78 : 0.0
+            // 3. Soft natural oral depth (never copy pure black luma < 0.12 over swapped lips!)
+            let softInnerW: Float = (luma >= 0.12 && luma <= 0.38) ? 0.35 : 0.0
+
+            let detailW = min(0.92, max(teethW, max(tongueW, softInnerW)) * mw)
+            if detailW > 0.01 {
+                gen[i]             = gen[i]             * (1.0 - detailW) + r * detailW
+                gen[plane + i]     = gen[plane + i]     * (1.0 - detailW) + g * detailW
+                gen[2 * plane + i] = gen[2 * plane + i] * (1.0 - detailW) + b * detailW
+            }
+
+            // Anti-black-mouth lift: prevent crushed dead-black RGB(0,0,0) inside open mouth
+            let gr = gen[i], gg = gen[plane + i], gb = gen[2 * plane + i]
+            let gLuma = 0.299 * gr + 0.587 * gg + 0.114 * gb
+            if gLuma < 0.075 && mw > 0.25 {
+                let lift = (0.075 - gLuma) * mw * 0.85
+                gen[i]             = min(1.0, gr + lift * 1.35) // warm reddish oral shadow
+                gen[plane + i]     = min(1.0, gg + lift * 0.78)
+                gen[2 * plane + i] = min(1.0, gb + lift * 0.75)
+            }
+        }
+
         if let m = innerMouthMask, m.count == plane {
             for i in 0..<plane {
                 let w = min(max(m[i], 0.0), 1.0)
-                if w <= 0.004 { continue }
+                if w <= 0.008 { continue }
                 let sw = w * w * (3.0 - 2.0 * w)
-                gen[i]             = gen[i]             * (1.0 - sw) + orig[i]             * sw
-                gen[plane + i]     = gen[plane + i]     * (1.0 - sw) + orig[plane + i]     * sw
-                gen[2 * plane + i] = gen[2 * plane + i] * (1.0 - sw) + orig[2 * plane + i] * sw
+                blendMouthPixel(idx: i, maskWeight: sw)
             }
             return
         }
 
-        // Geometric + Teeth/Tongue/Cavity heuristic inside standard ArcFace-128 mouth ROI
-        // (mouth corners sit near x in [0.33..0.67], y in [0.68..0.82])
+        // Geometric fallback inside standard ArcFace-128 mouth ROI (x: 0.32..0.68, y: 0.66..0.84)
         let invS = 1.0 / Float(size)
-        for y in Int(Float(size) * 0.65)..<Int(Float(size) * 0.85) {
+        for y in Int(Float(size) * 0.66)..<Int(Float(size) * 0.84) {
             let yn = Float(y) * invS
-            let dy = (yn - 0.745) / 0.085
-            for x in Int(Float(size) * 0.31)..<Int(Float(size) * 0.69) {
+            let dy = (yn - 0.745) / 0.082
+            for x in Int(Float(size) * 0.32)..<Int(Float(size) * 0.68) {
                 let xn = Float(x) * invS
-                let dx = (xn - 0.50) / 0.175
+                let dx = (xn - 0.50) / 0.165
                 let r2 = dx * dx + dy * dy
                 if r2 >= 1.0 { continue }
-                let spatial = pow(1.0 - r2, 1.4)
-                let i = y * size + x
-                let r = orig[i], g = orig[plane + i], b = orig[2 * plane + i]
-                let luma = 0.299 * r + 0.587 * g + 0.114 * b
-                let maxC = max(r, max(g, b))
-                let minC = min(r, min(g, b))
-                let sat = maxC > 1e-4 ? (maxC - minC) / maxC : 0
-
-                // Detect: (a) dark open mouth cavity, (b) bright low-sat teeth, (c) reddish-pink tongue
-                let isCavity: Float = luma < 0.22 ? min(1.0, (0.22 - luma) / 0.14) : 0.0
-                let isTeeth: Float  = (luma > 0.52 && sat < 0.24) ? min(1.0, (luma - 0.52) / 0.22) : 0.0
-                let isTongue: Float = (r > g * 1.28 && r > b * 1.25 && luma > 0.18 && luma < 0.62) ? 0.65 : 0.0
-                let w = min(0.92, max(isCavity, max(isTeeth, isTongue)) * spatial)
-                if w <= 0.01 { continue }
-                gen[i]             = gen[i]             * (1.0 - w) + r * w
-                gen[plane + i]     = gen[plane + i]     * (1.0 - w) + g * w
-                gen[2 * plane + i] = gen[2 * plane + i] * (1.0 - w) + b * w
+                let spatial = pow(1.0 - r2, 1.5)
+                blendMouthPixel(idx: y * size + x, maskWeight: spatial)
             }
         }
     }

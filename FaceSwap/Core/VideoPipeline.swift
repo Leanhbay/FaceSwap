@@ -527,9 +527,14 @@ final class VideoPipeline {
                                             ImageOps.temporalStabilize(current: &face, previous: prev, alpha: 0.72)
                                         }
                                         prevFaceCache[m.targetIndex] = face
-                                        ImageOps.pasteBack(frame: ptr, width: outW, height: outH, bpr: bpr,
-                                                           faceToFrame: to256.inverse(), face: face, size: outSize,
-                                                           mask: mask, strength: options.blendStrength)
+                                        // Heavy-occlusion stability guard: smoothly attenuate if >55% face is covered by hand/object
+                                        let visRatio = mask.reduce(Float(0), +) / Float(max(1, mask.count))
+                                        let occGain: Double = visRatio < 0.28 ? Double(max(0, visRatio / 0.28)) : 1.0
+                                        if occGain > 0.05 {
+                                            ImageOps.pasteBack(frame: ptr, width: outW, height: outH, bpr: bpr,
+                                                               faceToFrame: to256.inverse(), face: face, size: outSize,
+                                                               mask: mask, strength: options.blendStrength * occGain)
+                                        }
                                         if options.faceDebugger {
                                             Self.drawDebugOverlay(frame: ptr, width: outW, height: outH, bpr: bpr, box: m.face.box, points: m.smoothPoints)
                                         }

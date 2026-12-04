@@ -131,11 +131,14 @@ final class FaceFusionMasker {
         }
         // Safety guard: if XSeg collapsed (< 8% active area in extreme dark), return nil to keep clean boxMask
         if (sumM / Float(plane)) < 0.08 { return nil }
-        // FaceFusion post-smoothing: (blur(mask).clip(0.5, 1) - 0.5) * 2
-        let blurred = Self.boxBlurMask(mask256, size: 256, radius: 5)
+        // Erode occluded areas (hands/glasses/mic/hair) by 2px before feathering so swapped pixels
+        // NEVER bleed noisy edges onto foreground accessories!
+        let eroded = Self.erodeMask(mask256, size: 256, radius: 2)
+        let blurred = Self.boxBlurMask(eroded, size: 256, radius: 4)
         var sharp = [Float](repeating: 0, count: plane)
         for i in 0..<plane {
-            sharp[i] = max(0.0, min(1.0, (min(max(blurred[i], 0.5), 1.0) - 0.5) * 2.0))
+            let v = max(0.0, min(1.0, (min(max(blurred[i], 0.42), 1.0) - 0.42) / 0.58))
+            sharp[i] = v * v * (3.0 - 2.0 * v)
         }
         return size == 256 ? sharp : Self.resizeMask(sharp, fromSize: 256, toSize: size)
     }
@@ -175,10 +178,12 @@ final class FaceFusionMasker {
         let outPlane = outH * outW
         guard classes >= 14, logits.count >= classes * outPlane else { return nil }
 
-        // Allowed semantic face regions: skin(1), l/r brow(2,3), l/r eye(4,5), nose(10), lips(12,13)
-        // Optionally include inner mouth(11) if preserveInnerMouth == false
-        var allowed = Set<Int>([1, 2, 3, 4, 5, 10, 12, 13])
-        if !preserveInnerMouth { allowed.insert(11) }
+        // Keep skin(1), brows(2,3), eyes(4,5), nose(10), inner-mouth(11), lips(12,13) continuous
+        // so BiSeNet NEVER punches a black hole inside the mouth! Real teeth/tongue are restored cleanly
+        // at pipeline end via `ImageOps.restoreNaturalMouthInterior`.
+        // Strictly excludes glasses(6), ears(7,8), earrings(9), neck(14), cloth(16), hair(17), hat(18)!
+        let allowed = Set<Int>([1, 2, 3, 4, 5, 10, 11, 12, 13])
+        _ = preserveInnerMouth
 
         var rawMask = [Float](repeating: 0, count: outPlane)
         for i in 0..<outPlane {
@@ -192,10 +197,13 @@ final class FaceFusionMasker {
         }
 
         let resized = (outW == size && outH == size) ? rawMask : Self.resizeMask(rawMask, fromSize: outW, toSize: size)
-        let blurred = Self.boxBlurMask(resized, size: size, radius: max(3, size / 56))
+        // Erode 2px around glasses/hair/accessories before smoothstep feathering -> zero halo/corruption
+        let eroded = Self.erodeMask(resized, size: size, radius: max(1, size / 128))
+        let blurred = Self.boxBlurMask(eroded, size: size, radius: max(3, size / 56))
         var clean = [Float](repeating: 0, count: size * size)
         for i in 0..<(size * size) {
-            clean[i] = max(0.0, min(1.0, (min(max(blurred[i], 0.5), 1.0) - 0.5) * 2.0))
+            let v = max(0.0, min(1.0, (min(max(blurred[i], 0.45), 1.0) - 0.45) / 0.55))
+            clean[i] = v * v * (3.0 - 2.0 * v)
         }
         // Safety guard: if BiSeNet found < 8% face area in extreme lighting, skip so face is never erased
         let meanClean = clean.reduce(Float(0), +) / Float(max(1, clean.count))
@@ -291,6 +299,38 @@ final class FaceFusionMasker {
             for y in 0..<size {
                 out[y * size + x] = sum * inv
                 sum += tmp[min(y + radius + 1, size - 1) * size + x] - tmp[max(y - radius, 0) * size + x]
+            }
+        }
+        return out
+    }
+
+    /// Morphological minimum filter (erosion) that pulls the swap mask 1-2px away from
+    /// glasses frames, hands, hair strands, and accessories so zero swap noise leaks onto them.
+    static func erodeMask(_ src: [Float], size: Int, radius: Int) -> [Float] {
+        guard radius > 0 else { return src }
+        var tmp = src
+        var out = src
+        for y in 0..<size {
+            let row = y * size
+            for x in 0..<size {
+                var m: Float = 1.0
+                for dx in -radius...radius {
+                    let nx = min(max(x + dx, 0), size - 1)
+                    let v = src[row + nx]
+                    if v < m { m = v }
+                }
+                tmp[row + x] = m
+            }
+        }
+        for x in 0..<size {
+            for y in 0..<size {
+                var m: Float = 1.0
+                for dy in -radius...radius {
+                    let ny = min(max(y + dy, 0), size - 1)
+                    let v = tmp[ny * size + x]
+                    if v < m { m = v }
+                }
+                out[y * size + x] = m
             }
         }
         return out
