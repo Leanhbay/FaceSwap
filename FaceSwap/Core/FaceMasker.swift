@@ -277,7 +277,7 @@ final class FaceFusionMasker {
             var sumFace: Float = 0
             var sumAll: Float = 1e-6
             for c in 0..<classes {
-                let e = exp(max(-16.0, logits[c * outPlane + i] - maxL))
+                let e = exp(max(-16.0, (logits[c * outPlane + i] - maxL) * 2.2))
                 sumAll += e
                 if allowed.contains(c) { sumFace += e }
             }

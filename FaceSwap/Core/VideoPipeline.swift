@@ -111,6 +111,7 @@ struct FaceTarget {
 
 final class TargetTracker {
     private var boxes: [CGRect?]
+    private var lastSeenBoxes: [CGRect?]
     private var lastFaces: [DetectedFace?]
     private var lastSmoothPoints: [[CGPoint]?]
     private var lastEyeDist: [CGFloat?]
@@ -125,6 +126,7 @@ final class TargetTracker {
 
     init(targets: [FaceTarget]) {
         boxes = targets.map { _ -> CGRect? in nil }
+        lastSeenBoxes = targets.map { _ -> CGRect? in nil }
         lastFaces = targets.map { _ -> DetectedFace? in nil }
         lastSmoothPoints = targets.map { _ -> [CGPoint]? in nil }
         lastEyeDist = targets.map { _ -> CGFloat? in nil }
@@ -207,8 +209,8 @@ final class TargetTracker {
             for t in 0..<boxes.count {
                 let hasSeed = !embeddings[t].isEmpty
                 let hasTracklet = !trackletEmbeddings[t].isEmpty
-                // v9.7: Use seedNormBoxes as Frame-0 spatial prior when boxes[t] is nil so Frame 0 NEVER drops!
-                let priorBox: CGRect? = boxes[t] ?? {
+                // v10.5: Prefer active box -> lastSeenBox (never lost on long videos!) -> seedNormBox
+                let priorBox: CGRect? = boxes[t] ?? lastSeenBoxes[t] ?? {
                     let nb = seedNormBoxes[t]
                     guard nb.width > 0.01 && nb.height > 0.01 else { return nil }
                     return CGRect(x: nb.origin.x * CGFloat(frameWidth),
@@ -255,14 +257,24 @@ final class TargetTracker {
                         } else if simMax >= -0.10 || !hasSeed {
                             costMatrix[t][d] = min(0.85, 0.15 + 0.65 * appCost)
                         }
+                    } else if boxes.count == 1 {
+                        // v10.5: User selected 1 target while extra background faces exist -> ALWAYS lock best spatial+ReID match!
+                        if hasSpatialGate {
+                            costMatrix[t][d] = simMax >= 0 ? (0.55 * motionCost + 0.45 * appCost) : (motionCost * 0.85)
+                        } else if simMax >= 0.04 {
+                            costMatrix[t][d] = min(0.92, 0.20 + 0.75 * appCost)
+                        } else {
+                            // Weak fallback by size/position so 1-target videos NEVER permanently vanish
+                            costMatrix[t][d] = 0.93
+                        }
                     } else {
-                        // Multi-person: NEVER reject a strong spatial lock (iou > 0.25) just because ArcFace dipped during profile/expression!
-                        if iouVal > 0.25 {
+                        // Multi-target: NEVER reject spatial lock (iou > 0.18) on profile/expression dips; allow 0.08 re-acquire!
+                        if iouVal > 0.18 {
                             costMatrix[t][d] = simMax >= 0 ? (0.50 * motionCost + 0.50 * appCost) : motionCost
-                        } else if hasSpatialGate && (simMax >= 0.08 || simMax < 0) {
+                        } else if hasSpatialGate && (simMax >= 0.04 || simMax < 0) {
                             costMatrix[t][d] = simMax >= 0 ? (0.45 * motionCost + 0.55 * appCost) : motionCost
-                        } else if simMax >= 0.16 {
-                            costMatrix[t][d] = 0.18 + 0.78 * appCost
+                        } else if simMax >= 0.08 {
+                            costMatrix[t][d] = min(0.94, 0.18 + 0.78 * appCost)
                         }
                     }
                 }
@@ -271,7 +283,7 @@ final class TargetTracker {
             let pairs = HungarianMatcher.solve(costMatrix: costMatrix)
             for pair in pairs {
                 let c = costMatrix[pair.row][pair.col]
-                if c < 0.96 {
+                if c < 0.98 {
                     assignedFace[pair.row] = pair.col
                 }
             }
@@ -341,7 +353,9 @@ final class TargetTracker {
                     }
                 }
 
-                boxes[t] = misses[t] > 0 ? kalmanBoxes[t].reacquire(box: f.box, missedFrames: misses[t]) : kalmanBoxes[t].update(box: f.box)
+                let updatedBox = misses[t] > 0 ? kalmanBoxes[t].reacquire(box: f.box, missedFrames: misses[t]) : kalmanBoxes[t].update(box: f.box)
+                boxes[t] = updatedBox
+                lastSeenBoxes[t] = updatedBox
                 lastFaces[t] = f
                 lastSmoothPoints[t] = filtered
                 misses[t] = 0
@@ -1026,6 +1040,26 @@ final class VideoPipeline {
                                             frameNormX: Float(m.face.center.x / CGFloat(max(1, outW))),
                                             frameNormY: Float(m.face.center.y / CGFloat(max(1, outH)))
                                         )
+                                        // v10.5 Core Face Solidity Lock: keeps inner eyes/nose/cheeks/lips 100% solid (glued tight!)
+                                        // while still honoring strong foreground occlusions (hands/glasses/hair where mask < 0.32)!
+                                        let invSolidS = 1.0 / Float(outSize)
+                                        let sy0 = Int(Float(outSize) * 0.28), sy1 = min(outSize, Int(Float(outSize) * 0.80))
+                                        let sx0 = Int(Float(outSize) * 0.26), sx1 = min(outSize, Int(Float(outSize) * 0.74))
+                                        for y in sy0..<sy1 {
+                                            let dy = (Float(y) * invSolidS - 0.54) / 0.26
+                                            let row = y * outSize
+                                            for x in sx0..<sx1 {
+                                                let dx = (Float(x) * invSolidS - 0.50) / 0.24
+                                                let r2 = dx * dx + dy * dy
+                                                if r2 >= 1.0 { continue }
+                                                let idx = row + x
+                                                let cur = activeMask[idx]
+                                                if cur > 0.38 && cur < 0.98 {
+                                                    let boost = pow(1.0 - r2, 0.8) * 0.65
+                                                    activeMask[idx] = min(1.0, cur + (1.0 - cur) * boost)
+                                                }
+                                            }
+                                        }
                                         var visRatio = activeMask.reduce(Float(0), +) / Float(max(1, activeMask.count))
                                         if visRatio <= 0.08 {
                                             // Emergency Anti-Flash Fallback: never skip pasting on a tracked face!

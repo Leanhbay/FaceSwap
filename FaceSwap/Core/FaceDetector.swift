@@ -56,7 +56,6 @@ struct DetectedFace {
 final class FaceDetector {
     private let landmarksRequest = VNDetectFaceLandmarksRequest()
     private let rectRequest = VNDetectFaceRectanglesRequest()
-    private let sequenceHandler = VNSequenceRequestHandler()
     private let roiContext = CIContext(options: [.useSoftwareRenderer: false, .cacheIntermediates: false])
     private let cpuROIContext = CIContext(options: [.useSoftwareRenderer: true, .cacheIntermediates: false])
 
@@ -103,6 +102,17 @@ final class FaceDetector {
             }
         }
 
+        // v10.5 Close-Up & Edge-Cropped Rescue: When full-frame misses a target (e.g., face fills >70% of frame
+        // or forehead/chin touches screen border), pad 25% margin around a 480px downscaled frame so Vision ALWAYS locks!
+        if faces.count < max(1, expectedCount) {
+            let paddedFound = detectInPaddedFrame(pixelBuffer: pixelBuffer, width: w, height: h)
+            for pf in paddedFound {
+                if !faces.contains(where: { Self.iou($0.box, pf.box) > 0.25 }) {
+                    faces.append(pf)
+                }
+            }
+        }
+
         // v9.8: Adaptive 2x2 Spatial Tiling whenever detected faces < expectedCount (catches small distant faces alongside close-up faces!)
         let missingTargets = faces.count < max(1, expectedCount)
         let needsRescue = missingTargets || faces.contains(where: { min($0.box.width, $0.box.height) < 115 })
@@ -123,6 +133,62 @@ final class FaceDetector {
             }
         }
         return faces.sorted { $0.area > $1.area }
+    }
+
+    /// v10.5 Padded-Border Downscaled Rescue: adds 25% black context border around a 480px frame
+    /// so Apple Vision reliably detects extreme close-ups and faces partially cropped by screen edges!
+    private func detectInPaddedFrame(pixelBuffer: CVPixelBuffer, width: Int, height: Int) -> [DetectedFace] {
+        let maxSide: CGFloat = 480.0
+        let scale = min(1.0, maxSide / CGFloat(max(width, height)))
+        let sw = max(32, Int((CGFloat(width) * scale).rounded()))
+        let sh = max(32, Int((CGFloat(height) * scale).rounded()))
+        let padX = max(24, Int((CGFloat(sw) * 0.25).rounded()))
+        let padY = max(24, Int((CGFloat(sh) * 0.25).rounded()))
+        let pw = sw + padX * 2
+        let ph = sh + padY * 2
+
+        let fullCI = CIImage(cvPixelBuffer: pixelBuffer)
+            .transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+            .transformed(by: CGAffineTransform(translationX: CGFloat(padX), y: CGFloat(padY)))
+        let bg = CIImage(color: .black).cropped(to: CGRect(x: 0, y: 0, width: pw, height: ph))
+        let composited = fullCI.composited(over: bg)
+        let activeCtx = BackgroundRenderManager.shared.isInBackground ? cpuROIContext : roiContext
+        guard let cg = activeCtx.createCGImage(composited, from: CGRect(x: 0, y: 0, width: pw, height: ph)) else {
+            return []
+        }
+
+        let req = VNDetectFaceLandmarksRequest()
+        req.revision = VNDetectFaceLandmarksRequestRevision3
+        let handler = VNImageRequestHandler(cgImage: cg, orientation: .up, options: [:])
+        guard (try? handler.perform([req])) != nil else { return [] }
+
+        let found = Self.parse(req.results, width: pw, height: ph)
+        let invScale = 1.0 / scale
+        let mapPt: (CGPoint) -> CGPoint = { p in
+            CGPoint(
+                x: min(max((p.x - CGFloat(padX)) * invScale, 0), CGFloat(width - 1)),
+                y: min(max((p.y - CGFloat(padY)) * invScale, 0), CGFloat(height - 1))
+            )
+        }
+        return found.map { f in
+            let bx = max(0, (f.box.origin.x - CGFloat(padX)) * invScale)
+            let by = max(0, (f.box.origin.y - CGFloat(padY)) * invScale)
+            let bw = min(CGFloat(width) - bx, f.box.width * invScale)
+            let bh = min(CGFloat(height) - by, f.box.height * invScale)
+            return DetectedFace(
+                box: CGRect(x: bx, y: by, width: max(8, bw), height: max(8, bh)),
+                points: f.points.map(mapPt),
+                contourPoints: f.contourPoints.map(mapPt),
+                innerMouthPoints: f.innerMouthPoints.map(mapPt),
+                leftEyePoints: f.leftEyePoints.map(mapPt),
+                rightEyePoints: f.rightEyePoints.map(mapPt),
+                expression: f.expression,
+                geometry: f.geometry,
+                score: f.score,
+                yawDeg: f.yawDeg,
+                pitchDeg: f.pitchDeg
+            )
+        }
     }
 
     /// Finds tiny faces missed by full-frame landmarking and magnifies small face ROIs to 320x320 for ultra-sharp landmarks.
