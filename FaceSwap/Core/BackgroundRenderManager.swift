@@ -1,20 +1,20 @@
 import Foundation
 import UIKit
 import AVFoundation
+import MediaPlayer
 import UserNotifications
 
-/// Keeps FaceSwap Pro alive AND running ALL pipeline steps cleanly in the background:
-/// - Tracks thread-safe `isInBackground` so Metal/CoreImage/CoreML seamlessly switch from GPU -> CPU
-///   the exact millisecond the user swipes out (avoiding iOS `BackgroundExecutionNotPermitted` GPU crashes!)
-/// - Uses UIBackgroundTask + inaudible AVAudioEngine keep-alive with interruption auto-resume
-/// - Sends a local notification when the background video render finishes
+/// Keeps FaceSwap Pro alive in background with:
+/// 1. A PINNED live-updating progress bar on Lock Screen, Notification Center, Control Center & Dynamic Island
+///    (via MPNowPlayingInfoCenter + active AVAudioSession — works on unsigned/TrollStore/SideStore IPAs!)
+/// 2. A pinned live-updating Notification Center banner (`faceswap.bg.progress`)
+/// 3. Thread-safe `isInBackground` flag so Metal/CoreImage/CoreML switch seamlessly GPU -> CPU in background.
 final class BackgroundRenderManager {
     static let shared = BackgroundRenderManager()
 
     private let stateLock = NSLock()
     private var _isInBackground: Bool = false
 
-    /// Thread-safe background state read by VideoPipeline, MetalFaceProcessor, and Core ML wrappers.
     var isInBackground: Bool {
         stateLock.lock()
         let v = _isInBackground
@@ -27,6 +27,12 @@ final class BackgroundRenderManager {
     private var playerNode: AVAudioPlayerNode?
     private var isActive = false
     private var keepAliveRequested = false
+    private var lastNotifiedBucket: Int = -1
+    private var lastFraction: Double = 0
+    private var lastCurrentFrame: Int = 0
+    private var lastTotalFrames: Int = 1
+    private var lastETA: Double? = nil
+    private let progressNotifID = "faceswap.bg.progress"
 
     private init() {
         NotificationCenter.default.addObserver(
@@ -47,8 +53,12 @@ final class BackgroundRenderManager {
         stateLock.lock()
         _isInBackground = true
         stateLock.unlock()
-        if isActive && keepAliveRequested && audioEngine?.isRunning != true {
-            startSilentAudioKeepAlive()
+        if isActive {
+            if keepAliveRequested && audioEngine?.isRunning != true {
+                startSilentAudioKeepAlive()
+            }
+            updateNowPlayingBar(fraction: lastFraction, current: lastCurrentFrame, total: lastTotalFrames, eta: lastETA)
+            postOrUpdatePinnedBanner(fraction: lastFraction, current: lastCurrentFrame, total: lastTotalFrames, eta: lastETA, force: true)
         }
     }
 
@@ -56,6 +66,7 @@ final class BackgroundRenderManager {
         stateLock.lock()
         _isInBackground = false
         stateLock.unlock()
+        UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [progressNotifID])
     }
 
     @objc private func handleAudioInterruption(_ notification: Notification) {
@@ -69,7 +80,7 @@ final class BackgroundRenderManager {
     }
 
     func requestNotificationPermission() {
-        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
     }
 
     func beginBackgroundWork(keepAliveAudio: Bool) {
@@ -81,6 +92,11 @@ final class BackgroundRenderManager {
             guard !self.isActive else { return }
             self.isActive = true
             self.keepAliveRequested = keepAliveAudio
+            self.lastNotifiedBucket = -1
+            self.lastFraction = 0
+            self.lastCurrentFrame = 0
+            self.lastTotalFrames = 1
+            self.lastETA = nil
             UIApplication.shared.isIdleTimerDisabled = true
 
             self.bgTaskID = UIApplication.shared.beginBackgroundTask(withName: "FaceSwapProRender") { [weak self] in
@@ -89,6 +105,26 @@ final class BackgroundRenderManager {
 
             if keepAliveAudio {
                 self.startSilentAudioKeepAlive()
+                self.configureRemoteCommandPlaceholder()
+                self.updateNowPlayingBar(fraction: 0, current: 0, total: 100, eta: nil)
+            }
+        }
+    }
+
+    /// Updates the pinned Lock Screen / Dynamic Island progress bar & Notification Center banner in real time.
+    func updateProgress(fraction: Double, currentFrame: Int, totalFrames: Int, etaSeconds: Double?) {
+        DispatchQueue.main.async {
+            guard self.isActive else { return }
+            self.lastFraction = fraction
+            self.lastCurrentFrame = currentFrame
+            self.lastTotalFrames = max(1, totalFrames)
+            self.lastETA = etaSeconds
+
+            if self.keepAliveRequested {
+                self.updateNowPlayingBar(fraction: fraction, current: currentFrame, total: max(1, totalFrames), eta: etaSeconds)
+            }
+            if UIApplication.shared.applicationState != .active {
+                self.postOrUpdatePinnedBanner(fraction: fraction, current: currentFrame, total: max(1, totalFrames), eta: etaSeconds, force: false)
             }
         }
     }
@@ -100,7 +136,9 @@ final class BackgroundRenderManager {
             self.keepAliveRequested = false
             UIApplication.shared.isIdleTimerDisabled = false
             self.stopSilentAudioKeepAlive()
+            self.clearNowPlayingBar()
             self.endBackgroundTaskOnly()
+            UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [self.progressNotifID])
 
             if notifySuccess && UIApplication.shared.applicationState != .active {
                 self.sendCompletionNotification()
@@ -113,6 +151,67 @@ final class BackgroundRenderManager {
             UIApplication.shared.endBackgroundTask(bgTaskID)
             bgTaskID = .invalid
         }
+    }
+
+    private func configureRemoteCommandPlaceholder() {
+        let rc = MPRemoteCommandCenter.shared()
+        rc.playCommand.isEnabled = true
+        rc.pauseCommand.isEnabled = false
+        rc.nextTrackCommand.isEnabled = false
+        rc.previousTrackCommand.isEnabled = false
+    }
+
+    private func updateNowPlayingBar(fraction: Double, current: Int, total: Int, eta: Double?) {
+        let pct = Int((min(max(fraction, 0), 1) * 100).rounded())
+        var subtitle = "Khung \(current)/\(total)"
+        if let eta, eta > 1 {
+            let mins = Int(eta) / 60
+            let secs = Int(eta) % 60
+            subtitle += mins > 0 ? " · Còn ~\(mins)p\(secs)s" : " · Còn ~\(secs)s"
+        }
+
+        var info: [String: Any] = [
+            MPMediaItemPropertyTitle: "FaceSwap Pro · Đang ghép \(pct)%",
+            MPMediaItemPropertyArtist: subtitle,
+            MPMediaItemPropertyAlbumTitle: "Đang xử lý chạy nền",
+            MPMediaItemPropertyPlaybackDuration: Double(max(1, total)),
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: Double(min(current, max(1, total))),
+            MPNowPlayingInfoPropertyPlaybackRate: 1.0
+        ]
+        if let icon = Self.appIconImage() {
+            info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: icon.size) { _ in icon }
+        }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    }
+
+    private func clearNowPlayingBar() {
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+    }
+
+    private func postOrUpdatePinnedBanner(fraction: Double, current: Int, total: Int, eta: Double?, force: Bool) {
+        let pct = Int((min(max(fraction, 0), 1) * 100).rounded())
+        let bucket = pct / 10
+        guard force || bucket > lastNotifiedBucket else { return }
+        lastNotifiedBucket = bucket
+
+        let filled = max(0, min(10, pct / 10))
+        let bar = String(repeating: "█", count: filled) + String(repeating: "░", count: 10 - filled)
+        var body = "\(bar) \(pct)% (\(current)/\(total) khung)"
+        if let eta, eta > 1 {
+            let mins = Int(eta) / 60, secs = Int(eta) % 60
+            body += mins > 0 ? " · Còn ~\(mins)p\(secs)s" : " · Còn ~\(secs)s"
+        }
+
+        let content = UNMutableNotificationContent()
+        content.title = "FaceSwap Pro · Đang chạy nền"
+        content.body = body
+        content.sound = nil // silent in-place update so it never spams alert sound
+        if #available(iOS 15.0, *) {
+            content.interruptionLevel = .timeSensitive
+        }
+
+        let req = UNNotificationRequest(identifier: progressNotifID, content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(req, withCompletionHandler: nil)
     }
 
     private func startSilentAudioKeepAlive() {
@@ -129,7 +228,6 @@ final class BackgroundRenderManager {
                   let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 8000) else { return }
             buffer.frameLength = 8000
             if let ch = buffer.floatChannelData?[0] {
-                // Ultra-low inaudible dither (1e-5) keeps iOS mediaserverd keep-alive active indefinitely
                 for i in 0..<8000 { ch[i] = (i & 1 == 0) ? 1e-5 : -1e-5 }
             }
 
@@ -142,7 +240,7 @@ final class BackgroundRenderManager {
             self.audioEngine = engine
             self.playerNode = player
         } catch {
-            // Best-effort keep-alive; UIBackgroundTask still runs
+            // Best-effort keep-alive
         }
     }
 
@@ -156,10 +254,24 @@ final class BackgroundRenderManager {
 
     private func sendCompletionNotification() {
         let content = UNMutableNotificationContent()
-        content.title = "FaceSwap Pro"
+        content.title = "FaceSwap Pro · Hoàn tất 100%"
         content.body = "Đã hoán đổi xong video và lưu vào Kho!"
         content.sound = .default
-        let req = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
+        if #available(iOS 15.0, *) {
+            content.interruptionLevel = .timeSensitive
+        }
+        let req = UNNotificationRequest(identifier: "faceswap.bg.done", content: content, trigger: nil)
         UNUserNotificationCenter.current().add(req, withCompletionHandler: nil)
+    }
+
+    private static func appIconImage() -> UIImage? {
+        if let icons = Bundle.main.infoDictionary?["CFBundleIcons"] as? [String: Any],
+           let primary = icons["CFBundlePrimaryIcon"] as? [String: Any],
+           let files = primary["CFBundleIconFiles"] as? [String],
+           let last = files.last,
+           let img = UIImage(named: last) {
+            return img
+        }
+        return nil
     }
 }

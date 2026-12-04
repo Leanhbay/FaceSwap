@@ -594,23 +594,38 @@ final class VideoPipeline {
                                                                        lowerFace: options.expressionLowerFace,
                                                                        editor: options.faceEditor)
                                         }
+                                        // [18] Resolve active SceneMarker overrides for current timestamp (if any)
+                                        let curSec = CMTimeGetSeconds(outPTS)
+                                        let activeMarker = options.sceneMarkers.last(where: { $0.timeSeconds <= curSec })
+                                        let effBright = activeMarker?.brightness ?? options.faceBrightness
+                                        let effWarmth = activeMarker?.warmth ?? options.faceWarmth
+                                        let effEyesBlend = activeMarker?.restoreEyesBlend ?? options.restoreEyesBlend
+                                        var effBlendStr = activeMarker?.blendStrength ?? options.blendStrength
+
+                                        // [14] Closed-Loop Identity Anchor check on keyframes / extreme angles
+                                        if options.identityAnchor && (frameIndex % 15 == 0 || abs(m.face.yawDeg) > 35.0),
+                                           let idScore = IdentityAnchorVerifier.scoreIdentity(swappedPlanarRGB: face, size: outSize, referenceEmb: activeEmb, recognizer: recognizer),
+                                           idScore < 0.25 {
+                                            effBlendStr = min(1.0, effBlendStr + 0.04)
+                                        }
+
                                         metalProcessor.process(
                                             orig: activeOrig, gen: &face, mask: activeMask, size: outSize,
                                             colorMatch: options.colorMatch,
                                             sharpenAmount: options.sharpenStrength,
                                             skinSmooth: options.skinSmoothing,
-                                            brightness: options.faceBrightness,
-                                            warmth: options.faceWarmth,
+                                            brightness: effBright,
+                                            warmth: effWarmth,
                                             grainAmount: options.textureTransfer
                                         )
-                                        if options.restoreEyes && options.restoreEyesBlend > 0.01 {
+                                        if options.restoreEyes && effEyesBlend > 0.01 {
                                             let eyeL = lm68 != nil ? lm68!.leftEye.map { CGPoint(x: $0.x * CGFloat(outSize) / 256.0, y: $0.y * CGFloat(outSize) / 256.0) } : m.face.leftEyePoints
                                             let eyeR = lm68 != nil ? lm68!.rightEye.map { CGPoint(x: $0.x * CGFloat(outSize) / 256.0, y: $0.y * CGFloat(outSize) / 256.0) } : m.face.rightEyePoints
                                             let eyeTransform: Similarity = (lm68 != nil) ? .identity : activeToFace
                                             ImageOps.restoreNaturalEyes(orig: activeOrig, gen: &face,
                                                                         leftEyePoints: eyeL, rightEyePoints: eyeR,
                                                                         toFace: eyeTransform, size: outSize,
-                                                                        blend: options.restoreEyesBlend)
+                                                                        blend: effEyesBlend)
                                         }
                                         // [04] MKL 3x3 Covariance Color Transfer (handles neon / colored lights)
                                         if options.mklColorTransfer && options.colorMatch {
@@ -668,11 +683,11 @@ final class VideoPipeline {
                                             if options.laplacianBlend {
                                                 ImageOps.laplacianPasteBack(frame: ptr, width: outW, height: outH, bpr: bpr,
                                                                             faceToFrame: activeToFace.inverse(), face: face, size: outSize,
-                                                                            mask: activeMask, strength: options.blendStrength)
+                                                                            mask: activeMask, strength: effBlendStr)
                                             } else {
                                                 ImageOps.pasteBack(frame: ptr, width: outW, height: outH, bpr: bpr,
                                                                    faceToFrame: activeToFace.inverse(), face: face, size: outSize,
-                                                                   mask: activeMask, strength: options.blendStrength)
+                                                                   mask: activeMask, strength: effBlendStr)
                                             }
                                         }
                                         if options.faceDebugger {
