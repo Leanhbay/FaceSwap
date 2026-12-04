@@ -295,6 +295,50 @@ kernel void smoothOcclusionMaskKernel(
 
 /// Stage 3 GPU Kernel: Dense Per-Pixel CIE LAB Color Match + Directional Shading Match +
 /// Contrast Adaptive Sharpening (CAS) + High-Frequency Film Grain.
+/// Stage 0 GPU Kernel: Clean Pre-Warp for Safe Face Proportion Scaling & Eyebrow Vertical Lock.
+/// Runs BEFORE denoise/CAS so neighbor taps in facePostProcessKernel are 100% coordinate-aligned (zero double-edge ghosting!).
+kernel void warpFaceGeometryKernel(
+    device const float* genInPlanar [[buffer(0)]],
+    device const float* maskBuf     [[buffer(1)]],
+    device float* genWarpedPlanar   [[buffer(2)]],
+    constant FacePostParams& p      [[buffer(3)]],
+    uint2 gid                       [[thread_position_in_grid]]
+) {
+    if (gid.x >= p.size || gid.y >= p.size) return;
+    uint plane = p.size * p.size;
+    uint idx = gid.y * p.size + gid.x;
+    float m = maskBuf[idx];
+
+    float2 pxUV = float2((float(gid.x) + 0.5f) / float(p.size), (float(gid.y) + 0.5f) / float(p.size));
+    float2 sampleUV = pxUV;
+
+    float wScale = clamp(p.faceWidthScale, 0.88f, 1.12f);
+    float hScale = clamp(p.faceHeightScale, 0.88f, 1.12f);
+    if (abs(wScale - 1.0f) > 0.002f || abs(hScale - 1.0f) > 0.002f) {
+        float2 pivot = float2(0.50f, 0.48f);
+        float2 rel = pxUV - pivot;
+        float rad = length(float2(rel.x / 0.36f, rel.y / 0.42f));
+        float safeT = (1.0f - smoothstep(0.62f, 1.05f, rad)) * m;
+        float effW = mix(1.0f, wScale, safeT);
+        float effH = mix(1.0f, hScale, safeT);
+        sampleUV = pivot + float2(rel.x / effW, rel.y / effH);
+    }
+
+    float dBrowL = length(float2((pxUV.x - 0.355f) / 0.115f, (pxUV.y - 0.305f) / 0.052f));
+    float dBrowR = length(float2((pxUV.x - 0.645f) / 0.115f, (pxUV.y - 0.305f) / 0.052f));
+    float wBrowL = (1.0f - smoothstep(0.45f, 1.15f, dBrowL)) * m;
+    float wBrowR = (1.0f - smoothstep(0.45f, 1.15f, dBrowR)) * m;
+    sampleUV.y -= (wBrowL * clamp(p.leftBrowDeltaY, -0.042f, 0.042f) + wBrowR * clamp(p.rightBrowDeltaY, -0.042f, 0.042f));
+
+    float3 c = (length(sampleUV - pxUV) > 0.0005f)
+        ? samplePlanarBilinear(genInPlanar, p.size, sampleUV)
+        : loadRGB(genInPlanar, plane, idx);
+
+    genWarpedPlanar[idx] = c.r;
+    genWarpedPlanar[plane + idx] = c.g;
+    genWarpedPlanar[2 * plane + idx] = c.b;
+}
+
 kernel void facePostProcessKernel(
     device const float* origPlanar [[buffer(0)]],
     device const float* genPlanar  [[buffer(1)]],
@@ -308,34 +352,8 @@ kernel void facePostProcessKernel(
     uint idx = gid.y * p.size + gid.x;
 
     float3 orig = loadRGB(origPlanar, plane, idx);
+    float3 gen  = loadRGB(genPlanar,  plane, idx);
     float m = maskBuf[idx];
-
-    // Safe interior face-proportion scaling (Width/Height +-10% tapered to 0 at face border -> ZERO background/video warp)
-    // + Dynamic Eyebrow Vertical Lock (keeps swapped brows locked onto real brow ridge during expressions)
-    float2 pxUV = float2((float(gid.x) + 0.5f) / float(p.size), (float(gid.y) + 0.5f) / float(p.size));
-    float2 sampleUV = pxUV;
-    float wScale = clamp(p.faceWidthScale, 0.88f, 1.12f);
-    float hScale = clamp(p.faceHeightScale, 0.88f, 1.12f);
-    if (abs(wScale - 1.0f) > 0.002f || abs(hScale - 1.0f) > 0.002f) {
-        float2 pivot = float2(0.50f, 0.48f);
-        float2 rel = pxUV - pivot;
-        // Smooth radial falloff so outer jawline/edges stay anchored cleanly with zero distortion
-        float rad = length(float2(rel.x / 0.36f, rel.y / 0.42f));
-        float safeT = (1.0f - smoothstep(0.62f, 1.05f, rad)) * m;
-        float effW = mix(1.0f, wScale, safeT);
-        float effH = mix(1.0f, hScale, safeT);
-        sampleUV = pivot + float2(rel.x / effW, rel.y / effH);
-    }
-    // Eyebrow-locked vertical micro-shift in left/right brow bands (prevents floating/drifting brows)
-    float dBrowL = length(float2((pxUV.x - 0.355f) / 0.115f, (pxUV.y - 0.305f) / 0.052f));
-    float dBrowR = length(float2((pxUV.x - 0.645f) / 0.115f, (pxUV.y - 0.305f) / 0.052f));
-    float wBrowL = (1.0f - smoothstep(0.45f, 1.15f, dBrowL)) * m;
-    float wBrowR = (1.0f - smoothstep(0.45f, 1.15f, dBrowR)) * m;
-    sampleUV.y -= (wBrowL * clamp(p.leftBrowDeltaY, -0.042f, 0.042f) + wBrowR * clamp(p.rightBrowDeltaY, -0.042f, 0.042f));
-
-    float3 gen = (length(sampleUV - pxUV) > 0.0005f)
-        ? samplePlanarBilinear(genPlanar, p.size, sampleUV)
-        : loadRGB(genPlanar, plane, idx);
 
     // 1a. Edge-Preserving 3x3 Bilateral Anti-Noise Denoise (removes 128x128 blockiness without blurring eyes/lips)
     if (gid.x > 0 && gid.y > 0 && gid.x + 1 < p.size && gid.y + 1 < p.size) {
