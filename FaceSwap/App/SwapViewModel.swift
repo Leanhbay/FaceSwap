@@ -91,6 +91,12 @@ final class SwapViewModel: ObservableObject {
     @Published var outputURL: URL?
     @Published var targetPhoto: UIImage? = nil
     @Published var outputPhoto: UIImage? = nil
+    @Published var livePreviewImage: UIImage? = nil
+    @Published var livePreviewOrigImage: UIImage? = nil
+    @Published var previewTimeSeconds: Double = 0.0
+    @Published var isRenderingPreview: Bool = false
+    @Published var issueReport: VideoIssueReport? = nil
+    @Published var isScanningIssues: Bool = false
     @Published var isPhotoMode: Bool = false
     @Published var hint: String = ""
     @Published var backgroundEnabled: Bool = true
@@ -735,5 +741,86 @@ final class SwapViewModel: ObservableObject {
         progress = 0
         progressDetail = ""
         hint = ""
+    }
+
+    // MARK: - [17] Live 1-Frame Preview Before Full Render
+
+    func renderLivePreviewFrame() {
+        guard let url = videoURL, !defaultPoseRefs.isEmpty, !isRenderingPreview else { return }
+        isRenderingPreview = true
+        let targetTime = max(0, min(previewTimeSeconds, max(0, videoDuration - 0.1)))
+        let opts = options
+        let poses = defaultPoseRefs
+
+        Task {
+            do {
+                let asset = AVURLAsset(url: url)
+                let gen = AVAssetImageGenerator(asset: asset)
+                gen.appliesPreferredTrackTransform = true
+                gen.requestedTimeToleranceBefore = CMTime(seconds: 0.15, preferredTimescale: 600)
+                gen.requestedTimeToleranceAfter = CMTime(seconds: 0.15, preferredTimescale: 600)
+                let cg = try gen.copyCGImage(at: CMTime(seconds: targetTime, preferredTimescale: 600), actualTime: nil)
+                let origUI = UIImage(cgImage: cg)
+                let swappedUI = try await PhotoSwapPipeline().swapPhoto(targetImage: origUI, sourcePoses: poses, options: opts)
+                await MainActor.run {
+                    self.livePreviewOrigImage = origUI
+                    self.livePreviewImage = swappedUI
+                    self.isRenderingPreview = false
+                }
+            } catch {
+                await MainActor.run {
+                    self.isRenderingPreview = false
+                    self.hint = "Không xem thử được khung hình này: \(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    // MARK: - [18] Scene Markers & Pre-Render Video Issue Scanner
+
+    func addSceneMarkerAtCurrentTime() {
+        let t = max(0, min(previewTimeSeconds, videoDuration))
+        let marker = SceneMarker(
+            timeSeconds: t,
+            label: String(format: "Cảnh %.1fs", t),
+            brightness: options.faceBrightness,
+            warmth: options.faceWarmth,
+            blendStrength: options.blendStrength,
+            restoreEyesBlend: options.restoreEyesBlend
+        )
+        options.sceneMarkers.append(marker)
+        options.sceneMarkers.sort { $0.timeSeconds < $1.timeSeconds }
+    }
+
+    func removeSceneMarker(_ id: UUID) {
+        options.sceneMarkers.removeAll { $0.id == id }
+    }
+
+    func scanVideoForIssues() {
+        guard let url = videoURL, videoDuration > 0.2, !isScanningIssues else { return }
+        isScanningIssues = true
+        let allowRot = options.autoRotation
+        let dur = videoDuration
+        Task.detached(priority: .userInitiated) {
+            let asset = AVURLAsset(url: url)
+            let gen = AVAssetImageGenerator(asset: asset)
+            gen.appliesPreferredTrackTransform = true
+            let det = FaceDetector()
+            let samples = min(16, max(4, Int(dur / 2.0)))
+            var missed: [Double] = []
+            for i in 0..<samples {
+                let t = (dur * Double(i) + 0.2) / Double(samples)
+                if let cg = try? gen.copyCGImage(at: CMTime(seconds: t, preferredTimescale: 600), actualTime: nil),
+                   let pb = try? FaceScanner.pixelBuffer(from: cg) {
+                    let found = (try? det.detectWithAutoRotation(in: pb, tracked: false, allowRotation: allowRot)) ?? []
+                    if found.isEmpty { missed.append(t) }
+                }
+            }
+            let report = VideoIssueReport(totalSampled: samples, missedTimestamps: missed)
+            await MainActor.run {
+                self.issueReport = report
+                self.isScanningIssues = false
+            }
+        }
     }
 }
