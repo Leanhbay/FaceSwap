@@ -739,8 +739,39 @@ struct RootView: View {
                     glassToggle("Màu da", icon: .color, isOn: $vm.options.colorMatch)
                     glassToggle("Nét 2x (512)", icon: .spark, isOn: $vm.options.detailBoost2x)
                     glassToggle("Chống rung", icon: .tune, isOn: $vm.options.temporalSmooth)
+                    glassToggle("Khôi phục biểu cảm", icon: .smile, isOn: $vm.options.expressionRestorer)
+                    glassToggle("Nét toàn khung", icon: .spark, isOn: $vm.options.frameEnhancer)
                     glassToggle("Khung Debug", icon: .create, isOn: $vm.options.faceDebugger)
                     glassToggle("Chạy nền", icon: .background, isOn: $vm.backgroundEnabled)
+                }
+
+                if vm.options.expressionRestorer {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("Cường độ biểu cảm").font(.caption2).foregroundStyle(.white.opacity(0.75))
+                            Spacer()
+                            Text("\(Int(vm.options.expressionFactor * 100))%").font(.caption2.monospacedDigit()).foregroundStyle(.cyan)
+                        }
+                        Slider(value: $vm.options.expressionFactor, in: 0.0...1.0).tint(.cyan)
+                        HStack(spacing: 8) {
+                            glassToggle("Mắt & Mày", icon: .faces, isOn: $vm.options.expressionUpperFace)
+                            glassToggle("Miệng & Cằm", icon: .smile, isOn: $vm.options.expressionLowerFace)
+                        }
+                    }
+                }
+
+                if vm.options.frameEnhancer {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text(vm.hasFrameEnhancer ? "Độ nét toàn khung (SPAN 4x)" : "Độ nét toàn khung").font(.caption2).foregroundStyle(.white.opacity(0.75))
+                            Spacer()
+                            Text("\(Int(vm.options.frameEnhancerBlend * 100))%").font(.caption2.monospacedDigit()).foregroundStyle(.cyan)
+                        }
+                        Slider(value: $vm.options.frameEnhancerBlend, in: 0.0...1.0).tint(.cyan)
+                        Text("Nhanh trên Ảnh; Video sẽ xử lý lâu hơn và tốn pin hơn.")
+                            .font(.caption2)
+                            .foregroundStyle(.white.opacity(0.5))
+                    }
                 }
 
                 Picker("Xuất", selection: $vm.options.maxDimension) {
