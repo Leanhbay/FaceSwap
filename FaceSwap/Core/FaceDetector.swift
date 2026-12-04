@@ -36,6 +36,9 @@ struct DetectedFace {
     let contourPoints: [CGPoint]
     /// Inner mouth cavity polygon (for preserving real teeth, tongue, and crisp lip-sync).
     let innerMouthPoints: [CGPoint]
+    /// Exact Vision 76-point eye polygons (for VisoMaster-style Restore Eyes catchlight & gaze).
+    var leftEyePoints: [CGPoint] = []
+    var rightEyePoints: [CGPoint] = []
     let expression: FaceExpressionMetrics
     let geometry: FaceGeometryMetrics
     let score: Float
@@ -218,6 +221,8 @@ final class FaceDetector {
                 points: lf.points.map(mapPt),
                 contourPoints: lf.contourPoints.map(mapPt),
                 innerMouthPoints: lf.innerMouthPoints.map(mapPt),
+                leftEyePoints: lf.leftEyePoints.map(mapPt),
+                rightEyePoints: lf.rightEyePoints.map(mapPt),
                 expression: lf.expression,
                 geometry: lf.geometry,
                 score: lf.score,
@@ -272,11 +277,15 @@ final class FaceDetector {
                 let relNose = Double((pts[2].y - eyeY) / faceH)
                 pitchDeg = (0.50 - relNose) * 70.0
             }
+            let leftEye = eyePolygon(obs, isLeft: true, width: width, height: height)
+            let rightEye = eyePolygon(obs, isLeft: false, width: width, height: height)
             out.append(DetectedFace(
                 box: box,
                 points: pts,
                 contourPoints: contour,
                 innerMouthPoints: innerMouth,
+                leftEyePoints: leftEye,
+                rightEyePoints: rightEye,
                 expression: expr,
                 geometry: geom,
                 score: obs.confidence,
@@ -373,6 +382,14 @@ final class FaceDetector {
         guard let inner = obs.landmarks?.innerLips, inner.pointCount >= 4 else { return [] }
         let b = obs.boundingBox
         return inner.normalizedPoints.map { toPixel($0, box: b, width: width, height: height) }
+    }
+
+    private static func eyePolygon(_ obs: VNFaceObservation, isLeft: Bool, width: Int, height: Int) -> [CGPoint] {
+        guard let lm = obs.landmarks,
+              let region = isLeft ? lm.leftEye : lm.rightEye,
+              region.pointCount >= 4 else { return [] }
+        let b = obs.boundingBox
+        return region.normalizedPoints.map { toPixel($0, box: b, width: width, height: height) }
     }
 
     /// Builds a guaranteed non-self-intersecting 2D Convex Hull (Andrew's Monotone Chain)

@@ -58,6 +58,9 @@ final class PhotoSwapPipeline {
                     if options.xsegOcclusion, let xm = masker.createOcclusionMask(origPlanarRGB: orig256, size: 256) {
                         for i in 0..<mask.count { mask[i] = min(mask[i], xm[i]) }
                     }
+                    if options.contourMask, let cm = FaceFusionMasker.createLandmarkContourMask(contourPoints: face.contourPoints, toFace: to256, size: 256, blur: options.maskBlur) {
+                        for i in 0..<mask.count { mask[i] = min(mask[i], cm[i]) }
+                    }
                     if options.bisenetRegion, let rm = masker.createRegionMask(origPlanarRGB: orig256, size: 256, preserveInnerMouth: options.preserveInnerMouth) {
                         for i in 0..<mask.count { mask[i] = min(mask[i], rm[i]) }
                     }
@@ -75,8 +78,16 @@ final class PhotoSwapPipeline {
                     metalProcessor.process(
                         orig: orig256, gen: &faceOut, mask: mask, size: 256,
                         colorMatch: options.colorMatch, sharpenAmount: options.sharpenStrength,
-                        skinSmooth: options.skinSmoothing, brightness: options.faceBrightness, warmth: options.faceWarmth
+                        skinSmooth: options.skinSmoothing, brightness: options.faceBrightness, warmth: options.faceWarmth,
+                        grainAmount: options.textureTransfer
                     )
+                    if options.restoreEyes && options.restoreEyesBlend > 0.01 {
+                        ImageOps.restoreNaturalEyes(orig: orig256, gen: &faceOut,
+                                                    leftEyePoints: face.leftEyePoints,
+                                                    rightEyePoints: face.rightEyePoints,
+                                                    toFace: to256, size: 256,
+                                                    blend: options.restoreEyesBlend)
+                    }
                     if options.preserveInnerMouth {
                         let mouthMask = options.bisenetRegion ? masker.createInnerMouthMask(origPlanarRGB: orig256, size: 256) : nil
                         ImageOps.restoreNaturalMouthInterior(orig: orig256, gen: &faceOut, innerMouthMask: mouthMask, size: 256)

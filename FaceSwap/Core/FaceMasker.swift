@@ -336,4 +336,62 @@ final class FaceFusionMasker {
         }
         return out
     }
+
+    /// FaceFusion `area_mask` equivalent using Vision's 76-point faceContour + lifted eyebrows polygon.
+    /// Hugs the exact real jawline, cheeks, and chin so swapped edges melt naturally at any head angle!
+    static func createLandmarkContourMask(contourPoints: [CGPoint],
+                                          toFace: Similarity,
+                                          size: Int,
+                                          blur: Float = 0.25) -> [Float]? {
+        guard contourPoints.count >= 5 else { return nil }
+        let poly = contourPoints.map { toFace.apply($0) }
+        var mask = [Float](repeating: 0.0, count: size * size)
+        let n = poly.count
+        var minY = size, maxY = 0
+        for p in poly {
+            let iy = Int(p.y.rounded())
+            if iy < minY { minY = iy }
+            if iy > maxY { maxY = iy }
+        }
+        minY = max(0, minY); maxY = min(size - 1, maxY)
+        guard maxY > minY + 4 else { return nil }
+
+        var xs: [Double] = []
+        xs.reserveCapacity(16)
+        for y in minY...maxY {
+            let fy = Double(y) + 0.5
+            xs.removeAll(keepingCapacity: true)
+            var j = n - 1
+            for i in 0..<n {
+                let yi = Double(poly[i].y), yj = Double(poly[j].y)
+                if (yi < fy && yj >= fy) || (yj < fy && yi >= fy) {
+                    let xi = Double(poly[i].x), xj = Double(poly[j].x)
+                    xs.append(xi + (fy - yi) / (yj - yi) * (xj - xi))
+                }
+                j = i
+            }
+            if xs.count < 2 { continue }
+            xs.sort()
+            let row = y * size
+            var k = 0
+            while k + 1 < xs.count {
+                let x0 = max(0, Int(ceil(xs[k])))
+                let x1 = min(size - 1, Int(floor(xs[k + 1])))
+                if x1 >= x0 {
+                    for x in x0...x1 { mask[row + x] = 1.0 }
+                }
+                k += 2
+            }
+        }
+        let active = mask.reduce(Float(0), +) / Float(size * size)
+        guard active >= 0.12 else { return nil }
+        let radius = max(3, Int(Float(size) * min(max(blur, 0.08), 0.5) * 0.14))
+        let blurred = boxBlurMask(mask, size: size, radius: radius)
+        var out = [Float](repeating: 0, count: size * size)
+        for i in 0..<out.count {
+            let v = max(0, min(1, blurred[i]))
+            out[i] = v * v * (3.0 - 2.0 * v)
+        }
+        return out
+    }
 }

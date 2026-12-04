@@ -425,6 +425,70 @@ enum ImageOps {
     /// Blends back the REAL original teeth, tongue, and open mouth interior (using either BiSeNet class 11
     /// mask when available, or adaptive luminance/chroma mouth-cavity detection inside the aligned mouth ROI)
     /// so lips, teeth, and tongue look 100% real and never smeared/fake!
+
+    /// VisoMaster-Fusion style `Restore Eyes` (using Vision's exact 76-point eye polygons when available):
+    /// Preserves real pupil gaze direction, iris catchlights, and natural eyelid blink creases!
+    static func restoreNaturalEyes(orig: [Float],
+                                   gen: inout [Float],
+                                   leftEyePoints: [CGPoint],
+                                   rightEyePoints: [CGPoint],
+                                   toFace: Similarity,
+                                   size: Int,
+                                   blend: Float) {
+        let strength = min(max(blend, 0.0), 0.85)
+        let plane = size * size
+        guard strength > 0.01, orig.count == plane * 3, gen.count == plane * 3 else { return }
+
+        func eyeEllipse(points: [CGPoint], fallbackCX: Float, fallbackCY: Float) -> (cx: Float, cy: Float, rx: Float, ry: Float) {
+            if points.count >= 4 {
+                let mapped = points.map { toFace.apply($0) }
+                var minX = Float.greatestFiniteMagnitude, maxX = -Float.greatestFiniteMagnitude
+                var minY = Float.greatestFiniteMagnitude, maxY = -Float.greatestFiniteMagnitude
+                for p in mapped {
+                    let x = Float(p.x), y = Float(p.y)
+                    if x < minX { minX = x }; if x > maxX { maxX = x }
+                    if y < minY { minY = y }; if y > maxY { maxY = y }
+                }
+                let cx = (minX + maxX) * 0.5
+                let cy = (minY + maxY) * 0.5
+                let rx = max(Float(size) * 0.045, (maxX - minX) * 0.62)
+                let ry = max(Float(size) * 0.028, (maxY - minY) * 0.78)
+                return (cx, cy, rx, ry)
+            }
+            return (fallbackCX * Float(size), fallbackCY * Float(size), Float(size) * 0.075, Float(size) * 0.042)
+        }
+
+        let eyes = [
+            eyeEllipse(points: leftEyePoints, fallbackCX: 0.34, fallbackCY: 0.40),
+            eyeEllipse(points: rightEyePoints, fallbackCX: 0.66, fallbackCY: 0.40)
+        ]
+
+        for e in eyes {
+            let x0 = max(0, Int(floor(e.cx - e.rx)))
+            let x1 = min(size - 1, Int(ceil(e.cx + e.rx)))
+            let y0 = max(0, Int(floor(e.cy - e.ry)))
+            let y1 = min(size - 1, Int(ceil(e.cy + e.ry)))
+            guard x1 > x0, y1 > y0 else { continue }
+            for y in y0...y1 {
+                let dy = (Float(y) - e.cy) / e.ry
+                let row = y * size
+                for x in x0...x1 {
+                    let dx = (Float(x) - e.cx) / e.rx
+                    let r2 = dx * dx + dy * dy
+                    if r2 >= 1.0 { continue }
+                    let t = 1.0 - r2
+                    let w = strength * (t * t * (3.0 - 2.0 * t))
+                    let i = row + x
+                    let oLuma = 0.299 * orig[i] + 0.587 * orig[plane + i] + 0.114 * orig[2 * plane + i]
+                    let catchBoost: Float = oLuma > 0.72 ? min(0.92, w * 1.45) : w
+                    gen[i]             = gen[i]             * (1.0 - catchBoost) + orig[i]             * catchBoost
+                    gen[plane + i]     = gen[plane + i]     * (1.0 - catchBoost) + orig[plane + i]     * catchBoost
+                    gen[2 * plane + i] = gen[2 * plane + i] * (1.0 - catchBoost) + orig[2 * plane + i] * catchBoost
+                }
+            }
+        }
+    }
+
     static func restoreNaturalMouthInterior(orig: [Float],
                                             gen: inout [Float],
                                             innerMouthMask: [Float]?,
@@ -714,7 +778,16 @@ enum ImageOps {
                     default: idx = p         // B
                     }
                     let orig = Double(base[idx])
-                    let blended = orig * (1.0 - a) + v255 * a
+                    // 2-Band Multi-Band Blending along transition rim (0.04 < a < 0.94):
+                    let blended: Double
+                    if a > 0.04 && a < 0.94 && gx0 >= 1 && gy0 >= 1 && gx0 + 1 < size && gy0 + 1 < size {
+                        let faceLow = Double(face[off + i00] + face[off + i10] + face[off + i01] + face[off + i11]) * 0.25 * 255.0
+                        let faceHigh = v255 - faceLow
+                        let aHigh = pow(a, 1.32)
+                        blended = (orig * (1.0 - a) + faceLow * a) + faceHigh * aHigh
+                    } else {
+                        blended = orig * (1.0 - a) + v255 * a
+                    }
                     base[idx] = UInt8(min(max(blended, 0.0), 255.0).rounded())
                 }
             }

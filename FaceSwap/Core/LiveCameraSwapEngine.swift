@@ -200,6 +200,10 @@ final class LiveCameraSwapEngine: NSObject, ObservableObject, AVCaptureVideoData
                                 var faceOut = swapped
                                 var mask = box256
                                 if let am = aiMask { for i in 0..<mask.count { mask[i] = min(mask[i], am[i]) } }
+                                if activeOptions.contourMask,
+                                   let cm = FaceFusionMasker.createLandmarkContourMask(contourPoints: face.contourPoints, toFace: to256, size: 256, blur: activeOptions.maskBlur) {
+                                    for i in 0..<mask.count { mask[i] = min(mask[i], cm[i]) }
+                                }
                                 metalProcessor.process(
                                     orig: orig256, gen: &faceOut, mask: mask, size: 256,
                                     colorMatch: activeOptions.colorMatch,
@@ -207,8 +211,15 @@ final class LiveCameraSwapEngine: NSObject, ObservableObject, AVCaptureVideoData
                                     skinSmooth: activeOptions.skinSmoothing,
                                     brightness: activeOptions.faceBrightness,
                                     warmth: activeOptions.faceWarmth,
-                                    grainAmount: 0.06
+                                    grainAmount: activeOptions.textureTransfer
                                 )
+                                if activeOptions.restoreEyes && activeOptions.restoreEyesBlend > 0.01 {
+                                    ImageOps.restoreNaturalEyes(orig: orig256, gen: &faceOut,
+                                                                leftEyePoints: face.leftEyePoints,
+                                                                rightEyePoints: face.rightEyePoints,
+                                                                toFace: to256, size: 256,
+                                                                blend: activeOptions.restoreEyesBlend)
+                                }
                                 if activeOptions.preserveInnerMouth {
                                     ImageOps.restoreNaturalMouthInterior(orig: orig256, gen: &faceOut, innerMouthMask: nil, size: 256)
                                 }

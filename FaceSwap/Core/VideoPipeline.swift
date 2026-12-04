@@ -48,7 +48,11 @@ struct SwapOptions {
     var temporalSmooth: Bool = true      // Frame smoothing (anti-flicker)
     var xsegOcclusion: Bool = true       // FaceFusion XSeg neural occluder
     var bisenetRegion: Bool = true       // FaceFusion BiSeNet 19-class region parser
-    var preserveInnerMouth: Bool = true  // Keep original teeth/mouth cavity via BiSeNet
+    var preserveInnerMouth: Bool = true  // Keep original teeth/tongue/mouth natural
+    var restoreEyes: Bool = true         // VisoMaster-style Restore Eyes (gaze & catchlights)
+    var restoreEyesBlend: Float = 0.35   // 0..1 natural eye sparkle blend
+    var contourMask: Bool = true         // Vision 76-point jawline/cheek/chin polygon mask
+    var textureTransfer: Float = 0.26    // VisoMaster-style high-freq skin pore texture transfer
     var faceDebugger: Bool = false       // FaceFusion Face Debugger overlay (boxes + landmarks)
     var expressionRestorer: Bool = false // FaceFusion LivePortrait expression restorer
     var expressionFactor: Float = 0.80   // FaceFusion default 80%
@@ -465,8 +469,16 @@ final class VideoPipeline {
                                             sharpenAmount: options.sharpenStrength,
                                             skinSmooth: options.skinSmoothing,
                                             brightness: options.faceBrightness,
-                                            warmth: options.faceWarmth
+                                            warmth: options.faceWarmth,
+                                            grainAmount: options.textureTransfer
                                         )
+                                        if options.restoreEyes && options.restoreEyesBlend > 0.01 {
+                                            ImageOps.restoreNaturalEyes(orig: orig512, gen: &face,
+                                                                        leftEyePoints: m.face.leftEyePoints,
+                                                                        rightEyePoints: m.face.rightEyePoints,
+                                                                        toFace: to512, size: 512,
+                                                                        blend: options.restoreEyesBlend)
+                                        }
                                         if options.preserveInnerMouth {
                                             let mouthMask = options.bisenetRegion ? masker.createInnerMouthMask(origPlanarRGB: orig512, size: 512) : nil
                                             ImageOps.restoreNaturalMouthInterior(orig: orig512, gen: &face, innerMouthMask: mouthMask, size: 512)
@@ -493,6 +505,9 @@ final class VideoPipeline {
                                         }
                                         if options.xsegOcclusion, let xm = masker.createOcclusionMask(origPlanarRGB: orig256, size: 256) {
                                             for i in 0..<mask.count { mask[i] = min(mask[i], xm[i]) }
+                                        }
+                                        if options.contourMask, let cm = FaceFusionMasker.createLandmarkContourMask(contourPoints: m.face.contourPoints, toFace: to256, size: 256, blur: options.maskBlur) {
+                                            for i in 0..<mask.count { mask[i] = min(mask[i], cm[i]) }
                                         }
                                         if options.bisenetRegion, let rm = masker.createRegionMask(origPlanarRGB: orig256, size: 256, preserveInnerMouth: options.preserveInnerMouth) {
                                             for i in 0..<mask.count { mask[i] = min(mask[i], rm[i]) }
@@ -521,8 +536,16 @@ final class VideoPipeline {
                                             sharpenAmount: options.sharpenStrength,
                                             skinSmooth: options.skinSmoothing,
                                             brightness: options.faceBrightness,
-                                            warmth: options.faceWarmth
+                                            warmth: options.faceWarmth,
+                                            grainAmount: options.textureTransfer
                                         )
+                                        if options.restoreEyes && options.restoreEyesBlend > 0.01 {
+                                            ImageOps.restoreNaturalEyes(orig: orig256, gen: &face,
+                                                                        leftEyePoints: m.face.leftEyePoints,
+                                                                        rightEyePoints: m.face.rightEyePoints,
+                                                                        toFace: to256, size: outSize,
+                                                                        blend: options.restoreEyesBlend)
+                                        }
                                         if options.preserveInnerMouth {
                                             let mouthMask = options.bisenetRegion ? masker.createInnerMouthMask(origPlanarRGB: orig256, size: outSize) : nil
                                             ImageOps.restoreNaturalMouthInterior(orig: orig256, gen: &face, innerMouthMask: mouthMask, size: outSize)
