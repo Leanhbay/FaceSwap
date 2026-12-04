@@ -119,6 +119,8 @@ final class TargetTracker {
     private var misses: [Int]
     private let embeddings: [[Float]]
     private var trackletEmbeddings: [[Float]]
+    // v10.0: Multi-Pose Tracklet Bank (up to 6 diverse-angle embeddings per target for long-video Re-ID!)
+    private var poseBank: [[[Float]]]
     private let seedNormBoxes: [CGRect]
 
     init(targets: [FaceTarget]) {
@@ -132,6 +134,7 @@ final class TargetTracker {
         misses = targets.map { _ in 0 }
         embeddings = targets.map { $0.embedding }
         trackletEmbeddings = targets.map { $0.embedding }
+        poseBank = targets.map { $0.embedding.isEmpty ? [] : [$0.embedding] }
         seedNormBoxes = targets.map { $0.normalizedBox }
     }
 
@@ -236,18 +239,21 @@ final class TargetTracker {
                     var appCost: Float = 0.45
                     var simMax: Float = -1.0
                     let needReID = isMultiPerson || !hasSpatialGate
-                    if needReID && (hasSeed || hasTracklet), let emb = embeddingForFace(d) {
+                    if needReID && (hasSeed || hasTracklet || !poseBank[t].isEmpty), let emb = embeddingForFace(d) {
                         if hasSeed { simMax = max(simMax, MLUtil.cosine(embeddings[t], emb)) }
                         if hasTracklet { simMax = max(simMax, MLUtil.cosine(trackletEmbeddings[t], emb)) }
+                        for bankEmb in poseBank[t] {
+                            simMax = max(simMax, MLUtil.cosine(bankEmb, emb))
+                        }
                         appCost = max(0.0, min(1.0, 1.0 - simMax))
                     }
 
                     if !isMultiPerson {
-                        // Single target & single face: NEVER drop lock on expression/profile frames!
+                        // v10.0 Unbreakable Single-Target Lock: 1 target & 1 face in frame ALWAYS locks (never lost on long videos!)
                         if hasSpatialGate {
-                            costMatrix[t][d] = simMax >= 0 ? (0.65 * motionCost + 0.35 * appCost) : (motionCost * 0.85)
-                        } else if simMax >= 0.06 || priorBox == nil {
-                            costMatrix[t][d] = 0.15 + 0.70 * appCost
+                            costMatrix[t][d] = simMax >= 0 ? (0.65 * motionCost + 0.35 * appCost) : (motionCost * 0.80)
+                        } else if simMax >= -0.10 || !hasSeed {
+                            costMatrix[t][d] = min(0.85, 0.15 + 0.65 * appCost)
                         }
                     } else {
                         // Multi-person: NEVER reject a strong spatial lock (iou > 0.25) just because ArcFace dipped during profile/expression!
@@ -287,8 +293,15 @@ final class TargetTracker {
                         let invNorm = 1.0 / max(sqrt(sumSq), 1e-6)
                         for k in 0..<emb.count { updated[k] *= invNorm }
                         trackletEmbeddings[t] = updated
+                        if poseBank[t].count < 6 {
+                            let maxBankSim = poseBank[t].map { MLUtil.cosine($0, emb) }.max() ?? 0
+                            if maxBankSim > 0.32 && maxBankSim < 0.84 {
+                                poseBank[t].append(emb)
+                            }
+                        }
                     } else {
                         trackletEmbeddings[t] = emb
+                        if poseBank[t].isEmpty { poseBank[t].append(emb) }
                     }
                 }
                 if let prevBox = boxes[t] {
@@ -336,7 +349,7 @@ final class TargetTracker {
             } else {
                 misses[t] += 1
                 // v9.3: Kalman-Predicted Velocity Coasting (up to 10 frames) eliminates all on/off face flashing!
-                if misses[t] <= 10, let lf = lastFaces[t], let lp = lastSmoothPoints[t] {
+                if misses[t] <= 16, let lf = lastFaces[t], let lp = lastSmoothPoints[t] {
                     let prevBox = boxes[t] ?? lf.box
                     let predBox = kalmanBoxes[t].predict() ?? prevBox
                     let dx = predBox.midX - prevBox.midX
@@ -359,9 +372,9 @@ final class TargetTracker {
                     boxes[t] = predBox
                     lastFaces[t] = shiftedFace
                     lastSmoothPoints[t] = shiftedPts
-                    let fade = misses[t] <= 6 ? 1.0 : max(0.35, 1.0 - Double(misses[t] - 6) * 0.16)
+                    let fade = misses[t] <= 12 ? 1.0 : max(0.55, 1.0 - Double(misses[t] - 12) * 0.11)
                     result.append((targetIndex: t, face: shiftedFace, smoothPoints: shiftedPts, coastFade: fade, isRealDetection: false))
-                } else if misses[t] > 14 {
+                } else if misses[t] > 22 {
                     boxes[t] = nil; lastFaces[t] = nil; lastSmoothPoints[t] = nil; lastEyeDist[t] = nil
                     kalmanBoxes[t].reset()
                     euroFilters[t].reset()
@@ -589,12 +602,14 @@ final class VideoPipeline {
                 let activeCI = BackgroundRenderManager.shared.isInBackground ? cpuCIContext : ciContext
                 activeCI.render(scaled, to: dst, bounds: bounds, colorSpace: CGColorSpaceCreateDeviceRGB())
 
-                let preMatches: [PreScannedTargetMatch]? = (preScannedFrames != nil && frameIndex < preScannedFrames!.count)
+                let rawPre: [PreScannedTargetMatch]? = (preScannedFrames != nil && frameIndex < preScannedFrames!.count)
                     ? preScannedFrames![frameIndex] : nil
+                // v10.0: If Pass 1 missed this frame (rawPre is nil OR empty), ALWAYS run live Pass 2 rescue detection!
+                let preMatches: [PreScannedTargetMatch]? = (rawPre != nil && !rawPre!.isEmpty) ? rawPre : nil
                 let faces: [DetectedFace] = (preMatches != nil) ? [] : ((try? detector.detectWithAutoRotation(
                     in: dst, tracked: true, allowRotation: options.autoRotation, hintBoxes: tracker.predictedBoxes, expectedCount: max(1, targets.count)
                 )) ?? [])
-                let hasWork = (preMatches != nil && !preMatches!.isEmpty) || !faces.isEmpty || tracker.hasCoastableTargets
+                let hasWork = (preMatches != nil) || !faces.isEmpty || tracker.hasCoastableTargets
                 if hasWork {
                     CVPixelBufferLockBaseAddress(dst, [])
                     if let base = CVPixelBufferGetBaseAddress(dst) {

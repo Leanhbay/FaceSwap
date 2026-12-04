@@ -78,12 +78,16 @@ final class FaceDetector {
         return faces.sorted { $0.area > $1.area }
     }
 
-    /// Detect on consecutive frames reusing the previous frame as a hint + Kalman ROI rescue + small-face refinement.
+    /// v10.0: Stateless per-frame VNImageRequestHandler (NEVER gets stuck on recycled pixel buffers or long videos!)
+    /// + Kalman ROI rescue + adaptive 2x2 small-face tiling + geometric bbox fallback!
     func detectTracked(in pixelBuffer: CVPixelBuffer, hintBoxes: [CGRect] = [], expectedCount: Int = 1) throws -> [DetectedFace] {
         let w = CVPixelBufferGetWidth(pixelBuffer)
         let h = CVPixelBufferGetHeight(pixelBuffer)
-        try sequenceHandler.perform([landmarksRequest], on: pixelBuffer, orientation: .up)
-        var faces = Self.parse(landmarksRequest.results, width: w, height: h)
+        let req = VNDetectFaceLandmarksRequest()
+        req.revision = VNDetectFaceLandmarksRequestRevision3
+        let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: .up, options: [:])
+        try handler.perform([req])
+        var faces = Self.parse(req.results, width: w, height: h)
 
         // v9.3: Immediate Kalman-ROI rescue for any tracked target missed on full-frame pass
         if !hintBoxes.isEmpty {
@@ -158,8 +162,13 @@ final class FaceDetector {
                                  height: nb.height * CGFloat(height))
                 guard box.width >= 10, box.height >= 10 else { continue }
                 let alreadyFound = result.contains { Self.iou($0.box, box) > 0.25 }
-                if !alreadyFound, let refined = detectInMagnifiedROI(fullCI: fullCI, frameRect: fullRect, approxBox: box) {
-                    result.append(refined)
+                if !alreadyFound {
+                    if let refined = detectInMagnifiedROI(fullCI: fullCI, frameRect: fullRect, approxBox: box) {
+                        result.append(refined)
+                    } else if let geoFace = Self.syntheticFaceFromBox(obs, width: width, height: height) {
+                        // v10.0: Keep blurry/profile face via geometric 5-pt synthesis instead of dropping the frame!
+                        result.append(geoFace)
+                    }
                 }
             }
         }
@@ -321,7 +330,7 @@ final class FaceDetector {
                              height: nb.height * CGFloat(height))
             guard box.width >= 10, box.height >= 10 else { continue }
 
-            guard let pts = fivePoints(obs, width: width, height: height) else { continue }
+            guard let pts = fivePoints(obs, width: width, height: height) ?? syntheticFivePoints(obs, width: width, height: height) else { continue }
             let contour = facePolygon(obs, width: width, height: height)
             let innerMouth = innerMouthPolygon(obs, width: width, height: height)
             let expr = computeExpression(obs, points: pts, width: width, height: height)
@@ -505,6 +514,39 @@ final class FaceDetector {
         lower.removeLast()
         upper.removeLast()
         return lower + upper
+    }
+
+    /// v10.0 Geometric 5-point fallback when eyes/lips are blurred or occluded on profile/fast-motion frames.
+    private static func syntheticFivePoints(_ obs: VNFaceObservation, width: Int, height: Int) -> [CGPoint]? {
+        let nb = obs.boundingBox
+        let bx = nb.minX * CGFloat(width)
+        let by = (1 - nb.maxY) * CGFloat(height)
+        let bw = nb.width * CGFloat(width)
+        let bh = nb.height * CGFloat(height)
+        guard bw >= 12, bh >= 12 else { return nil }
+        let yawRad = obs.yaw?.doubleValue ?? 0.0
+        let yawShift = CGFloat(max(-0.14, min(0.14, sin(yawRad) * 0.16)))
+        let e1 = CGPoint(x: bx + bw * (0.33 + yawShift * 0.4), y: by + bh * 0.37)
+        let e2 = CGPoint(x: bx + bw * (0.67 + yawShift * 0.4), y: by + bh * 0.37)
+        let nose = CGPoint(x: bx + bw * (0.50 + yawShift), y: by + bh * 0.57)
+        let m1 = CGPoint(x: bx + bw * (0.36 + yawShift * 0.5), y: by + bh * 0.77)
+        let m2 = CGPoint(x: bx + bw * (0.64 + yawShift * 0.5), y: by + bh * 0.77)
+        return [e1, e2, nose, m1, m2]
+    }
+
+    private static func syntheticFaceFromBox(_ obs: VNFaceObservation, width: Int, height: Int) -> DetectedFace? {
+        guard let pts = syntheticFivePoints(obs, width: width, height: height) else { return nil }
+        let nb = obs.boundingBox
+        let box = CGRect(x: nb.minX * CGFloat(width), y: (1 - nb.maxY) * CGFloat(height),
+                         width: nb.width * CGFloat(width), height: nb.height * CGFloat(height))
+        let yawDeg = (obs.yaw?.doubleValue ?? 0.0) * 180.0 / .pi
+        let pitchDeg = (obs.pitch?.doubleValue ?? 0.0) * 180.0 / .pi
+        return DetectedFace(
+            box: box, points: pts, contourPoints: [], innerMouthPoints: [],
+            leftEyePoints: [], rightEyePoints: [],
+            expression: .neutral, geometry: .neutral,
+            score: obs.confidence, yawDeg: yawDeg, pitchDeg: pitchDeg
+        )
     }
 
     private static func fivePoints(_ obs: VNFaceObservation, width: Int, height: Int) -> [CGPoint]? {

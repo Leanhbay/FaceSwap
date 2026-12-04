@@ -689,7 +689,7 @@ enum ImageOps {
             }
         }
         let faceMean = fCnt > 0 ? (fSum / fCnt) : 0
-        if fCnt > 0 && faceMean < 0.045 {
+        if fCnt > 0 && faceMean < 0.015 {
             // Sample original target frame brightness inside face box to confirm frame is actually lit
             var oSum: Double = 0, oCnt: Double = 0
             let oxStep = max(2, (x1 - x0) / 12)
@@ -951,7 +951,7 @@ enum ImageOps {
                 }
             }
         }
-        if fCnt > 0 && (fSum / fCnt) < 0.045 { return }
+        if fCnt > 0 && (fSum / fCnt) < 0.015 { return }
 
         var minX = Double.greatestFiniteMagnitude, minY = Double.greatestFiniteMagnitude
         var maxX = -Double.greatestFiniteMagnitude, maxY = -Double.greatestFiniteMagnitude
