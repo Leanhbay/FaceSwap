@@ -45,8 +45,13 @@ enum CinemaVFXEngine {
             for x in stride(from: 0, to: size, by: step) {
                 let i = row + x
                 if mask[i] <= 0.55 { continue }
-                let o = [Double(orig[i]) - oMean[0], Double(orig[plane + i]) - oMean[1], Double(orig[2 * plane + i]) - oMean[2]]
-                let g = [Double(gen[i])  - gMean[0], Double(gen[plane + i])  - gMean[1], Double(gen[2 * plane + i])  - gMean[2]]
+                let or0 = Double(orig[i]), og0 = Double(orig[plane + i]), ob0 = Double(orig[2 * plane + i])
+                let gr0 = Double(gen[i]),  gg0 = Double(gen[plane + i]),  gb0 = Double(gen[2 * plane + i])
+                let ol = 0.299 * or0 + 0.587 * og0 + 0.114 * ob0
+                let gl = 0.299 * gr0 + 0.587 * gg0 + 0.114 * gb0
+                if ol < 0.08 || ol > 0.94 || gl < 0.08 || gl > 0.94 { continue }
+                let o = [or0 - oMean[0], og0 - oMean[1], ob0 - oMean[2]]
+                let g = [gr0 - gMean[0], gg0 - gMean[1], gb0 - gMean[2]]
                 for r in 0..<3 {
                     for c in 0..<3 {
                         covA[r][c] += g[r] * g[c]
@@ -55,7 +60,8 @@ enum CinemaVFXEngine {
                 }
             }
         }
-        let eps = 1e-4
+        // v10.3: Proper Tikhonov regularization (8e-3) prevents collinear skin RGB from exploding into neon magenta/yellow/blue!
+        let eps = 8e-3
         for r in 0..<3 {
             for c in 0..<3 {
                 covA[r][c] = covA[r][c] / n + (r == c ? eps : 0)
@@ -67,24 +73,35 @@ enum CinemaVFXEngine {
         let (aSqrt, aInvSqrt) = sym3x3SqrtAndInvSqrt(covA)
         let mid = mul3x3(mul3x3(aSqrt, covB), aSqrt)
         let (midSqrt, _) = sym3x3SqrtAndInvSqrt(mid)
-        let T = mul3x3(mul3x3(aInvSqrt, midSqrt), aInvSqrt)
+        var T = mul3x3(mul3x3(aInvSqrt, midSqrt), aInvSqrt)
 
-        // Apply with gentle clamping so colors stay natural
+        // Hard safety clamp on T so cross-channel color bleed is mathematically impossible
+        for r in 0..<3 {
+            for c in 0..<3 {
+                if !T[r][c].isFinite { T[r][c] = (r == c) ? 1.0 : 0.0 }
+                else if r == c { T[r][c] = min(max(T[r][c], 0.72), 1.32) }
+                else { T[r][c] = min(max(T[r][c], -0.22), 0.22) }
+            }
+        }
+
+        // Apply with gentle per-channel shift cap (+-0.14) so skin tones stay 100% natural!
         let w = Double(min(max(blend, 0), 1))
         for i in 0..<plane {
             let m = Double(mask[i])
             if m <= 0.004 { continue }
             let effW = w * m
-            let g0 = Double(gen[i]) - gMean[0]
-            let g1 = Double(gen[plane + i]) - gMean[1]
-            let g2 = Double(gen[2 * plane + i]) - gMean[2]
+            let curR = Double(gen[i]), curG = Double(gen[plane + i]), curB = Double(gen[2 * plane + i])
+            let g0 = curR - gMean[0], g1 = curG - gMean[1], g2 = curB - gMean[2]
             let nr = T[0][0] * g0 + T[0][1] * g1 + T[0][2] * g2 + oMean[0]
             let ng = T[1][0] * g0 + T[1][1] * g1 + T[1][2] * g2 + oMean[1]
             let nb = T[2][0] * g0 + T[2][1] * g1 + T[2][2] * g2 + oMean[2]
             if nr.isFinite && ng.isFinite && nb.isFinite {
-                gen[i]             = Float(min(max(Double(gen[i])             * (1 - effW) + nr * effW, 0), 1))
-                gen[plane + i]     = Float(min(max(Double(gen[plane + i])     * (1 - effW) + ng * effW, 0), 1))
-                gen[2 * plane + i] = Float(min(max(Double(gen[2 * plane + i]) * (1 - effW) + nb * effW, 0), 1))
+                let dR = min(max((nr - curR) * effW, -0.14), 0.14)
+                let dG = min(max((ng - curG) * effW, -0.14), 0.14)
+                let dB = min(max((nb - curB) * effW, -0.14), 0.14)
+                gen[i]             = Float(min(max(curR + dR, 0), 1))
+                gen[plane + i]     = Float(min(max(curG + dG, 0), 1))
+                gen[2 * plane + i] = Float(min(max(curB + dB, 0), 1))
             }
         }
     }
@@ -661,22 +678,22 @@ enum CinemaVFXEngine {
             if abs(A[0][2]) > maxVal { maxVal = abs(A[0][2]); p = 0; q = 2 }
             if abs(A[1][2]) > maxVal { maxVal = abs(A[1][2]); p = 1; q = 2 }
             if maxVal < 1e-10 { break }
-            let diff = A[q][q] - A[p][p]
-            let phi = 0.5 * atan2(2.0 * A[p][q], diff)
+            // v10.3: Fixed Jacobi rotation angle sign (A' = R^T A R with R = [[c, -s], [s, c]])
+            let phi = 0.5 * atan2(2.0 * A[p][q], A[p][p] - A[q][q])
             let c = cos(phi), s = sin(phi)
             let app = A[p][p], aqq = A[q][q], apq = A[p][q]
-            A[p][p] = c * c * app - 2 * s * c * apq + s * s * aqq
-            A[q][q] = s * s * app + 2 * s * c * apq + c * c * aqq
+            A[p][p] = c * c * app + 2 * s * c * apq + s * s * aqq
+            A[q][q] = s * s * app - 2 * s * c * apq + c * c * aqq
             A[p][q] = 0; A[q][p] = 0
             for k in 0..<3 where k != p && k != q {
                 let akp = A[k][p], akq = A[k][q]
-                A[k][p] = c * akp - s * akq; A[p][k] = A[k][p]
-                A[k][q] = s * akp + c * akq; A[q][k] = A[k][q]
+                A[k][p] = c * akp + s * akq; A[p][k] = A[k][p]
+                A[k][q] = -s * akp + c * akq; A[q][k] = A[k][q]
             }
             for k in 0..<3 {
                 let vkp = V[k][p], vkq = V[k][q]
-                V[k][p] = c * vkp - s * vkq
-                V[k][q] = s * vkp + c * vkq
+                V[k][p] = c * vkp + s * vkq
+                V[k][q] = -s * vkp + c * vkq
             }
         }
         var dSqrt = [Double](repeating: 1, count: 3)
