@@ -477,18 +477,51 @@ enum ImageOps {
             return
         }
 
-        // Geometric fallback inside standard ArcFace-128 mouth ROI (x: 0.32..0.68, y: 0.66..0.84)
+        // Full-angle Mouth + Protruding Tongue + Teeth Restoration Zone (x: 0.24..0.76, y: 0.60..0.94)
+        // Handles tongue sticking out downwards, sideways, or wide-open laugh at ANY head angle!
         let invS = 1.0 / Float(size)
-        for y in Int(Float(size) * 0.66)..<Int(Float(size) * 0.84) {
+        let yStart = Int(Float(size) * 0.60)
+        let yEnd = min(size, Int(Float(size) * 0.94))
+        let xStart = Int(Float(size) * 0.24)
+        let xEnd = min(size, Int(Float(size) * 0.76))
+
+        for y in yStart..<yEnd {
             let yn = Float(y) * invS
-            let dy = (yn - 0.745) / 0.082
-            for x in Int(Float(size) * 0.32)..<Int(Float(size) * 0.68) {
+            let dyMouth = (yn - 0.745) / 0.115
+            let dyTongue = (yn - 0.815) / 0.125
+            for x in xStart..<xEnd {
                 let xn = Float(x) * invS
-                let dx = (xn - 0.50) / 0.165
-                let r2 = dx * dx + dy * dy
-                if r2 >= 1.0 { continue }
-                let spatial = pow(1.0 - r2, 1.5)
-                blendMouthPixel(idx: y * size + x, maskWeight: spatial)
+                let dxMouth = (xn - 0.50) / 0.215
+                let dxTongue = (xn - 0.50) / 0.240
+                let i = y * size + x
+
+                let r = orig[i], g = orig[plane + i], b = orig[2 * plane + i]
+                let gr = gen[i], gg = gen[plane + i], gb = gen[2 * plane + i]
+                let luma = 0.299 * r + 0.587 * g + 0.114 * b
+
+                // (A) Protruding tongue at ANY angle (even past lower lip onto chin):
+                // Detect warm pink/red/coral tongue pixels in `orig` that `gen` tried to erase/paint over
+                let r2T = dxTongue * dxTongue + dyTongue * dyTongue
+                if r2T < 1.0 {
+                    let diffRG = abs(r - gr) + abs(g - gg) + abs(b - gb)
+                    let isPinkTongue = (r > g * 1.16) && (r > b * 1.14) && (r > 0.24) && (luma > 0.16) && (luma < 0.80)
+                    if isPinkTongue && diffRG > 0.10 {
+                        let spatialT = pow(1.0 - r2T, 1.1)
+                        let diffBoost = min(1.0, (diffRG - 0.08) / 0.22)
+                        let tw = min(0.96, spatialT * (0.55 + 0.45 * diffBoost))
+                        gen[i]             = gr * (1.0 - tw) + r * tw
+                        gen[plane + i]     = gg * (1.0 - tw) + g * tw
+                        gen[2 * plane + i] = gb * (1.0 - tw) + b * tw
+                        continue
+                    }
+                }
+
+                // (B) Inner mouth teeth + soft oral depth + anti-black-mouth lift
+                let r2M = dxMouth * dxMouth + dyMouth * dyMouth
+                if r2M < 1.0 {
+                    let spatialM = pow(1.0 - r2M, 1.35)
+                    blendMouthPixel(idx: i, maskWeight: spatialM)
+                }
             }
         }
     }
@@ -574,6 +607,44 @@ enum ImageOps {
         let x1 = min(width - 1, Int(ceil(maxX)))
         let y1 = min(height - 1, Int(ceil(maxY)))
         guard x1 > x0, y1 > y0 else { return }
+
+        // IRONCLAD GATE 4 (ANTI-BLACK-CIRCLE KILL SWITCH):
+        // Verify swapped face RGB is NOT collapsed black/NaN before modifying a single frame pixel!
+        var fSum: Float = 0, fCnt: Float = 0
+        let fStep = max(4, size / 24)
+        for sy in stride(from: 0, to: size, by: fStep) {
+            let row = sy * size
+            for sx in stride(from: 0, to: size, by: fStep) {
+                let i = row + sx
+                if mask[i] > 0.5 {
+                    let r = face[i], g = face[plane + i], b = face[2 * plane + i]
+                    if r.isFinite && g.isFinite && b.isFinite {
+                        fSum += (r + g + b)
+                        fCnt += 3.0
+                    }
+                }
+            }
+        }
+        let faceMean = fCnt > 0 ? (fSum / fCnt) : 0
+        if fCnt > 0 && faceMean < 0.045 {
+            // Sample original target frame brightness inside face box to confirm frame is actually lit
+            var oSum: Double = 0, oCnt: Double = 0
+            let oxStep = max(2, (x1 - x0) / 12)
+            let oyStep = max(2, (y1 - y0) / 12)
+            for oy in stride(from: y0, through: y1, by: oyStep) {
+                let row = oy * bpr
+                for ox in stride(from: x0, through: x1, by: oxStep) {
+                    let p = row + ox * 4
+                    oSum += (Double(base[p]) + Double(base[p + 1]) + Double(base[p + 2])) / 255.0
+                    oCnt += 3.0
+                }
+            }
+            let origMean = oCnt > 0 ? Float(oSum / oCnt) : 0
+            if origMean > 0.08 {
+                // Reject corrupted/black face buffer instead of painting a black circle over the face!
+                return
+            }
+        }
 
         for fy in y0...y1 {
             let rowBase = fy * bpr

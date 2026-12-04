@@ -209,8 +209,11 @@ final class LiveCameraSwapEngine: NSObject, ObservableObject, AVCaptureVideoData
                                     warmth: activeOptions.faceWarmth,
                                     grainAmount: 0.06
                                 )
+                                if activeOptions.preserveInnerMouth {
+                                    ImageOps.restoreNaturalMouthInterior(orig: orig256, gen: &faceOut, innerMouthMask: nil, size: 256)
+                                }
                                 if activeOptions.temporalSmooth, let prev = prevFace, prev.count == faceOut.count {
-                                    ImageOps.temporalStabilize(current: &faceOut, previous: prev, alpha: 0.86)
+                                    ImageOps.temporalStabilize(current: &faceOut, previous: prev, alpha: 0.78)
                                 }
                                 prevFace = faceOut
                                 ImageOps.pasteBack(frame: ptr, width: w, height: h, bpr: bpr,

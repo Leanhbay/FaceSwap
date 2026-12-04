@@ -22,7 +22,7 @@ final class FaceFusionMasker {
 
     init() {
         let cfg = MLModelConfiguration()
-        cfg.computeUnits = .all
+        cfg.computeUnits = .cpuAndGPU
 
         // Load XSeg Neural Occluder (256x256)
         if let url = FaceModels.occluder,

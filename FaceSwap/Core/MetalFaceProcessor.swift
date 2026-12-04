@@ -94,15 +94,40 @@ final class MetalFaceProcessor {
         enc.setBuffer(illumBuf, offset: 0, index: 3)
         enc.setBuffer(outBuf, offset: 0, index: 4)
         enc.setBytes(&params, length: MemoryLayout<LiveFacePostParamsSwift>.stride, index: 5)
-        let w = pso.threadExecutionWidth
-        let h = max(1, pso.maxTotalThreadsPerThreadgroup / w)
+        let tgW = min(16, max(1, pso.threadExecutionWidth))
+        let tgH = min(16, max(1, pso.maxTotalThreadsPerThreadgroup / tgW))
         enc.dispatchThreads(MTLSize(width: size, height: size, depth: 1),
-                            threadsPerThreadgroup: MTLSize(width: w, height: h, depth: 1))
+                            threadsPerThreadgroup: MTLSize(width: tgW, height: tgH, depth: 1))
         enc.endEncoding()
         cmd.commit()
         cmd.waitUntilCompleted()
 
+        // IRONCLAD GATE 1: Never overwrite `gen` with an empty/zeroed Metal buffer if GPU command failed!
+        guard cmd.status == .completed, cmd.error == nil else {
+            if colorMatch { ImageOps.matchColor(orig: orig, gen: &gen, mask: mask, size: size) }
+            if sharpenAmount > 0.01 { ImageOps.sharpenFace(&gen, size: size, amount: sharpenAmount * 0.28) }
+            return
+        }
+
         let ptr = outBuf.contents().bindMemory(to: Float.self, capacity: plane * 3)
+        // Quick stride sample to guarantee Metal output did not collapse to black/NaN
+        var outSum: Float = 0, genSum: Float = 0, cnt: Float = 0
+        let sampleStep = max(4, plane / 256)
+        for i in stride(from: 0, to: plane, by: sampleStep) where mask[i] > 0.5 {
+            let r = ptr[i], g = ptr[plane + i], b = ptr[2 * plane + i]
+            if r.isFinite && g.isFinite && b.isFinite {
+                outSum += (r + g + b)
+                genSum += (gen[i] + gen[plane + i] + gen[2 * plane + i])
+                cnt += 3.0
+            }
+        }
+        let outMean = cnt > 0 ? outSum / cnt : 0
+        let genMean = cnt > 0 ? genSum / cnt : 0
+        if cnt > 0 && ((outMean < 0.03 && genMean > 0.06) || (genMean > 0.15 && outMean < genMean * 0.25)) {
+            if colorMatch { ImageOps.matchColor(orig: orig, gen: &gen, mask: mask, size: size) }
+            return
+        }
+
         gen.withUnsafeMutableBufferPointer { $0.baseAddress?.update(from: ptr, count: plane * 3) }
     }
 

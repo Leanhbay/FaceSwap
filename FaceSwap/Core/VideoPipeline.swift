@@ -497,8 +497,12 @@ final class VideoPipeline {
                                         if options.bisenetRegion, let rm = masker.createRegionMask(origPlanarRGB: orig256, size: 256, preserveInnerMouth: options.preserveInnerMouth) {
                                             for i in 0..<mask.count { mask[i] = min(mask[i], rm[i]) }
                                         }
-                                        if let enh = enhancer,
-                                           let res = try? enh.enhance(face: face, srcSize: 256, weight: options.enhancerBlend),
+                                        // Check occlusion ratio: skip GPEN when heavy accessories/hands cover >28% of face
+                                        // so GPEN never hallucinates blurry/noisy texture over glasses frames or fingers!
+                                        let preVis = mask.reduce(Float(0), +) / Float(max(1, mask.count))
+                                        let effectiveGpenWeight: Float = preVis < 0.35 ? 0.0 : (preVis < 0.55 ? options.enhancerBlend * 0.5 : options.enhancerBlend)
+                                        if let enh = enhancer, effectiveGpenWeight > 0.05,
+                                           let res = try? enh.enhance(face: face, srcSize: 256, weight: effectiveGpenWeight),
                                            res.size == 256 {
                                             face = res.pixels
                                             outSize = res.size
@@ -546,17 +550,27 @@ final class VideoPipeline {
                                 ImageOps.warpToFace(base: UnsafePointer(ptr), srcWidth: outW, srcHeight: outH, srcBPR: bpr,
                                                     dstToSrc: to128.inverse(), size: 128, out: &orig128)
                                 if var face = try? cSwap.swap(target: orig128) {
+                                    var cMask = ellipse128
+                                    if options.xsegOcclusion, let xm = masker.createOcclusionMask(origPlanarRGB: orig128, size: 128) {
+                                        for i in 0..<cMask.count { cMask[i] = min(cMask[i], xm[i]) }
+                                    }
+                                    if options.bisenetRegion, let rm = masker.createRegionMask(origPlanarRGB: orig128, size: 128, preserveInnerMouth: options.preserveInnerMouth) {
+                                        for i in 0..<cMask.count { cMask[i] = min(cMask[i], rm[i]) }
+                                    }
                                     metalProcessor.process(
-                                        orig: orig128, gen: &face, mask: ellipse128, size: 128,
+                                        orig: orig128, gen: &face, mask: cMask, size: 128,
                                         colorMatch: options.colorMatch,
                                         sharpenAmount: options.sharpenStrength,
                                         skinSmooth: options.skinSmoothing,
                                         brightness: options.faceBrightness,
                                         warmth: options.faceWarmth
                                     )
+                                    if options.preserveInnerMouth {
+                                        ImageOps.restoreNaturalMouthInterior(orig: orig128, gen: &face, innerMouthMask: nil, size: 128)
+                                    }
                                     ImageOps.pasteBack(frame: ptr, width: outW, height: outH, bpr: bpr,
                                                        faceToFrame: to128.inverse(), face: face, size: 128,
-                                                       mask: ellipse128, strength: options.blendStrength)
+                                                       mask: cMask, strength: options.blendStrength)
                                 }
                             }
                         }

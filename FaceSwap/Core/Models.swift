@@ -200,8 +200,19 @@ final class HyperSwapper {
             raw = nchw
         }
 
-        // Exact FaceFusion HyperSwapper de-normalization: [-1..1] -> [0..1]
+        // Auto-detect HyperSwap output range ([-1..1] standard vs [0..1] vs [0..255])
         // PLUS NaN & Black-Oval Collapse Guard: never replace NaN with 0.0 (black)!
+        var minRaw: Float = 1e9, maxRaw: Float = -1e9
+        for i in stride(from: 0, to: n, by: 16) {
+            let v = raw[i]
+            if v.isFinite {
+                if v < minRaw { minRaw = v }
+                if v > maxRaw { maxRaw = v }
+            }
+        }
+        let is255Range = maxRaw > 2.0
+        let isUnitRange = !is255Range && minRaw >= -0.05 && maxRaw <= 1.08
+
         var nonFinite = 0
         var sumOut: Float = 0
         var sumIn: Float = 0
@@ -209,7 +220,10 @@ final class HyperSwapper {
             sumIn += rgb[i]
             let r = raw[i]
             if r.isFinite {
-                let v = min(max(r * 0.5 + 0.5, 0.0), 1.0)
+                let v: Float
+                if is255Range { v = min(max(r / 255.0, 0.0), 1.0) }
+                else if isUnitRange { v = min(max(r, 0.0), 1.0) }
+                else { v = min(max(r * 0.5 + 0.5, 0.0), 1.0) }
                 raw[i] = v
                 sumOut += v
             } else {
@@ -245,7 +259,7 @@ final class FaceSwapper {
 
     init(swapperURL: URL, emapURL: URL) throws {
         let cfg = MLModelConfiguration()
-        cfg.computeUnits = .all
+        cfg.computeUnits = .cpuAndGPU
         model = try MLModel(contentsOf: swapperURL, configuration: cfg)
         var imgName: String?
         var imgShape: [NSNumber] = [1, 3, 128, 128]
@@ -305,8 +319,34 @@ final class FaceSwapper {
         let res = try model.prediction(from: provider)
         guard let arr = res.featureValue(for: outputName)?.multiArrayValue else { throw ModelError.badIO("swapper output") }
         var raw = MLUtil.readFloats(arr)
-        for i in 0..<min(raw.count, n) {
-            raw[i] = raw[i].isFinite ? min(max(raw[i], 0), 1) : 0
+        guard raw.count >= n else { throw ModelError.badIO("swapper output count") }
+        let outShape = arr.shape.map { $0.intValue }
+        if outShape.count == 4 && outShape[3] == 3 && outShape[1] == size {
+            var nchw = [Float](repeating: 0, count: n)
+            for i in 0..<plane {
+                nchw[i]             = raw[i * 3 + 0]
+                nchw[plane + i]     = raw[i * 3 + 1]
+                nchw[plane * 2 + i] = raw[i * 3 + 2]
+            }
+            raw = nchw
+        }
+        var nonFinite = 0, sumOut: Float = 0, sumIn: Float = 0
+        for i in 0..<n {
+            sumIn += target[i]
+            let r = raw[i]
+            if r.isFinite {
+                let v = min(max(r, 0), 1)
+                raw[i] = v
+                sumOut += v
+            } else {
+                nonFinite += 1
+                raw[i] = target[i]
+                sumOut += target[i]
+            }
+        }
+        let meanIn = sumIn / Float(n), meanOut = sumOut / Float(n)
+        if nonFinite > (n / 10) || (meanOut < 0.035 && meanIn > 0.08) || (meanIn > 0.18 && meanOut < meanIn * 0.25) {
+            throw ModelError.badIO("inswapper collapsed frame")
         }
         return raw
     }
