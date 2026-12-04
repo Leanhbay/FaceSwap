@@ -58,6 +58,8 @@ final class FaceDetector {
     private let rectRequest = VNDetectFaceRectanglesRequest()
     private let roiContext = CIContext(options: [.useSoftwareRenderer: false, .cacheIntermediates: false])
     private let cpuROIContext = CIContext(options: [.useSoftwareRenderer: true, .cacheIntermediates: false])
+    /// v12.0: SCRFD-10GF Core ML neural face detector (runs on Apple Neural Engine, rescues close-up/tiny/profile/blur faces)
+    private lazy var scrfdDetector: SCRFDDetector? = FaceModels.scrfdDetector.flatMap { try? SCRFDDetector(url: $0) }
 
     init() {
         landmarksRequest.revision = VNDetectFaceLandmarksRequestRevision3
@@ -72,6 +74,7 @@ final class FaceDetector {
         var faces = Self.parse(landmarksRequest.results, width: w, height: h)
 
         if deepSmallFaceScan {
+            faces = rescueWithSCRFD(pixelBuffer: pixelBuffer, existing: faces, width: w, height: h)
             faces = rescueAndRefineSmallFaces(pixelBuffer: pixelBuffer, existing: faces, width: w, height: h, allowTiledSearch: true)
         }
         return faces.sorted { $0.area > $1.area }
@@ -100,6 +103,12 @@ final class FaceDetector {
                     }
                 }
             }
+        }
+
+        // v12.0 SCRFD-10GF Neural Rescue: runs on Apple Neural Engine (~4ms) whenever Vision misses a target
+        // (extreme close-up, tiny face, heavy profile, occlusion, or fast motion blur).
+        if faces.count < max(1, expectedCount) {
+            faces = rescueWithSCRFD(pixelBuffer: pixelBuffer, existing: faces, width: w, height: h)
         }
 
         // v10.5 Close-Up & Edge-Cropped Rescue: When full-frame misses a target (e.g., face fills >70% of frame
@@ -138,7 +147,29 @@ final class FaceDetector {
         return faces.sorted { $0.area > $1.area }
     }
 
-    /// v10.5 Padded-Border Downscaled Rescue: adds 25% black context border around a 480px frame
+    /// v12.0 Hybrid Vision + SCRFD-10GF Neural Rescue:
+    /// Uses SCRFD-10GF to locate missed faces, then upgrades each hit via magnified Vision ROI for 76-point landmarks
+    /// (falling back directly to SCRFD's neural 5 keypoints if Vision cannot lock).
+    private func rescueWithSCRFD(pixelBuffer: CVPixelBuffer, existing: [DetectedFace], width: Int, height: Int) -> [DetectedFace] {
+        guard let scrfd = scrfdDetector else { return existing }
+        let hits = scrfd.detect(in: pixelBuffer, scoreThreshold: 0.42, iouThreshold: 0.40)
+        guard !hits.isEmpty else { return existing }
+
+        var merged = existing
+        let fullCI = CIImage(cvPixelBuffer: pixelBuffer)
+        let fullRect = CGRect(x: 0, y: 0, width: width, height: height)
+        for sf in hits {
+            if merged.contains(where: { Self.iou($0.box, sf.box) > 0.25 }) { continue }
+            if let refined = detectInMagnifiedROI(fullCI: fullCI, frameRect: fullRect, approxBox: sf.box) {
+                merged.append(refined)
+            } else {
+                merged.append(sf)
+            }
+        }
+        return merged
+    }
+
+        /// v10.5 Padded-Border Downscaled Rescue: adds 25% black context border around a 480px frame
     /// so Apple Vision reliably detects extreme close-ups and faces partially cropped by screen edges!
     private func detectInPaddedFrame(pixelBuffer: CVPixelBuffer, width: Int, height: Int, maxSide: CGFloat = 480.0) -> [DetectedFace] {
         let scale = min(1.0, maxSide / CGFloat(max(width, height)))

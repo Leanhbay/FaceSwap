@@ -37,6 +37,22 @@ final class ExpressionRestorer {
     private let motionModel: MLModel?
     private let generatorModel: MLModel?
     private let stitcherModel: MLModel?
+    private var featureCPUModel: MLModel?
+    private var motionCPUModel: MLModel?
+    private var generatorCPUModel: MLModel?
+    private var stitcherCPUModel: MLModel?
+
+    private func activeLP(_ fg: MLModel?, cpu: inout MLModel?, url: URL?) -> MLModel? {
+        guard let m = fg else { return nil }
+        if BackgroundRenderManager.shared.isInBackground {
+            if cpu == nil, let u = url {
+                let c = MLModelConfiguration(); c.computeUnits = .cpuOnly
+                cpu = try? MLModel(contentsOf: u, configuration: c)
+            }
+            return cpu ?? m
+        }
+        return m
+    }
 
     private let featureInName: String
     private let featureOutName: String
@@ -226,9 +242,9 @@ final class ExpressionRestorer {
                                  upperFace: Bool,
                                  lowerFace: Bool,
                                  editor: FaceEditorParams) -> [Float]? {
-        guard let fMod = featureModel,
-              let mMod = motionModel,
-              let gMod = generatorModel,
+        guard let fMod = activeLP(featureModel, cpu: &featureCPUModel, url: FaceModels.lpFeature),
+              let mMod = activeLP(motionModel, cpu: &motionCPUModel, url: FaceModels.lpMotion),
+              let gMod = activeLP(generatorModel, cpu: &generatorCPUModel, url: FaceModels.lpGenerator),
               let fArr = featureInArray,
               let mArr = motionInArray else { return nil }
 
@@ -322,7 +338,7 @@ final class ExpressionRestorer {
         MLUtil.fill(dstArr, with: tempPoints)
 
         // 4b. Apply LivePortrait Stitching MLP when bundled (aligns transformed jaw/head seamlessly)
-        if let stMod = stitcherModel,
+        if let stMod = activeLP(stitcherModel, cpu: &stitcherCPUModel, url: FaceModels.lpStitcher),
            let stIn = stMod.modelDescription.inputDescriptionsByName.first?.key,
            let stOut = stMod.modelDescription.outputDescriptionsByName.first?.key,
            let stArr = try? MLUtil.makeInput(shape: [1, 126]) {

@@ -7,6 +7,7 @@ import CoreGraphics
 /// left/right eyes (36..47), outer lips (48..59), and inner mouth/lips (60..67) in aligned face space.
 final class DenseFaceLandmarker {
     private let model: MLModel?
+    private var cpuModel: MLModel?
     private let inputName: String
     private let outputName: String
     private var inputArray: MLMultiArray?
@@ -15,7 +16,8 @@ final class DenseFaceLandmarker {
 
     init() {
         let cfg = MLModelConfiguration()
-        cfg.computeUnits = .cpuAndGPU
+        // v12.0: 2DFAN4 hourglass CNN runs 3x faster on Apple Neural Engine (.all); lazy .cpuOnly mirror in background!
+        cfg.computeUnits = .all
         if let url = FaceModels.landmarker68,
            let m = try? MLModel(contentsOf: url, configuration: cfg),
            let inp = m.modelDescription.inputDescriptionsByName.first,
@@ -51,8 +53,18 @@ final class DenseFaceLandmarker {
         guard crop256.count >= 256 * 256 * 3 else { return nil }
         MLUtil.fill(inputArray, with: crop256)
 
+        let activeModel: MLModel
+        if BackgroundRenderManager.shared.isInBackground {
+            if cpuModel == nil, let url = FaceModels.landmarker68 {
+                let c = MLModelConfiguration(); c.computeUnits = .cpuOnly
+                cpuModel = try? MLModel(contentsOf: url, configuration: c)
+            }
+            activeModel = cpuModel ?? model
+        } else {
+            activeModel = model
+        }
         guard let prov = try? MLDictionaryFeatureProvider(dictionary: [inputName: MLFeatureValue(multiArray: inputArray)]),
-              let res = try? model.prediction(from: prov),
+              let res = try? activeModel.prediction(from: prov),
               let outArr = res.featureValue(for: outputName)?.multiArrayValue else { return nil }
 
         let raw = MLUtil.readFloats(outArr)

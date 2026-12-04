@@ -26,6 +26,8 @@ enum FaceModels {
     static var hyperSwapper: URL? { url("hyperswap_256") }
     static var swapper: URL? { url("inswapper") }
     static var recognizer: URL? { url("w600k_r50") }
+    static var scrfdDetector: URL? { url("scrfd_10g") }
+    static var hasSCRFD: Bool { scrfdDetector != nil }
     static var enhancer: URL? { url("gpen_512") ?? url("gpen_256") ?? url("gfpgan") }
     static var hasGPEN512: Bool { url("gpen_512") != nil }
     static var codeFormer: URL? { url("codeformer") }
