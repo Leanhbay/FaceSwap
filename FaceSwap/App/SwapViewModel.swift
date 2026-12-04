@@ -89,6 +89,9 @@ final class SwapViewModel: ObservableObject {
     @Published var progressDetail: String = ""
     @Published var thermalWarning: Bool = false
     @Published var outputURL: URL?
+    @Published var targetPhoto: UIImage? = nil
+    @Published var outputPhoto: UIImage? = nil
+    @Published var isPhotoMode: Bool = false
     @Published var hint: String = ""
     @Published var backgroundEnabled: Bool = true
     @Published var savedVideos: [SavedSwapVideo] = []
@@ -113,6 +116,8 @@ final class SwapViewModel: ObservableObject {
     var modelsReady: Bool { FaceModels.isReady }
     var hasEnhancer: Bool { FaceModels.enhancer != nil }
     var hasHyperSwap: Bool { FaceModels.hasHyperSwap }
+    var hasXSeg: Bool { FaceModels.occluder != nil }
+    var hasBiSeNet: Bool { FaceModels.faceParser != nil }
     var missingModels: [String] { FaceModels.missingList }
 
     var validAngleCount: Int {
@@ -132,8 +137,11 @@ final class SwapViewModel: ObservableObject {
     }
 
     var canStart: Bool {
-        guard videoURL != nil, !selectedIDs.isEmpty,
-              phase != .processing, phase != .scanning else { return false }
+        guard phase != .processing, phase != .scanning else { return false }
+        if isPhotoMode {
+            return targetPhoto != nil && slots[.front]?.isValid == true
+        }
+        guard videoURL != nil, !selectedIDs.isEmpty else { return false }
         let hasDefault = slots[.front]?.isValid == true
         return selectedIDs.allSatisfy { id in
             (customSources[id]?.isValid == true) || hasDefault
@@ -149,6 +157,8 @@ final class SwapViewModel: ObservableObject {
         selectedIDs = []
         customSources = [:]
         outputURL = nil
+        targetPhoto = nil
+        outputPhoto = nil
         videoMetaSummary = ""
 
         guard modelsReady else {
@@ -519,9 +529,69 @@ final class SwapViewModel: ObservableObject {
         }
     }
 
+    // MARK: - FaceFusion Photo-to-Photo Mode
+
+    func loadTargetPhoto(_ image: UIImage) {
+        targetPhoto = image
+        outputPhoto = nil
+        isPhotoMode = true
+        hint = "Đã chọn ảnh đích — bấm Hoán đổi để ghép ngay"
+    }
+
+    func startPhotoSwap() {
+        guard let target = targetPhoto else { return }
+        var defaultPoseRefs: [PoseReferenceFace] = []
+        for slot in SourceAngleSlot.allCases {
+            if let st = slots[slot], st.isValid, let emb = st.embedding {
+                defaultPoseRefs.append(PoseReferenceFace(yawDeg: st.detectedYaw, pitchDeg: st.detectedPitch, embedding: emb, geometry: st.geometry))
+            }
+        }
+        guard !defaultPoseRefs.isEmpty else { return }
+
+        phase = .processing
+        progress = 0.25
+        progressDetail = "Đang ghép ảnh bằng FaceFusion Core ML…"
+        let opts = options
+        workTask?.cancel()
+        workTask = Task { [weak self] in
+            guard let self = self else { return }
+            do {
+                let res = try await PhotoSwapPipeline().swapPhoto(targetImage: target, sourcePoses: defaultPoseRefs, options: opts)
+                await MainActor.run {
+                    self.outputPhoto = res
+                    self.progress = 1.0
+                    self.phase = .done
+                    self.hint = "Hoán đổi ảnh hoàn tất ✔"
+                }
+            } catch {
+                await MainActor.run {
+                    self.phase = .failed(error.localizedDescription)
+                    self.hint = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    func savePhotoToLibrary(_ image: UIImage) {
+        PHPhotoLibrary.requestAuthorization(for: .addOnly) { [weak self] status in
+            guard status == .authorized || status == .limited else {
+                Task { @MainActor in self?.hint = "Chưa cấp quyền Ảnh" }
+                return
+            }
+            PHPhotoLibrary.shared().performChanges {
+                PHAssetChangeRequest.creationRequestForAsset(from: image)
+            } completionHandler: { ok, err in
+                Task { @MainActor in
+                    self?.hint = ok ? "Đã lưu ảnh vào Thư viện ✔" : (err?.localizedDescription ?? "Lưu thất bại")
+                }
+            }
+        }
+    }
+
     // MARK: - Run Render
 
     func start() {
+        if isPhotoMode { startPhotoSwap(); return }
         guard canStart, let url = videoURL else { return }
         let chosen = candidates.filter { selectedIDs.contains($0.id) }
         guard !chosen.isEmpty else { return }
