@@ -169,12 +169,33 @@ kernel void liveFacePostProcessKernel(
         gen = labToRgb(lab);
     }
 
-    // 4. Subtle Original Video Film Grain Match (matches camera sensor texture)
-    if (p.grainAmount > 0.01f && gid.x > 0 && gid.y > 0 && gid.x + 1 < p.size && gid.y + 1 < p.size) {
-        uint iL = idx - 1, iR = idx + 1, iU = idx - p.size, iD = idx + p.size;
-        float3 oBlur = (loadRGB(origPlanar, plane, iL) + loadRGB(origPlanar, plane, iR)
-                      + loadRGB(origPlanar, plane, iU) + loadRGB(origPlanar, plane, iD)) * 0.25f;
-        gen = clamp(gen + (orig - oBlur) * (p.grainAmount * m), 0.0f, 1.0f);
+    // 4. VisoMaster-style Multi-Scale High-Frequency Skin Texture Transfer (pores, fine creases, sensor grain)
+    // Automatically excludes eye & mouth centers so eyelashes/teeth are NEVER doubled!
+    if (p.grainAmount > 0.01f && gid.x > 1 && gid.y > 1 && gid.x + 2 < p.size && gid.y + 2 < p.size) {
+        int s = int(p.size);
+        float xn = float(gid.x) / float(p.size);
+        float yn = float(gid.y) / float(p.size);
+        float dLE = length(float2((xn - 0.34f) / 0.11f, (yn - 0.40f) / 0.07f));
+        float dRE = length(float2((xn - 0.66f) / 0.11f, (yn - 0.40f) / 0.07f));
+        float dMO = length(float2((xn - 0.50f) / 0.18f, (yn - 0.74f) / 0.10f));
+        float skinOnly = smoothstep(0.65f, 1.25f, min(min(dLE, dRE), dMO));
+
+        float3 oBlur = float3(0.0f);
+        float wTot = 0.0f;
+        for (int dy = -2; dy <= 2; ++dy) {
+            float wy = (abs(dy) == 2) ? 1.0f : ((abs(dy) == 1) ? 4.0f : 6.0f);
+            for (int dx = -2; dx <= 2; ++dx) {
+                float wx = (abs(dx) == 2) ? 1.0f : ((abs(dx) == 1) ? 4.0f : 6.0f);
+                float w = wx * wy;
+                uint nIdx = uint((int(gid.y) + dy) * s + (int(gid.x) + dx));
+                oBlur += loadRGB(origPlanar, plane, nIdx) * w;
+                wTot += w;
+            }
+        }
+        oBlur /= wTot;
+        float3 hf = clamp(orig - oBlur, float3(-0.14f), float3(0.14f));
+        float texW = p.grainAmount * m * (0.25f + 0.75f * skinOnly);
+        gen = clamp(gen + hf * texW, 0.0f, 1.0f);
     }
 
     // Final strict finite guard: NEVER output NaN/Inf/Black-corruption
