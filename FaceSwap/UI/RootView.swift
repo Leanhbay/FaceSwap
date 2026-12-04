@@ -751,6 +751,18 @@ struct RootView: View {
                     glassToggle("Hòa trộn 3 tầng", icon: .spark, isOn: $vm.options.laplacianBlend)
                     glassToggle("Optical Flow", icon: .tune, isOn: $vm.options.opticalFlowSmooth)
                     glassToggle("Màu da", icon: .color, isOn: $vm.options.colorMatch)
+                    glassToggle("Chuyển màu MKL", icon: .color, isOn: $vm.options.mklColorTransfer)
+                    glassToggle("Ánh sáng 3D", icon: .spark, isOn: $vm.options.physicsRelighting)
+                    glassToggle("Motion Blur", icon: .tune, isOn: $vm.options.motionBlurMatch)
+                    glassToggle("Khớp Defocus", icon: .camera, isOn: $vm.options.defocusMatch)
+                    glassToggle("Nhiễu ISO thật", icon: .spark, isOn: $vm.options.spectralReGrain)
+                    glassToggle("Phản chiếu kính", icon: .shield, isOn: $vm.options.glassesReflection)
+                    glassToggle("Hướng mắt 3D", icon: .faces, isOn: $vm.options.gazeAlignment)
+                    glassToggle("Mặt nạ chênh lệch", icon: .shield, isOn: $vm.options.differencingMask)
+                    glassToggle("Tự xoay 90-180°", icon: .reset, isOn: $vm.options.autoRotation)
+                    glassToggle("HDR Display P3", icon: .color, isOn: $vm.options.hdrWideGamut)
+                    glassToggle("CodeFormer AI", icon: .spark, isOn: $vm.options.useCodeFormer)
+                    glassToggle("Face Editor", icon: .smile, isOn: $vm.options.faceEditor.enabled)
                     glassToggle("Nét 2x (512)", icon: .spark, isOn: $vm.options.detailBoost2x)
                     glassToggle("Chống rung", icon: .tune, isOn: $vm.options.temporalSmooth)
                     glassToggle("Khôi phục biểu cảm", icon: .smile, isOn: $vm.options.expressionRestorer)
@@ -797,6 +809,98 @@ struct RootView: View {
                             .font(.caption2)
                             .foregroundStyle(.white.opacity(0.5))
                     }
+                }
+
+                if vm.options.useCodeFormer {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack {
+                            Text("CodeFormer Fidelity (w)").font(.caption2).foregroundStyle(.white.opacity(0.75))
+                            Spacer()
+                            Text("\(Int(vm.options.codeFormerFidelity * 100))%").font(.caption2.monospacedDigit()).foregroundStyle(.cyan)
+                        }
+                        Slider(value: $vm.options.codeFormerFidelity, in: 0.0...1.0).tint(.cyan)
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack {
+                        Text("Giữ trang điểm môi/mắt").font(.caption2).foregroundStyle(.white.opacity(0.7))
+                        Spacer()
+                        Text("\(Int(vm.options.makeupTransfer * 100))%").font(.caption2.monospacedDigit()).foregroundStyle(.cyan)
+                    }
+                    Slider(value: $vm.options.makeupTransfer, in: 0.0...1.0).tint(.cyan)
+                }
+
+                if vm.options.faceEditor.enabled {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Face Editor (Chỉnh biểu cảm thủ công)").font(.caption2.bold()).foregroundStyle(.cyan)
+                        HStack {
+                            Text("Cười").font(.caption2).foregroundStyle(.white.opacity(0.75))
+                            Slider(value: $vm.options.faceEditor.smile, in: -0.4...0.8).tint(.cyan)
+                        }
+                        HStack {
+                            Text("Mở mắt").font(.caption2).foregroundStyle(.white.opacity(0.75))
+                            Slider(value: $vm.options.faceEditor.eyeOpen, in: -0.4...0.4).tint(.cyan)
+                        }
+                        HStack {
+                            Text("Mở miệng").font(.caption2).foregroundStyle(.white.opacity(0.75))
+                            Slider(value: $vm.options.faceEditor.lipOpen, in: -0.2...0.7).tint(.cyan)
+                        }
+                    }
+                    .padding(8)
+                    .background(Color.white.opacity(0.04))
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+
+                // [17] Live 1-Frame Preview & [18] Scene Markers + Issue Scanner
+                if vm.videoURL != nil && vm.videoDuration > 0.2 {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("Xem thử 1 khung (\(String(format: "%.1fs", vm.previewTimeSeconds)))")
+                                .font(.caption2.bold()).foregroundStyle(.white.opacity(0.85))
+                            Spacer()
+                            Button { vm.renderLivePreviewFrame() } label: {
+                                Text(vm.isRenderingPreview ? "Đang thử…" : "Xem thử ngay")
+                                    .font(.system(size: 11, weight: .bold))
+                                    .padding(.horizontal, 10).padding(.vertical, 5)
+                                    .foregroundStyle(.white)
+                                    .liquidGlassPill(isActive: true, accent: .cyan)
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(vm.isRenderingPreview)
+                        }
+                        Slider(value: $vm.previewTimeSeconds, in: 0...max(0.2, vm.videoDuration - 0.1)).tint(.cyan)
+                        if let img = vm.livePreviewImage {
+                            Image(uiImage: img).resizable().scaledToFit()
+                                .frame(maxHeight: 200)
+                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+                        HStack(spacing: 8) {
+                            Button { vm.addSceneMarkerAtCurrentTime() } label: {
+                                Text("+ Đánh dấu cảnh (\(vm.options.sceneMarkers.count))")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .padding(.horizontal, 10).padding(.vertical, 6)
+                                    .foregroundStyle(.white)
+                                    .liquidGlassPill(isActive: false)
+                            }
+                            .buttonStyle(.plain)
+
+                            Button { vm.scanVideoForIssues() } label: {
+                                Text(vm.isScanningIssues ? "Đang quét…" : "Quét lỗi trước")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .padding(.horizontal, 10).padding(.vertical, 6)
+                                    .foregroundStyle(.cyan)
+                                    .liquidGlassPill(isActive: false)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        if let rep = vm.issueReport {
+                            Text(rep.summary).font(.system(size: 10)).foregroundStyle(.white.opacity(0.75))
+                        }
+                    }
+                    .padding(10)
+                    .background(Color.white.opacity(0.04))
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                 }
 
                 Picker("Xuất", selection: $vm.options.maxDimension) {
