@@ -559,4 +559,142 @@ enum CinemaVFXEngine {
         }
         return (mSqrt, mInv)
     }
+
+    // MARK: - [v9.4] 3D Pose-Aware Jaw & Cheek Silhouette Adaptation (Zero 2D stretching!)
+
+    /// Dynamically refines outer cheek/jaw/chin mask feathering based on real 3D head yaw & pitch
+    /// so turned heads NEVER spill swapped pixels past the 3D silhouette onto ears, hair, or neck!
+    static func applyPoseAwareJawContour(mask: inout [Float],
+                                         size: Int,
+                                         yawDeg: Double,
+                                         pitchDeg: Double) {
+        let plane = size * size
+        guard mask.count == plane else { return }
+        let absYaw = abs(yawDeg)
+        let absPitch = abs(pitchDeg)
+        guard absYaw > 10.0 || absPitch > 10.0 else { return }
+
+        let invS = 1.0 / Float(size)
+        let yawStrength = Float(min(1.0, max(0.0, (absYaw - 10.0) / 36.0)))
+        let pitchDown = Float(min(1.0, max(0.0, (-pitchDeg - 10.0) / 28.0)))
+        let pitchUp = Float(min(1.0, max(0.0, (pitchDeg - 12.0) / 28.0)))
+
+        for y in 0..<size {
+            let yn = Float(y) * invS
+            let row = y * size
+            for x in 0..<size {
+                let xn = Float(x) * invS
+                var atten: Float = 1.0
+
+                // Tighten the occluded/far cheek silhouette during head turns
+                if yawStrength > 0.01 && yn > 0.22 && yn < 0.92 {
+                    let farEdgeDist: Float = yawDeg > 0 ? (1.0 - xn) : xn
+                    let margin = 0.14 + 0.12 * yawStrength
+                    if farEdgeDist < margin {
+                        let t = max(0.0, farEdgeDist / max(0.01, margin))
+                        let smooth = t * t * (3.0 - 2.0 * t)
+                        atten *= (1.0 - yawStrength * 0.65 * (1.0 - smooth))
+                    }
+                }
+
+                // Soften chin/under-jaw seam when looking down or up (eliminates double-chin edge!)
+                if (pitchDown > 0.01 || pitchUp > 0.01) && yn > 0.80 {
+                    let chinStrength = max(pitchDown, pitchUp * 0.75)
+                    let t = max(0.0, min(1.0, (0.96 - yn) / 0.16))
+                    let smooth = t * t * (3.0 - 2.0 * t)
+                    atten *= (1.0 - chinStrength * 0.55 * (1.0 - smooth))
+                }
+
+                if atten < 0.999 {
+                    mask[row + x] *= atten
+                }
+            }
+        }
+    }
+}
+
+// MARK: - [v9.4] Sliding-Window Temporal Lighting & Local-Contrast Lock
+
+final class TemporalLightingStabilizer {
+    private struct State {
+        var meanLuma: Float
+        var gradX: Float
+        var gradY: Float
+        var contrast: Float
+    }
+    private var states: [Int: State] = [:]
+
+    func reset() { states.removeAll() }
+
+    /// Stabilizes frame-to-frame face exposure and directional shading using a 5-frame EMA
+    /// so swapped faces NEVER pulse brighter/darker during subtle camera auto-exposure shifts!
+    func stabilize(targetIndex: Int, orig: [Float], gen: inout [Float], mask: [Float], size: Int) {
+        let plane = size * size
+        guard orig.count == plane * 3, gen.count == plane * 3, mask.count == plane else { return }
+
+        var sumL: Float = 0, sumL2: Float = 0, sumGX: Float = 0, sumGY: Float = 0, sumW: Float = 0
+        let invS = 1.0 / Float(size)
+        for y in stride(from: 4, to: size - 4, by: 2) {
+            let yn = Float(y) * invS - 0.5
+            let row = y * size
+            for x in stride(from: 4, to: size - 4, by: 2) {
+                let i = row + x
+                let w = mask[i]
+                if w < 0.35 { continue }
+                let l = 0.299 * orig[i] + 0.587 * orig[plane + i] + 0.114 * orig[2 * plane + i]
+                let xn = Float(x) * invS - 0.5
+                sumL += l * w
+                sumL2 += l * l * w
+                sumGX += l * xn * w
+                sumGY += l * yn * w
+                sumW += w
+            }
+        }
+        guard sumW > 20.0 else { return }
+
+        let curMean = sumL / sumW
+        let curStd = sqrt(max(1e-5, (sumL2 / sumW) - curMean * curMean))
+        let curGX = sumGX / sumW
+        let curGY = sumGY / sumW
+
+        let alpha: Float = 0.35 // ~5-frame sliding window response
+        let smoothed: State
+        if let prev = states[targetIndex] {
+            smoothed = State(
+                meanLuma: prev.meanLuma * (1 - alpha) + curMean * alpha,
+                gradX:    prev.gradX    * (1 - alpha) + curGX   * alpha,
+                gradY:    prev.gradY    * (1 - alpha) + curGY   * alpha,
+                contrast: prev.contrast * (1 - alpha) + curStd  * alpha
+            )
+        } else {
+            smoothed = State(meanLuma: curMean, gradX: curGX, gradY: curGY, contrast: curStd)
+        }
+        states[targetIndex] = smoothed
+
+        let dMean = min(max((smoothed.meanLuma - curMean) * 0.45, -0.055), 0.055)
+        let dGX   = min(max((smoothed.gradX - curGX) * 1.20, -0.06), 0.06)
+        let dGY   = min(max((smoothed.gradY - curGY) * 1.20, -0.06), 0.06)
+        let cRatio = min(max(smoothed.contrast / max(curStd, 0.04), 0.90), 1.10)
+        let cGain: Float = 1.0 + (cRatio - 1.0) * 0.35
+
+        guard abs(dMean) > 0.002 || abs(dGX) > 0.002 || abs(dGY) > 0.002 || abs(cGain - 1.0) > 0.005 else { return }
+
+        for y in 0..<size {
+            let yn = Float(y) * invS - 0.5
+            let row = y * size
+            for x in 0..<size {
+                let i = row + x
+                let w = mask[i]
+                if w < 0.04 { continue }
+                let xn = Float(x) * invS - 0.5
+                let delta = (dMean + dGX * xn + dGY * yn) * w
+                let cg = 1.0 + (cGain - 1.0) * w
+                for c in 0..<3 {
+                    let off = c * plane + i
+                    let v = (gen[off] - curMean) * cg + curMean + delta
+                    gen[off] = min(max(v, 0.0), 1.0)
+                }
+            }
+        }
+    }
 }

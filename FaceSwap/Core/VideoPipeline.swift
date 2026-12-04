@@ -55,6 +55,7 @@ struct SwapOptions {
     var textureTransfer: Float = 0.30    // VisoMaster-style high-freq skin pore texture transfer
     var laplacianBlend: Bool = true      // True 3-Level Laplacian Pyramid Multi-Band Blending
     var opticalFlowSmooth: Bool = true   // Motion-compensated optical-flow temporal consistency
+    var twoPassTracking: Bool = true     // [v9.4] Two-Pass Bidirectional Zero-Phase Tracking & Gap Bridging
     var dense68Landmarks: Bool = true    // FaceFusion 2DFAN4 68-point 3D facial landmarker
     // v9.0 Full 20-Feature Cinema VFX Options
     var motionBlurMatch: Bool = true     // [01] Directional shutter motion blur matching
@@ -469,21 +470,35 @@ final class VideoPipeline {
         guard writer.canAdd(writerInput) else { throw PipelineError.writerFailed("canAdd = false") }
         writer.add(writerInput)
 
+        let totalFrames = max(1, Int((clipDuration * Double(nominalFPS)).rounded()))
+        let nominalDt = 1.0 / Double(nominalFPS)
+        let startWallTime = Date()
+        let bounds = CGRect(x: 0, y: 0, width: outW, height: outH)
+
+        // v9.4: Pass 1 — Fast Bidirectional Zero-Phase Trajectory Pre-Scan (0% -> 16% progress)
+        var preScannedFrames: [[PreScannedTargetMatch]]? = nil
+        if options.twoPassTracking && !targets.isEmpty {
+            preScannedFrames = try await runPass1PreScan(
+                asset: asset, videoTrack: videoTrack, clipRange: clipRange,
+                exif: exif, scale: scale, outW: outW, outH: outH, bounds: bounds,
+                nominalDt: nominalDt, totalFrames: totalFrames,
+                targets: targets, recognizer: recognizer, options: options,
+                progress: progress
+            )
+        }
+
         guard writer.startWriting() else { throw PipelineError.writerFailed(writer.error?.localizedDescription ?? "startWriting") }
         writer.startSession(atSourceTime: .zero)
         guard reader.startReading() else { throw PipelineError.readerFailed(reader.error?.localizedDescription ?? "startReading") }
 
         let tracker = TargetTracker(targets: targets)
+        let lightingStabilizer = TemporalLightingStabilizer()
         var prevFaceCache: [Int: [Float]] = [:]
         var prevOrigCache: [Int: [Float]] = [:]
         var prevMaskCache: [Int: [Float]] = [:]
         var prevFrameLumaSample: [Float] = []
         metalProcessor.resetColorTemporalState()
-        let totalFrames = max(1, Int((clipDuration * Double(nominalFPS)).rounded()))
-        let nominalDt = 1.0 / Double(nominalFPS)
         var frameIndex = 0
-        let startWallTime = Date()
-        let bounds = CGRect(x: 0, y: 0, width: outW, height: outH)
 
         while reader.status == .reading {
             if isCancelled {
@@ -513,16 +528,19 @@ final class VideoPipeline {
                 let scaled = shifted.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
                 ciContext.render(scaled, to: dst, bounds: bounds, colorSpace: CGColorSpaceCreateDeviceRGB())
 
-                let faces = (try? detector.detectWithAutoRotation(
+                let preMatches: [PreScannedTargetMatch]? = (preScannedFrames != nil && frameIndex < preScannedFrames!.count)
+                    ? preScannedFrames![frameIndex] : nil
+                let faces: [DetectedFace] = (preMatches != nil) ? [] : ((try? detector.detectWithAutoRotation(
                     in: dst, tracked: true, allowRotation: options.autoRotation, hintBoxes: tracker.predictedBoxes
-                )) ?? []
-                if !faces.isEmpty || tracker.hasCoastableTargets {
+                )) ?? [])
+                let hasWork = (preMatches != nil && !preMatches!.isEmpty) || !faces.isEmpty || tracker.hasCoastableTargets
+                if hasWork {
                     CVPixelBufferLockBaseAddress(dst, [])
                     if let base = CVPixelBufferGetBaseAddress(dst) {
                         let bpr = CVPixelBufferGetBytesPerRow(dst)
                         let ptr = base.bindMemory(to: UInt8.self, capacity: bpr * outH)
 
-                        // v9.3: Scene-Cut Auto-Reset (16x16 luma MAD > 0.22 resets tracker + all temporal caches cleanly)
+                        // v9.4: Scene-Cut Auto-Reset (16x16 luma MAD > 0.22 resets tracker + lighting + all temporal caches)
                         var curLuma = [Float]()
                         curLuma.reserveCapacity(256)
                         let stepX = max(1, outW / 16)
@@ -541,6 +559,7 @@ final class VideoPipeline {
                             for i in 0..<curLuma.count { mad += abs(curLuma[i] - prevFrameLumaSample[i]) }
                             if (mad / Float(curLuma.count)) > 0.22 {
                                 tracker.resetAll()
+                                lightingStabilizer.reset()
                                 prevFaceCache.removeAll()
                                 prevOrigCache.removeAll()
                                 prevMaskCache.removeAll()
@@ -549,12 +568,20 @@ final class VideoPipeline {
                         }
                         prevFrameLumaSample = curLuma
 
-                        let matches = tracker.update(
-                            faces: faces, dt: nominalDt,
-                            frameWidth: outW, frameHeight: outH,
-                            framePtr: UnsafePointer(ptr), bpr: bpr,
-                            recognizer: recognizer
-                        )
+                        let matches: [(targetIndex: Int, face: DetectedFace, smoothPoints: [CGPoint], coastFade: Double, vx: CGFloat, vy: CGFloat)]
+                        if let pm = preMatches {
+                            matches = pm.map { ($0.targetIndex, $0.face, $0.smoothPoints, $0.coastFade, $0.vx, $0.vy) }
+                        } else {
+                            matches = tracker.update(
+                                faces: faces, dt: nominalDt,
+                                frameWidth: outW, frameHeight: outH,
+                                framePtr: UnsafePointer(ptr), bpr: bpr,
+                                recognizer: recognizer
+                            ).map {
+                                let v = tracker.headVelocity(for: $0.targetIndex)
+                                return ($0.targetIndex, $0.face, $0.smoothPoints, $0.coastFade, v.vx, v.vy)
+                            }
+                        }
 
                         for m in matches {
                             let srcInfo = targetSources[m.targetIndex]
@@ -764,7 +791,9 @@ final class VideoPipeline {
                                         if options.differencingMask {
                                             CinemaVFXEngine.applyDifferencingMask(orig: activeOrig, gen: face, mask: &activeMask, size: outSize, threshold: 0.42)
                                         }
-                                        // v9.2: Thin-Frame Eyewear Edge Lock (protects thin metal rims & nose bridge from fading)
+                                        // v9.4: 3D Pose-Aware Jaw & Cheek Silhouette Adaptation (zero 2D stretching!)
+                                        CinemaVFXEngine.applyPoseAwareJawContour(mask: &activeMask, size: outSize, yawDeg: m.face.yawDeg, pitchDeg: m.face.pitchDeg)
+                                        // v9.2/v9.3: Thin-Frame Eyewear Edge Lock (protects thin metal rims & nose bridge from fading)
                                         if options.glassesReflection || options.differencingMask {
                                             CinemaVFXEngine.applyThinEyewearEdgeLock(orig: activeOrig, gen: face, mask: &activeMask, size: outSize)
                                         }
@@ -790,11 +819,14 @@ final class VideoPipeline {
                                         if options.defocusMatch {
                                             CinemaVFXEngine.applyDefocusMatch(orig: activeOrig, gen: &face, mask: activeMask, size: outSize)
                                         }
-                                        // [01] Directional Shutter Motion Blur Matching from Kalman head velocity
+                                        // v9.4: Sliding-Window Temporal Lighting & Local-Contrast Lock
+                                        if options.temporalSmooth && options.colorMatch {
+                                            lightingStabilizer.stabilize(targetIndex: m.targetIndex, orig: activeOrig, gen: &face, mask: activeMask, size: outSize)
+                                        }
+                                        // [01] Directional Shutter Motion Blur Matching from zero-phase central-difference velocity
                                         if options.motionBlurMatch {
-                                            let vel = tracker.headVelocity(for: m.targetIndex)
                                             let scaleF = Float(activeToFace.scale)
-                                            CinemaVFXEngine.applyMotionBlurMatch(gen: &face, size: outSize, vx: Float(vel.vx) * scaleF, vy: Float(vel.vy) * scaleF, strength: 0.65)
+                                            CinemaVFXEngine.applyMotionBlurMatch(gen: &face, size: outSize, vx: Float(m.vx) * scaleF, vy: Float(m.vy) * scaleF, strength: 0.65)
                                         }
                                         // [03] Reality-Referenced Spectral ISO Re-Graining
                                         if options.spectralReGrain {
@@ -880,7 +912,8 @@ final class VideoPipeline {
 
             frameIndex += 1
             if frameIndex % 3 == 0 || frameIndex == totalFrames {
-                let frac = min(0.97, Double(frameIndex) / Double(totalFrames))
+                let baseFrac = preScannedFrames != nil ? 0.16 : 0.0
+                let frac = min(0.97, baseFrac + (0.97 - baseFrac) * (Double(frameIndex) / Double(totalFrames)))
                 let elapsed = Date().timeIntervalSince(startWallTime)
                 let eta: Double? = (frameIndex >= 12 && frac > 0.01) ? max(0, elapsed * (1.0 - frac) / frac) : nil
                 progress(PipelineProgress(fraction: frac, currentFrame: frameIndex, totalFrames: totalFrames,
@@ -906,6 +939,130 @@ final class VideoPipeline {
         guard fSize > 1024, playable else { throw PipelineError.outputCorrupted }
 
         progress(PipelineProgress(fraction: 1.0, currentFrame: frameIndex, totalFrames: max(frameIndex, 1), etaSeconds: 0, thermalWarning: false))
+    }
+
+    /// v9.4 Pass 1: Fast lightweight trajectory pre-scan + bidirectional gap bridging + zero-phase smoothing.
+    private func runPass1PreScan(asset: AVAsset,
+                                 videoTrack: AVAssetTrack,
+                                 clipRange: CMTimeRange,
+                                 exif: CGImagePropertyOrientation,
+                                 scale: CGFloat,
+                                 outW: Int,
+                                 outH: Int,
+                                 bounds: CGRect,
+                                 nominalDt: Double,
+                                 totalFrames: Int,
+                                 targets: [FaceTarget],
+                                 recognizer: ArcFace?,
+                                 options: SwapOptions,
+                                 progress: @escaping (PipelineProgress) -> Void) async throws -> [[PreScannedTargetMatch]] {
+        let reader1 = try AVAssetReader(asset: asset)
+        reader1.timeRange = clipRange
+        let out1 = AVAssetReaderTrackOutput(
+            track: videoTrack,
+            outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+        )
+        out1.alwaysCopiesSampleData = false
+        guard reader1.canAdd(out1) else { return [] }
+        reader1.add(out1)
+        guard reader1.startReading() else { return [] }
+
+        var pbOpt: CVPixelBuffer?
+        let attrs: [String: Any] = [
+            kCVPixelBufferCGImageCompatibilityKey as String: true,
+            kCVPixelBufferCGBitmapContextCompatibilityKey as String: true,
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:]
+        ]
+        guard CVPixelBufferCreate(kCFAllocatorDefault, outW, outH, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pbOpt) == kCVReturnSuccess,
+              let workBuf = pbOpt else {
+            reader1.cancelReading()
+            return []
+        }
+
+        let scanDetector = FaceDetector()
+        let scanTracker = TargetTracker(targets: targets)
+        var rawFrames: [[PreScannedTargetMatch]] = []
+        rawFrames.reserveCapacity(totalFrames + 16)
+        var prevLuma: [Float] = []
+        var sceneId = 0
+        var idx = 0
+
+        while reader1.status == .reading {
+            if isCancelled {
+                reader1.cancelReading()
+                throw PipelineError.cancelled
+            }
+            guard let sample = out1.copyNextSampleBuffer() else { break }
+
+            let frameMatches: [PreScannedTargetMatch] = autoreleasepool {
+                guard let srcBuf = CMSampleBufferGetImageBuffer(sample) else { return [] }
+                let ci = CIImage(cvPixelBuffer: srcBuf).oriented(exif)
+                let extent = ci.extent
+                let shifted = ci.transformed(by: CGAffineTransform(translationX: -extent.origin.x, y: -extent.origin.y))
+                let scaled = shifted.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+                ciContext.render(scaled, to: workBuf, bounds: bounds, colorSpace: CGColorSpaceCreateDeviceRGB())
+
+                let faces = (try? scanDetector.detectWithAutoRotation(
+                    in: workBuf, tracked: true, allowRotation: options.autoRotation, hintBoxes: scanTracker.predictedBoxes
+                )) ?? []
+
+                CVPixelBufferLockBaseAddress(workBuf, .readOnly)
+                defer { CVPixelBufferUnlockBaseAddress(workBuf, .readOnly) }
+                guard let base = CVPixelBufferGetBaseAddress(workBuf) else { return [] }
+                let bpr = CVPixelBufferGetBytesPerRow(workBuf)
+                let ptr = base.bindMemory(to: UInt8.self, capacity: bpr * outH)
+
+                var curLuma = [Float]()
+                curLuma.reserveCapacity(256)
+                let stepX = max(1, outW / 16)
+                let stepY = max(1, outH / 16)
+                for sy in 0..<16 {
+                    let py = min(outH - 1, sy * stepY)
+                    let row = py * bpr
+                    for sx in 0..<16 {
+                        let px = min(outW - 1, sx * stepX) * 4
+                        let l = (0.114 * Float(ptr[row + px]) + 0.587 * Float(ptr[row + px + 1]) + 0.299 * Float(ptr[row + px + 2])) / 255.0
+                        curLuma.append(l)
+                    }
+                }
+                if prevLuma.count == curLuma.count {
+                    var mad: Float = 0
+                    for i in 0..<curLuma.count { mad += abs(curLuma[i] - prevLuma[i]) }
+                    if (mad / Float(curLuma.count)) > 0.22 {
+                        sceneId += 1
+                        scanTracker.resetAll()
+                    }
+                }
+                prevLuma = curLuma
+
+                let updated = scanTracker.update(
+                    faces: faces, dt: nominalDt,
+                    frameWidth: outW, frameHeight: outH,
+                    framePtr: UnsafePointer(ptr), bpr: bpr,
+                    recognizer: recognizer
+                )
+                return updated.map { m in
+                    let isReal = !faces.isEmpty && m.coastFade >= 0.999
+                    return PreScannedTargetMatch(
+                        targetIndex: m.targetIndex,
+                        face: m.face,
+                        smoothPoints: m.smoothPoints,
+                        coastFade: m.coastFade,
+                        isRealDetection: isReal,
+                        sceneId: sceneId,
+                        vx: 0, vy: 0
+                    )
+                }
+            }
+            rawFrames.append(frameMatches)
+            idx += 1
+            if idx % 6 == 0 || idx == totalFrames {
+                let frac = min(0.155, 0.155 * (Double(idx) / Double(max(1, totalFrames))))
+                progress(PipelineProgress(fraction: frac, currentFrame: idx, totalFrames: totalFrames, etaSeconds: nil, thermalWarning: false))
+            }
+        }
+
+        return TwoPassBidirectionalSmoother.refine(frames: rawFrames, targetCount: targets.count)
     }
 
     /// Exact port of LiveFaceCam's `_run_swapper` 2x Pixel Boost:

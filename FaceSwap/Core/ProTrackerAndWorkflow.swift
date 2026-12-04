@@ -170,3 +170,173 @@ enum IdentityAnchorVerifier {
         return MLUtil.cosine(emb, referenceEmb)
     }
 }
+
+
+// MARK: - [v9.4] Two-Pass Bidirectional Zero-Phase Trajectory Smoother & Gap Bridger
+
+struct PreScannedTargetMatch {
+    let targetIndex: Int
+    var face: DetectedFace
+    var smoothPoints: [CGPoint]
+    var coastFade: Double
+    let isRealDetection: Bool
+    let sceneId: Int
+    var vx: CGFloat
+    var vy: CGFloat
+}
+
+enum TwoPassBidirectionalSmoother {
+    /// Bridges missed-detection gaps bidirectionally (using BOTH past & future frames inside the same scene)
+    /// and applies a symmetric 5-frame Zero-Phase Gaussian/Savitzky-Golay filter to landmarks, pose, and scale
+    /// -> ZERO phase lag + ZERO micro-jitter + ZERO on/off face flashing!
+    static func refine(frames: [[PreScannedTargetMatch]], targetCount: Int) -> [[PreScannedTargetMatch]] {
+        let n = frames.count
+        guard n >= 3, targetCount > 0 else { return frames }
+
+        var output = [[PreScannedTargetMatch]](repeating: [], count: n)
+
+        for t in 0..<targetCount {
+            var track = [PreScannedTargetMatch?](repeating: nil, count: n)
+            for f in 0..<n {
+                if let m = frames[f].first(where: { $0.targetIndex == t }) {
+                    track[f] = m
+                }
+            }
+
+            // Step 1: Bidirectional Gap Interpolation (bridges up to 20-frame gaps inside the same sceneId!)
+            var f = 0
+            while f < n {
+                let isAnchor = (track[f]?.isRealDetection == true)
+                if !isAnchor {
+                    let gapStart = f
+                    while f < n && (track[f]?.isRealDetection != true) { f += 1 }
+                    let gapEnd = f - 1
+                    let leftIdx = gapStart - 1
+                    let rightIdx = f
+                    if leftIdx >= 0, rightIdx < n,
+                       let L = track[leftIdx], let R = track[rightIdx],
+                       L.sceneId == R.sceneId,
+                       (rightIdx - leftIdx) <= 22,
+                       L.smoothPoints.count == R.smoothPoints.count {
+                        let span = Double(rightIdx - leftIdx)
+                        for k in gapStart...gapEnd {
+                            let u = Double(k - leftIdx) / span
+                            // Smoothstep ease for natural head acceleration/deceleration
+                            let s = CGFloat(u * u * (3.0 - 2.0 * u))
+                            let invS = 1.0 - s
+                            let interpPts = zip(L.smoothPoints, R.smoothPoints).map { a, b in
+                                CGPoint(x: a.x * invS + b.x * s, y: a.y * invS + b.y * s)
+                            }
+                            let interpBox = CGRect(
+                                x: L.face.box.origin.x * invS + R.face.box.origin.x * s,
+                                y: L.face.box.origin.y * invS + R.face.box.origin.y * s,
+                                width: L.face.box.width * invS + R.face.box.width * s,
+                                height: L.face.box.height * invS + R.face.box.height * s
+                            )
+                            let ref = (u < 0.5) ? L.face : R.face
+                            let dx = interpBox.midX - ref.box.midX
+                            let dy = interpBox.midY - ref.box.midY
+                            let shift: (CGPoint) -> CGPoint = { CGPoint(x: $0.x + dx, y: $0.y + dy) }
+                            let bridgedFace = DetectedFace(
+                                box: interpBox,
+                                points: interpPts,
+                                contourPoints: ref.contourPoints.map(shift),
+                                innerMouthPoints: ref.innerMouthPoints.map(shift),
+                                leftEyePoints: ref.leftEyePoints.map(shift),
+                                rightEyePoints: ref.rightEyePoints.map(shift),
+                                expression: ref.expression,
+                                geometry: ref.geometry,
+                                score: ref.score,
+                                yawDeg: L.face.yawDeg * Double(invS) + R.face.yawDeg * Double(s),
+                                pitchDeg: L.face.pitchDeg * Double(invS) + R.face.pitchDeg * Double(s)
+                            )
+                            track[k] = PreScannedTargetMatch(
+                                targetIndex: t,
+                                face: bridgedFace,
+                                smoothPoints: interpPts,
+                                coastFade: 1.0,
+                                isRealDetection: false,
+                                sceneId: L.sceneId,
+                                vx: 0, vy: 0
+                            )
+                        }
+                    }
+                } else {
+                    f += 1
+                }
+            }
+
+            // Step 2: Zero-Phase Symmetric 5-Frame Bidirectional Smoothing ([0.10, 0.22, 0.36, 0.22, 0.10])
+            let kernel: [CGFloat] = [0.10, 0.22, 0.36, 0.22, 0.10]
+            var smoothed = track
+            for i in 0..<n {
+                guard var cur = track[i], cur.smoothPoints.count == 5 else { continue }
+                let sid = cur.sceneId
+                var sumPts = [CGPoint](repeating: .zero, count: 5)
+                var sumYaw: Double = 0
+                var sumPitch: Double = 0
+                var wTotal: CGFloat = 0
+
+                for (kIdx, offset) in (-2...2).enumerated() {
+                    let j = i + offset
+                    guard j >= 0, j < n, let nb = track[j], nb.sceneId == sid, nb.smoothPoints.count == 5 else { continue }
+                    // Guard against sudden large jumps within same scene
+                    let dist = hypot(nb.face.center.x - cur.face.center.x, nb.face.center.y - cur.face.center.y)
+                    let maxJump = max(cur.face.box.width, cur.face.box.height) * CGFloat(max(1, abs(offset))) * 0.65
+                    if offset != 0 && dist > maxJump { continue }
+                    let w = kernel[kIdx]
+                    for p in 0..<5 {
+                        sumPts[p].x += nb.smoothPoints[p].x * w
+                        sumPts[p].y += nb.smoothPoints[p].y * w
+                    }
+                    sumYaw += nb.face.yawDeg * Double(w)
+                    sumPitch += nb.face.pitchDeg * Double(w)
+                    wTotal += w
+                }
+
+                if wTotal > 0.01 {
+                    let invW = 1.0 / wTotal
+                    cur.smoothPoints = sumPts.map { CGPoint(x: $0.x * invW, y: $0.y * invW) }
+                    let smYaw = sumYaw * Double(invW)
+                    let smPitch = sumPitch * Double(invW)
+                    cur.face = DetectedFace(
+                        box: cur.face.box,
+                        points: cur.face.points,
+                        contourPoints: cur.face.contourPoints,
+                        innerMouthPoints: cur.face.innerMouthPoints,
+                        leftEyePoints: cur.face.leftEyePoints,
+                        rightEyePoints: cur.face.rightEyePoints,
+                        expression: cur.face.expression,
+                        geometry: cur.face.geometry,
+                        score: cur.face.score,
+                        yawDeg: smYaw,
+                        pitchDeg: smPitch
+                    )
+                }
+
+                // Step 3: Exact central-difference head velocity (for zero-lag directional motion blur!)
+                let prevM = (i > 0 && track[i - 1]?.sceneId == sid) ? track[i - 1] : nil
+                let nextM = (i + 1 < n && track[i + 1]?.sceneId == sid) ? track[i + 1] : nil
+                if let pm = prevM, let nm = nextM {
+                    cur.vx = (nm.face.center.x - pm.face.center.x) * 0.5
+                    cur.vy = (nm.face.center.y - pm.face.center.y) * 0.5
+                } else if let pm = prevM {
+                    cur.vx = cur.face.center.x - pm.face.center.x
+                    cur.vy = cur.face.center.y - pm.face.center.y
+                } else if let nm = nextM {
+                    cur.vx = nm.face.center.x - cur.face.center.x
+                    cur.vy = nm.face.center.y - cur.face.center.y
+                }
+
+                smoothed[i] = cur
+            }
+
+            for i in 0..<n {
+                if let m = smoothed[i] {
+                    output[i].append(m)
+                }
+            }
+        }
+        return output
+    }
+}

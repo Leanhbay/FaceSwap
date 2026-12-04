@@ -112,6 +112,7 @@ final class PhotoSwapPipeline {
                     if options.differencingMask {
                         CinemaVFXEngine.applyDifferencingMask(orig: orig256, gen: faceOut, mask: &mask, size: 256, threshold: 0.42)
                     }
+                    CinemaVFXEngine.applyPoseAwareJawContour(mask: &mask, size: 256, yawDeg: face.yawDeg, pitchDeg: face.pitchDeg)
                     if options.glassesReflection || options.differencingMask {
                         CinemaVFXEngine.applyThinEyewearEdgeLock(orig: orig256, gen: faceOut, mask: &mask, size: 256)
                     }
