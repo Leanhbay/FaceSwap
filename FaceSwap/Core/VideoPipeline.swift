@@ -741,6 +741,12 @@ final class VideoPipeline {
                                         if options.gazeAlignment {
                                             CinemaVFXEngine.applyGazeAlignment(orig: orig512, gen: &face, size: 512, strength: 0.55, eyeOpenRatio: m.face.expression.eyeOpenRatio)
                                         }
+                                        CinemaVFXEngine.apply3DMicroFeatureLock(
+                                            orig: orig512, gen: &face, mask: mask, size: 512,
+                                            yawDeg: m.face.yawDeg,
+                                            eyeOpenRatio: m.face.expression.eyeOpenRatio,
+                                            mouthOpenRatio: mouthOpenRatio5
+                                        )
                                         if options.glassesReflection {
                                             CinemaVFXEngine.preserveGlassesReflection(orig: orig512, gen: &face, size: 512)
                                         }
@@ -922,6 +928,13 @@ final class VideoPipeline {
                                         if options.gazeAlignment {
                                             CinemaVFXEngine.applyGazeAlignment(orig: activeOrig, gen: &face, size: outSize, strength: 0.55, eyeOpenRatio: m.face.expression.eyeOpenRatio)
                                         }
+                                        // v9.9 GaussianAvatars-inspired 3D Eye Catchlight + Teeth + Nose-Bridge Depth Lock
+                                        CinemaVFXEngine.apply3DMicroFeatureLock(
+                                            orig: activeOrig, gen: &face, mask: activeMask, size: outSize,
+                                            yawDeg: m.face.yawDeg,
+                                            eyeOpenRatio: m.face.expression.eyeOpenRatio,
+                                            mouthOpenRatio: mouthOpenRatio5
+                                        )
                                         // [07] Eyeglasses Specular Reflection Recovery
                                         if options.glassesReflection {
                                             CinemaVFXEngine.preserveGlassesReflection(orig: activeOrig, gen: &face, size: outSize)

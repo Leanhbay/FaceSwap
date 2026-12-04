@@ -529,3 +529,174 @@ enum TwoPassBidirectionalSmoother {
         return output
     }
 }
+
+
+// MARK: - [v9.9] Source-Video Multi-Angle 3D Harvester (Auto-extracts 5 main slots + up to 12 sharp yaw/pitch bins!)
+
+struct HarvestedSourceAngle {
+    let thumb: UIImage
+    let embedding: [Float]
+    let yawDeg: Double
+    let pitchDeg: Double
+    let geometry: FaceGeometryMetrics
+    let sharpness: Float
+}
+
+struct SourceVideoHarvestResult {
+    let slotBest: [SourceAngleSlot: HarvestedSourceAngle]
+    let allPoses: [PoseReferenceFace]
+    let scannedFrames: Int
+    let validFaces: Int
+}
+
+enum SourceVideoHarvester {
+    /// Scans a short source video (e.g. 5-20s of the source person turning left/right/up/down/smiling),
+    /// scores Laplacian sharpness + yaw/pitch coverage, fills the 5 UI slots AND builds up to 12 high-sharpness
+    /// 3D pose reference embeddings for ultra-accurate multi-angle identity interpolation!
+    static func harvest(url: URL, sampleCount: Int = 36) async throws -> SourceVideoHarvestResult {
+        let asset = AVURLAsset(url: url)
+        let dur = CMTimeGetSeconds(try await asset.load(.duration))
+        guard dur.isFinite && dur > 0.15 else { throw PipelineError.noVideoTrack }
+
+        let gen = AVAssetImageGenerator(asset: asset)
+        gen.appliesPreferredTrackTransform = true
+        gen.requestedTimeToleranceBefore = CMTime(seconds: 0.08, preferredTimescale: 600)
+        gen.requestedTimeToleranceAfter = CMTime(seconds: 0.08, preferredTimescale: 600)
+        gen.maximumSize = CGSize(width: 1080, height: 1080)
+
+        let detector = FaceDetector()
+        guard let recURL = FaceModels.recognizer else { throw ModelError.missing("w600k_r50") }
+        let recognizer = try ArcFace(url: recURL)
+
+        let totalSamples = max(10, min(sampleCount, Int((dur * 4.5).rounded())))
+        var candidates: [HarvestedSourceAngle] = []
+        candidates.reserveCapacity(totalSamples)
+
+        for i in 0..<totalSamples {
+            let tSec = dur * (Double(i) + 0.5) / Double(totalSamples)
+            let cm = CMTime(seconds: tSec, preferredTimescale: 600)
+            guard let cg = try? gen.copyCGImage(at: cm, actualTime: nil) else { continue }
+            let ui = UIImage(cgImage: cg)
+            guard let pb = pixelBuffer(from: cg) else { continue }
+            guard let faces = try? detector.detect(in: pb, deepSmallFaceScan: false),
+                  let bestFace = faces.first,
+                  bestFace.box.width >= 48 else { continue }
+
+            CVPixelBufferLockBaseAddress(pb, .readOnly)
+            guard let base = CVPixelBufferGetBaseAddress(pb) else {
+                CVPixelBufferUnlockBaseAddress(pb, .readOnly)
+                continue
+            }
+            let w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb), bpr = CVPixelBufferGetBytesPerRow(pb)
+            let ptr = base.bindMemory(to: UInt8.self, capacity: bpr * h)
+
+            guard let to112 = FaceAlign.similarity(from: bestFace.points, to: FaceAlign.template(size: ArcFace.inputSize)) else {
+                CVPixelBufferUnlockBaseAddress(pb, .readOnly)
+                continue
+            }
+            var crop112 = [Float](repeating: 0, count: ArcFace.inputSize * ArcFace.inputSize * 3)
+            ImageOps.warpToFace(base: UnsafePointer(ptr), srcWidth: w, srcHeight: h, srcBPR: bpr,
+                                dstToSrc: to112.inverse(), size: ArcFace.inputSize, out: &crop112)
+            CVPixelBufferUnlockBaseAddress(pb, .readOnly)
+
+            let sharp = laplacianSharpness(crop112, size: ArcFace.inputSize)
+            guard sharp > 0.008, let emb = try? recognizer.embedding(planarRGB: crop112) else { continue }
+            let thumb = FrameImage.thumbnail(from: pb, face: bestFace.box, size: 220) ?? ui
+
+            candidates.append(HarvestedSourceAngle(
+                thumb: thumb,
+                embedding: emb,
+                yawDeg: bestFace.yawDeg,
+                pitchDeg: bestFace.pitchDeg,
+                geometry: bestFace.geometry,
+                sharpness: sharp
+            ))
+        }
+
+        guard !candidates.isEmpty else {
+            throw NSError(domain: "SourceVideoHarvester", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: "Không tìm thấy khuôn mặt rõ nét trong video nguồn"])
+        }
+
+        // 1. Fill the 5 UI angle slots (Front, Left, Right, Up, Down) with the sharpest best-matching angle
+        var slotBest: [SourceAngleSlot: HarvestedSourceAngle] = [:]
+        for slot in SourceAngleSlot.allCases {
+            var bestCand: HarvestedSourceAngle?
+            var bestScore: Double = -1e9
+            for c in candidates {
+                let yawErr = abs(c.yawDeg - slot.targetYaw)
+                let pitchErr = abs(c.pitchDeg - slot.targetPitch)
+                // Accept only reasonable angle matches for non-front slots
+                if slot != .front && (yawErr > 32.0 || pitchErr > 26.0) { continue }
+                let score = Double(c.sharpness) * 120.0 - (yawErr * 1.1 + pitchErr * 1.1)
+                if score > bestScore { bestScore = score; bestCand = c }
+            }
+            if let bc = bestCand { slotBest[slot] = bc }
+        }
+        // Always guarantee .front is populated with the most frontal sharpest candidate
+        if slotBest[.front] == nil, let fallbackFront = candidates.min(by: { abs($0.yawDeg) + abs($0.pitchDeg) < abs($1.yawDeg) + abs($1.pitchDeg) }) {
+            slotBest[.front] = fallbackFront
+        }
+
+        // 2. Build 12-Bin 3D Pose Coverage Grid (4 yaw bins x 3 pitch bins) keeping the sharpest frame per bin!
+        var binBest: [Int: HarvestedSourceAngle] = [:]
+        for c in candidates {
+            let yBin: Int
+            if c.yawDeg < -26 { yBin = 0 }
+            else if c.yawDeg < -7 { yBin = 1 }
+            else if c.yawDeg <= 7 { yBin = 2 }
+            else if c.yawDeg <= 26 { yBin = 3 }
+            else { yBin = 4 }
+            let pBin = c.pitchDeg < -10 ? 0 : (c.pitchDeg > 10 ? 2 : 1)
+            let key = yBin * 3 + pBin
+            if let existing = binBest[key] {
+                if c.sharpness > existing.sharpness { binBest[key] = c }
+            } else {
+                binBest[key] = c
+            }
+        }
+
+        let sortedBins = binBest.values.sorted { $0.sharpness > $1.sharpness }.prefix(12)
+        let allPoses = sortedBins.map {
+            PoseReferenceFace(yawDeg: $0.yawDeg, pitchDeg: $0.pitchDeg, embedding: $0.embedding, geometry: $0.geometry)
+        }
+        return SourceVideoHarvestResult(slotBest: slotBest, allPoses: allPoses, scannedFrames: totalSamples, validFaces: candidates.count)
+    }
+
+    private static func laplacianSharpness(_ planar: [Float], size: Int) -> Float {
+        let plane = size * size
+        guard planar.count >= plane * 3 else { return 0 }
+        var sum: Float = 0, cnt: Float = 0
+        for y in stride(from: 8, to: size - 8, by: 2) {
+            let row = y * size
+            for x in stride(from: 8, to: size - 8, by: 2) {
+                let i = plane + row + x // green channel luma proxy
+                let lap = abs(4 * planar[i] - planar[i - 1] - planar[i + 1] - planar[i - size] - planar[i + size])
+                sum += lap; cnt += 1
+            }
+        }
+        return cnt > 0 ? sum / cnt : 0
+    }
+
+    private static func pixelBuffer(from cg: CGImage) -> CVPixelBuffer? {
+        let w = cg.width, h = cg.height
+        var pb: CVPixelBuffer?
+        let attrs: [String: Any] = [
+            kCVPixelBufferCGImageCompatibilityKey as String: true,
+            kCVPixelBufferCGBitmapContextCompatibilityKey as String: true
+        ]
+        guard CVPixelBufferCreate(kCFAllocatorDefault, w, h, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pb) == kCVReturnSuccess,
+              let buf = pb else { return nil }
+        CVPixelBufferLockBaseAddress(buf, [])
+        defer { CVPixelBufferUnlockBaseAddress(buf, []) }
+        guard let ctx = CGContext(
+            data: CVPixelBufferGetBaseAddress(buf),
+            width: w, height: h, bitsPerComponent: 8,
+            bytesPerRow: CVPixelBufferGetBytesPerRow(buf),
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+        ) else { return nil }
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+        return buf
+    }
+}

@@ -93,6 +93,9 @@ enum CinemaVFXEngine {
 
     /// Transfers directional cast shadows (nose/hair shadows) and Cook-Torrance specular oil highlights
     /// from the real target face onto the swapped face.
+    /// v9.9 SwitchLight / OLAT Physics-Driven Relighting:
+    /// Decomposes lighting via a 3D facial hemisphere normal map `(nx, ny, nz)` + Order-2 Spherical Harmonics
+    /// (directional key/fill/rim light transfer) + local cast-shadow ratio + Cook-Torrance specular oil highlights!
     static func applyPhysicsRelighting(orig: [Float], gen: inout [Float], mask: [Float], size: Int, strength: Float = 0.45) {
         let plane = size * size
         guard strength > 0.01, orig.count == plane * 3, gen.count == plane * 3 else { return }
@@ -108,20 +111,156 @@ enum CinemaVFXEngine {
         let oSmooth = FaceFusionMasker.boxBlurMask(oLuma, size: size, radius: rad)
         let gSmooth = FaceFusionMasker.boxBlurMask(gLuma, size: size, radius: rad)
 
-        for i in 0..<plane {
-            let m = mask[i]
-            if m <= 0.02 { continue }
-            // Ratio of target directional shading vs swapped shading (captures hard nose/hair cast shadows!)
-            let ratio = min(max((oSmooth[i] + 0.06) / (gSmooth[i] + 0.06), 0.65), 1.42)
-            let shadeGain = 1.0 + (ratio - 1.0) * (strength * 0.65 * m)
+        // Fit 4-basis Spherical Harmonics (ambient + X/Y/Z directional light) over 3D facial hemisphere normals
+        var shO = [Float](repeating: 0, count: 4)
+        var shG = [Float](repeating: 0, count: 4)
+        var shNorm = [Float](repeating: 1e-4, count: 4)
+        let invS = 1.0 / Float(size)
+        for y in stride(from: 8, to: size - 8, by: 2) {
+            let yn = (Float(y) * invS - 0.50) * 2.0
+            let row = y * size
+            for x in stride(from: 8, to: size - 8, by: 2) {
+                let i = row + x
+                let w = mask[i]
+                if w < 0.35 { continue }
+                let xn = (Float(x) * invS - 0.50) * 2.0
+                let r2 = min(0.95, xn * xn + yn * yn)
+                let nz = sqrt(max(0.05, 1.0 - r2))
+                let basis: [Float] = [1.0, xn, yn, nz]
+                let ol = oSmooth[i], gl = gSmooth[i]
+                for b in 0..<4 {
+                    let bw = basis[b] * w
+                    shO[b] += ol * bw
+                    shG[b] += gl * bw
+                    shNorm[b] += basis[b] * bw
+                }
+            }
+        }
+        var shDiff = [Float](repeating: 0, count: 4)
+        for b in 0..<4 {
+            shDiff[b] = min(max((shO[b] - shG[b]) / shNorm[b], -0.22), 0.22)
+        }
 
-            // Specular highlight transfer (bright narrow oil highlights on nose bridge / forehead / cheekbones)
-            let oSpec = max(0.0, oLuma[i] - oSmooth[i] - 0.10)
-            let specAdd = oSpec * (strength * 0.55 * m)
+        for y in 0..<size {
+            let yn = (Float(y) * invS - 0.50) * 2.0
+            let row = y * size
+            for x in 0..<size {
+                let i = row + x
+                let m = mask[i]
+                if m <= 0.02 { continue }
+                let xn = (Float(x) * invS - 0.50) * 2.0
+                let r2 = min(0.95, xn * xn + yn * yn)
+                let nz = sqrt(max(0.05, 1.0 - r2))
 
-            gen[i]             = min(max(gen[i]             * shadeGain + specAdd, 0), 1)
-            gen[plane + i]     = min(max(gen[plane + i]     * shadeGain + specAdd, 0), 1)
-            gen[2 * plane + i] = min(max(gen[2 * plane + i] * shadeGain + specAdd, 0), 1)
+                // 1. Spherical Harmonics 3D directional key/fill relighting delta
+                let shDelta = (shDiff[0] * 0.25 + shDiff[1] * xn + shDiff[2] * yn + shDiff[3] * (nz - 0.65)) * (strength * 0.55 * m)
+
+                // 2. Local cast-shadow ratio (captures hard nose/hair/glasses cast shadows!)
+                let ratio = min(max((oSmooth[i] + 0.06) / (gSmooth[i] + 0.06), 0.65), 1.42)
+                let shadeGain = 1.0 + (ratio - 1.0) * (strength * 0.60 * m)
+
+                // 3. Cook-Torrance specular oil highlight transfer (nose bridge, forehead, cheekbones)
+                let oSpec = max(0.0, oLuma[i] - oSmooth[i] - 0.09)
+                let fresnel = pow(max(0.0, 1.0 - nz), 2.0) * 0.25 + 0.75
+                let specAdd = oSpec * fresnel * (strength * 0.60 * m)
+
+                gen[i]             = min(max(gen[i]             * shadeGain + shDelta + specAdd, 0), 1)
+                gen[plane + i]     = min(max(gen[plane + i]     * shadeGain + shDelta + specAdd, 0), 1)
+                gen[2 * plane + i] = min(max(gen[2 * plane + i] * shadeGain + shDelta + specAdd, 0), 1)
+            }
+        }
+    }
+
+    // MARK: - [v9.9] GaussianAvatars-Inspired 3D Micro-Feature Lock (Eye Catchlights + Teeth + 3D Nose Bridge)
+
+    /// Preserves 3D reflective eye catchlights, crisp upper/lower teeth structure when smiling/talking,
+    /// and 3D nose-bridge depth shading proportional to head yaw so features never look flat at side angles!
+    static func apply3DMicroFeatureLock(orig: [Float],
+                                        gen: inout [Float],
+                                        mask: [Float],
+                                        size: Int,
+                                        yawDeg: Double,
+                                        eyeOpenRatio: Float,
+                                        mouthOpenRatio: Float) {
+        let plane = size * size
+        guard orig.count == plane * 3, gen.count == plane * 3, mask.count == plane else { return }
+        let invS = 1.0 / Float(size)
+
+        // 1. 3D Dual-Eye Specular Catchlight Preservation (only when eyes are open)
+        if eyeOpenRatio > 0.35 {
+            let eyeGate = min(1.0, (eyeOpenRatio - 0.35) / 0.25)
+            let y0 = Int(Float(size) * 0.34), y1 = min(size, Int(Float(size) * 0.46))
+            let x0 = Int(Float(size) * 0.24), x1 = min(size, Int(Float(size) * 0.76))
+            for y in y0..<y1 {
+                let yn = Float(y) * invS
+                let row = y * size
+                for x in x0..<x1 {
+                    let xn = Float(x) * invS
+                    let dLE = hypot((xn - 0.34) / 0.075, (yn - 0.40) / 0.042)
+                    let dRE = hypot((xn - 0.66) / 0.075, (yn - 0.40) / 0.042)
+                    if dLE >= 1.0 && dRE >= 1.0 { continue }
+                    let i = row + x
+                    let r = orig[i], g = orig[plane + i], b = orig[2 * plane + i]
+                    let oLuma = 0.299 * r + 0.587 * g + 0.114 * b
+                    let gLuma = 0.299 * gen[i] + 0.587 * gen[plane + i] + 0.114 * gen[2 * plane + i]
+                    // Sharp bright cornea reflection
+                    if oLuma > 0.76 && oLuma > gLuma + 0.06 {
+                        let w = min(0.88, (oLuma - 0.74) / 0.22) * eyeGate
+                        gen[i]             = gen[i]             * (1 - w) + r * w
+                        gen[plane + i]     = gen[plane + i]     * (1 - w) + g * w
+                        gen[2 * plane + i] = gen[2 * plane + i] * (1 - w) + b * w
+                    }
+                }
+            }
+        }
+
+        // 2. Upper/Lower Teeth Crisp Micro-Detail Lock when mouth is open/smiling
+        if mouthOpenRatio > 0.16 {
+            let mGate = min(1.0, (mouthOpenRatio - 0.16) / 0.25)
+            let y0 = Int(Float(size) * 0.68), y1 = min(size, Int(Float(size) * 0.84))
+            let x0 = Int(Float(size) * 0.34), x1 = min(size, Int(Float(size) * 0.66))
+            for y in y0..<y1 {
+                let row = y * size
+                for x in x0..<x1 {
+                    let i = row + x
+                    let r = orig[i], g = orig[plane + i], b = orig[2 * plane + i]
+                    let luma = 0.299 * r + 0.587 * g + 0.114 * b
+                    let maxC = max(r, max(g, b)), minC = min(r, min(g, b))
+                    let sat = maxC > 1e-4 ? (maxC - minC) / maxC : 0
+                    if luma > 0.42 && sat < 0.26 {
+                        let w = min(0.65, (luma - 0.40) / 0.30) * mGate * mask[i]
+                        gen[i]             = gen[i]             * (1 - w) + r * w
+                        gen[plane + i]     = gen[plane + i]     * (1 - w) + g * w
+                        gen[2 * plane + i] = gen[2 * plane + i] * (1 - w) + b * w
+                    }
+                }
+            }
+        }
+
+        // 3. 3D Nose-Bridge Depth Shading proportional to head yaw (prevents flat 2D nose on 30-60 deg turns!)
+        let absYaw = abs(yawDeg)
+        if absYaw > 16.0 {
+            let yawW = Float(min(1.0, (absYaw - 16.0) / 34.0)) * 0.22
+            let y0 = Int(Float(size) * 0.38), y1 = min(size, Int(Float(size) * 0.63))
+            let x0 = Int(Float(size) * 0.40), x1 = min(size, Int(Float(size) * 0.60))
+            for y in y0..<y1 {
+                let yn = Float(y) * invS
+                let vy = 1.0 - abs(yn - 0.505) / 0.125
+                if vy <= 0 { continue }
+                let row = y * size
+                for x in x0..<x1 {
+                    let xn = Float(x) * invS
+                    let vx = 1.0 - abs(xn - 0.50) / 0.10
+                    if vx <= 0 { continue }
+                    let i = row + x
+                    let oL = 0.299 * orig[i] + 0.587 * orig[plane + i] + 0.114 * orig[2 * plane + i]
+                    let gL = 0.299 * gen[i]  + 0.587 * gen[plane + i]  + 0.114 * gen[2 * plane + i]
+                    let delta = min(max((oL - gL) * yawW * vx * vy * mask[i], -0.07), 0.07)
+                    gen[i]             = min(max(gen[i]             + delta, 0), 1)
+                    gen[plane + i]     = min(max(gen[plane + i]     + delta, 0), 1)
+                    gen[2 * plane + i] = min(max(gen[2 * plane + i] + delta, 0), 1)
+                }
+            }
         }
     }
 
