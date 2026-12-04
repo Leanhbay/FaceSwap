@@ -488,44 +488,60 @@ final class ExpressionRestorer {
             swapLuma[i] = 0.299 * swapped[i] + 0.587 * swapped[plane + i] + 0.114 * swapped[2 * plane + i]
         }
 
-        // Local 3x3 mean to isolate high-frequency expression creases (eyelids, brow furrows, smile lines, lip contours)
+        // v9.3: 4-Zone Anatomical Micro-Expression Transfer (brows/forehead, eyelids/crow's-feet,
+        // nasolabial smile folds, lip contours & chin dimple) using multi-scale 5x5 local luminance detail
+        let rad = max(2, size / 72)
+        let origBg = FaceFusionMasker.boxBlurMask(origLuma, size: size, radius: rad)
+        let swapBg = FaceFusionMasker.boxBlurMask(swapLuma, size: size, radius: rad)
+
         var out = swapped
         let invS = 1.0 / Float(size)
-        for y in 1..<(size - 1) {
+        for y in 2..<(size - 2) {
             let yn = Float(y) * invS
-            // Upper face: eyes/brows (0.26..0.52); Lower face: nasolabial/mouth/chin (0.55..0.86)
-            var regionW: Float = 0
-            if upperFace && yn >= 0.24 && yn <= 0.52 {
-                let d = abs(yn - 0.38) / 0.14
-                regionW = max(regionW, max(0, 1.0 - d * d))
-            }
-            if lowerFace && yn >= 0.55 && yn <= 0.86 {
-                let d = abs(yn - 0.70) / 0.155
-                regionW = max(regionW, max(0, 1.0 - d * d))
-            }
-            if regionW <= 0.001 { continue }
-
-            for x in 1..<(size - 1) {
+            let row = y * size
+            for x in 2..<(size - 2) {
                 let xn = Float(x) * invS
-                if xn < 0.20 || xn > 0.80 { continue }
-                let xw = max(0, 1.0 - pow(abs(xn - 0.5) / 0.30, 2))
-                let w = factor * regionW * xw
-                if w <= 0.001 { continue }
+                if xn < 0.16 || xn > 0.84 { continue }
 
-                let idx = y * size + x
-                let origMean = (origLuma[idx - size - 1] + origLuma[idx - size] + origLuma[idx - size + 1]
-                              + origLuma[idx - 1] + origLuma[idx] + origLuma[idx + 1]
-                              + origLuma[idx + size - 1] + origLuma[idx + size] + origLuma[idx + size + 1]) / 9.0
-                let swapMean = (swapLuma[idx - size - 1] + swapLuma[idx - size] + swapLuma[idx - size + 1]
-                              + swapLuma[idx - 1] + swapLuma[idx] + swapLuma[idx + 1]
-                              + swapLuma[idx + size - 1] + swapLuma[idx + size] + swapLuma[idx + size + 1]) / 9.0
+                var zoneW: Float = 0.0
+                if upperFace {
+                    // Zone 1: Eyebrows & glabella furrow (y: 0.24..0.35)
+                    let dBrowL = hypot((xn - 0.34) / 0.14, (yn - 0.30) / 0.065)
+                    let dBrowR = hypot((xn - 0.66) / 0.14, (yn - 0.30) / 0.065)
+                    let dGlab  = hypot((xn - 0.50) / 0.08, (yn - 0.31) / 0.055)
+                    // Zone 2: Eyelid creases & outer eye smile wrinkles (y: 0.35..0.47)
+                    let dEyeL  = hypot((xn - 0.34) / 0.13, (yn - 0.405) / 0.065)
+                    let dEyeR  = hypot((xn - 0.66) / 0.13, (yn - 0.405) / 0.065)
+                    let minU = min(min(dBrowL, dBrowR), min(dGlab, min(dEyeL, dEyeR)))
+                    if minU < 1.0 {
+                        let t = 1.0 - minU * minU
+                        zoneW = max(zoneW, t * t * 0.95)
+                    }
+                }
+                if lowerFace {
+                    // Zone 3: Nasolabial smile folds & cheek dimples (y: 0.52..0.72)
+                    let dNasoL = hypot((xn - 0.33) / 0.11, (yn - 0.62) / 0.11)
+                    let dNasoR = hypot((xn - 0.67) / 0.11, (yn - 0.62) / 0.11)
+                    // Zone 4: Lip contour, mouth corners & chin crease (y: 0.67..0.88)
+                    let dLip   = hypot((xn - 0.50) / 0.23, (yn - 0.76) / 0.115)
+                    let minL = min(min(dNasoL, dNasoR), dLip)
+                    if minL < 1.0 {
+                        let t = 1.0 - minL * minL
+                        zoneW = max(zoneW, t * t * 1.0)
+                    }
+                }
 
-                let origHF = origLuma[idx] - origMean
-                let swapHF = swapLuma[idx] - swapMean
-                let delta = (origHF - swapHF) * w
+                let w = factor * zoneW
+                if w <= 0.004 { continue }
 
-                out[idx] = max(0, min(1, out[idx] + delta))
-                out[plane + idx] = max(0, min(1, out[plane + idx] + delta))
+                let idx = row + x
+                let origHF = origLuma[idx] - origBg[idx]
+                let swapHF = swapLuma[idx] - swapBg[idx]
+                // Clamp micro-expression delta so lighting extremes never create halo/noise
+                let delta = min(max((origHF - swapHF) * w, -0.16), 0.16)
+
+                out[idx]             = max(0, min(1, out[idx]             + delta))
+                out[plane + idx]     = max(0, min(1, out[plane + idx]     + delta))
                 out[2 * plane + idx] = max(0, min(1, out[2 * plane + idx] + delta))
             }
         }

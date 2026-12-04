@@ -78,8 +78,9 @@ extension FaceDetector {
     /// (e.g., actor lying down, leaning sideways, or upside down), mapping all points back to upright coordinates!
     func detectWithAutoRotation(in pixelBuffer: CVPixelBuffer,
                                 tracked: Bool,
-                                allowRotation: Bool) throws -> [DetectedFace] {
-        let upright = tracked ? (try detectTracked(in: pixelBuffer)) : (try detect(in: pixelBuffer, deepSmallFaceScan: true))
+                                allowRotation: Bool,
+                                hintBoxes: [CGRect] = []) throws -> [DetectedFace] {
+        let upright = tracked ? (try detectTracked(in: pixelBuffer, hintBoxes: hintBoxes)) : (try detect(in: pixelBuffer, deepSmallFaceScan: true))
         if !upright.isEmpty || !allowRotation { return upright }
 
         let w = CVPixelBufferGetWidth(pixelBuffer)
@@ -130,11 +131,17 @@ extension FaceDetector {
                 let c0 = unrotate(CGPoint(x: b.minX * CGFloat(rw), y: (1 - b.maxY) * CGFloat(rh)))
                 let c1 = unrotate(CGPoint(x: b.maxX * CGFloat(rw), y: (1 - b.minY) * CGFloat(rh)))
                 let rect = CGRect(x: min(c0.x, c1.x), y: min(c0.y, c1.y), width: abs(c1.x - c0.x), height: abs(c1.y - c0.y))
+                let rotContour = (lm.faceContour?.normalizedPoints ?? []).map { unrotate(px($0)) }
+                let rotInnerMouth = (lm.innerLips?.normalizedPoints ?? []).map { unrotate(px($0)) }
+                let rotLeftEye = (lm.leftEye?.normalizedPoints ?? []).map { unrotate(px($0)) }
+                let rotRightEye = (lm.rightEye?.normalizedPoints ?? []).map { unrotate(px($0)) }
                 mapped.append(DetectedFace(
                     box: rect,
                     points: [eL, eR, nose, mL, mR],
-                    contourPoints: [],
-                    innerMouthPoints: [],
+                    contourPoints: rotContour,
+                    innerMouthPoints: rotInnerMouth,
+                    leftEyePoints: rotLeftEye,
+                    rightEyePoints: rotRightEye,
                     expression: .neutral,
                     geometry: .neutral,
                     score: obs.confidence,

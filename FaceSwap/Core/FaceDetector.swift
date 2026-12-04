@@ -77,12 +77,26 @@ final class FaceDetector {
         return faces.sorted { $0.area > $1.area }
     }
 
-    /// Detect on consecutive frames reusing the previous frame as a hint + automatic small-face ROI refinement.
-    func detectTracked(in pixelBuffer: CVPixelBuffer) throws -> [DetectedFace] {
+    /// Detect on consecutive frames reusing the previous frame as a hint + Kalman ROI rescue + small-face refinement.
+    func detectTracked(in pixelBuffer: CVPixelBuffer, hintBoxes: [CGRect] = []) throws -> [DetectedFace] {
         let w = CVPixelBufferGetWidth(pixelBuffer)
         let h = CVPixelBufferGetHeight(pixelBuffer)
         try sequenceHandler.perform([landmarksRequest], on: pixelBuffer, orientation: .up)
         var faces = Self.parse(landmarksRequest.results, width: w, height: h)
+
+        // v9.3: Immediate Kalman-ROI rescue for any tracked target missed on full-frame pass
+        if !hintBoxes.isEmpty {
+            let fullCI = CIImage(cvPixelBuffer: pixelBuffer)
+            let fullRect = CGRect(x: 0, y: 0, width: w, height: h)
+            for hb in hintBoxes {
+                let matched = faces.contains { Self.iou($0.box, hb) > 0.18 }
+                if !matched, let rescued = detectInMagnifiedROI(fullCI: fullCI, frameRect: fullRect, approxBox: hb) {
+                    if !faces.contains(where: { Self.iou($0.box, rescued.box) > 0.25 }) {
+                        faces.append(rescued)
+                    }
+                }
+            }
+        }
 
         // If full-frame missed small faces or detected small faces (<105px), run fast coarse-to-fine ROI rescue
         let needsRescue = faces.isEmpty || faces.contains(where: { min($0.box.width, $0.box.height) < 105 })
@@ -498,17 +512,29 @@ final class FaceDetector {
         let (e1, e2) = eyeL.x <= eyeR.x ? (eyeL, eyeR) : (eyeR, eyeL)
         let (m1, m2) = leftCorner.x <= rightCorner.x ? (leftCorner, rightCorner) : (rightCorner, leftCorner)
 
-        // Small-face-friendly sanity guard (works cleanly down to 16px distant faces!)
+        // v9.3: Rotation-invariant sanity guard (projects nose & mouth onto face's local downward normal
+        // perpendicular to eye axis, so 35-85 deg tilted heads NEVER drop out and cause flicker!)
         let eyeDist = hypot(e2.x - e1.x, e2.y - e1.y)
         let mouthDist = hypot(m2.x - m1.x, m2.y - m1.y)
+        let eyeMidX = (e1.x + e2.x) * 0.5
         let eyeMidY = (e1.y + e2.y) * 0.5
+        let mouthMidX = (m1.x + m2.x) * 0.5
         let mouthMidY = (m1.y + m2.y) * 0.5
         let boxW = b.width * CGFloat(width)
-        guard eyeDist >= max(3.5, boxW * 0.12),
-              mouthDist >= max(2.5, eyeDist * 0.22),
-              mouthMidY > eyeMidY + eyeDist * 0.25,
-              nose.y > eyeMidY - eyeDist * 0.18,
-              nose.y < mouthMidY + eyeDist * 0.18 else {
+        guard eyeDist >= max(3.5, boxW * 0.11),
+              mouthDist >= max(2.0, eyeDist * 0.18) else {
+            return nil
+        }
+        // Unit eye-right vector (ux, uy) and downward normal (-uy, ux) in top-left pixel coords
+        let ux = (e2.x - e1.x) / eyeDist
+        let uy = (e2.y - e1.y) / eyeDist
+        let downX = -uy
+        let downY = ux
+        let mouthProj = (mouthMidX - eyeMidX) * downX + (mouthMidY - eyeMidY) * downY
+        let noseProj = (nose.x - eyeMidX) * downX + (nose.y - eyeMidY) * downY
+        guard mouthProj > eyeDist * 0.22,
+              noseProj > -eyeDist * 0.22,
+              noseProj < mouthProj + eyeDist * 0.22 else {
             return nil
         }
 

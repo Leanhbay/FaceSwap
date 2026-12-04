@@ -430,43 +430,58 @@ enum CinemaVFXEngine {
         let rad = max(2, size / 85)
         let localBg = FaceFusionMasker.boxBlurMask(oLuma, size: size, radius: rad)
 
+        // v9.3: Strictly exclude eyebrows (y < 0.295) & inner eye zones, and require genuine
+        // eyewear-bridge/rim ridge evidence before attenuating mask so faces WITHOUT glasses NEVER flicker!
         var wireMask = [Float](repeating: 0.0, count: plane)
         let invS = 1.0 / Float(size)
-        let y0 = Int(Float(size) * 0.20), y1 = min(size - 1, Int(Float(size) * 0.62))
-        let x0 = Int(Float(size) * 0.06), x1 = min(size - 1, Int(Float(size) * 0.94))
+        let y0 = Int(Float(size) * 0.295), y1 = min(size - 1, Int(Float(size) * 0.575))
+        let x0 = Int(Float(size) * 0.08), x1 = min(size - 1, Int(Float(size) * 0.92))
+
+        var bridgeRimHits = 0
+        var bridgeRimTotal = 0
 
         for y in y0..<y1 {
             let yn = Float(y) * invS
             let row = y * size
             for x in x0..<x1 {
                 let xn = Float(x) * invS
-                // Exclude inner iris/eyelash zones so we don't punch holes in actual eyelashes
-                let dLE = hypot((xn - 0.34) / 0.085, (yn - 0.40) / 0.048)
-                let dRE = hypot((xn - 0.66) / 0.085, (yn - 0.40) / 0.048)
+                // Exclude inner eye/eyelash ellipses so eyelashes & eyelids stay 100% crisp
+                let dLE = hypot((xn - 0.34) / 0.092, (yn - 0.40) / 0.052)
+                let dRE = hypot((xn - 0.66) / 0.092, (yn - 0.40) / 0.052)
                 if dLE < 1.0 || dRE < 1.0 { continue }
 
                 let i = row + x
                 let ridge = abs(oLuma[i] - localBg[i])
                 let diffOG = (abs(orig[i] - gen[i]) + abs(orig[plane + i] - gen[plane + i]) + abs(orig[2 * plane + i] - gen[2 * plane + i])) / 3.0
 
-                // A thin glasses wire has a sharp local ridge (> 0.055) AND differs from the swapped skin (> 0.05)
-                if ridge > 0.055 && diffOG > 0.050 {
-                    let rW = min(1.0, (ridge - 0.050) / 0.075)
-                    let dW = min(1.0, (diffOG - 0.045) / 0.090)
+                // Check nose-bridge + lower-rim ring zone for real glasses frame evidence
+                let inBridgeOrRim = (xn > 0.43 && xn < 0.57 && yn > 0.34 && yn < 0.47) ||
+                                    (yn > 0.46 && yn < 0.56 && ((xn > 0.16 && xn < 0.46) || (xn > 0.54 && xn < 0.84)))
+                if inBridgeOrRim {
+                    bridgeRimTotal += 1
+                    if ridge > 0.068 && diffOG > 0.060 { bridgeRimHits += 1 }
+                }
+
+                if ridge > 0.068 && diffOG > 0.060 {
+                    let rW = min(1.0, (ridge - 0.062) / 0.085)
+                    let dW = min(1.0, (diffOG - 0.055) / 0.095)
                     wireMask[i] = min(1.0, rW * 0.65 + dW * 0.55)
                 }
             }
         }
 
-        // Light 1px dilation + smooth so thin 2px metal wires stay continuous across frames
+        // Only apply eyewear lock when actual glasses rim/bridge evidence exceeds 1.8% of the rim zone
+        let evidenceRatio = Float(bridgeRimHits) / Float(max(1, bridgeRimTotal))
+        guard evidenceRatio >= 0.018 else { return }
+
         let smoothWire = FaceFusionMasker.boxBlurMask(wireMask, size: size, radius: 1)
         for y in y0..<y1 {
             let row = y * size
             for x in x0..<x1 {
                 let i = row + x
-                let w = min(1.0, smoothWire[i] * 1.45)
-                if w > 0.05 {
-                    mask[i] *= (1.0 - w * 0.92)
+                let w = min(1.0, smoothWire[i] * 1.35)
+                if w > 0.06 {
+                    mask[i] *= (1.0 - w * 0.90)
                 }
             }
         }

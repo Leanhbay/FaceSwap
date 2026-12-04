@@ -883,13 +883,25 @@ enum ImageOps {
             }
         }
 
-        let invA = 1.0 - alpha
+        // v9.3: Unified Optical-Flow + Per-Part Adaptive Alpha (single pass, ZERO double-lag!):
+        // Eyes & mouth use high alpha (0.90) for instant crisp blinks/lip-sync; static skin uses `alpha` (0.68) for silky anti-flicker.
         let gScale = Float(grid - 1) / Float(max(size - 1, 1))
+        let invS = 1.0 / Float(size)
         for y in 0..<size {
             let gy = min(grid - 1, Int(Float(y) * gScale))
+            let yn = Float(y) * invS
             let row = y * size
             for x in 0..<size {
                 let gx = min(grid - 1, Int(Float(x) * gScale))
+                let xn = Float(x) * invS
+                let dLE = hypot((xn - 0.34) / 0.11, (yn - 0.40) / 0.07)
+                let dRE = hypot((xn - 0.66) / 0.11, (yn - 0.40) / 0.07)
+                let dMO = hypot((xn - 0.50) / 0.22, (yn - 0.76) / 0.14)
+                let minD = min(min(dLE, dRE), dMO)
+                let skinFactor = min(1.0, max(0.0, (minD - 0.72) / 0.52))
+                let localAlpha = 0.90 - (0.90 - min(alpha, 0.72)) * skinFactor
+                let invA = 1.0 - localAlpha
+
                 let gi = gy * grid + gx
                 let sx = min(max(x - Int(flowX[gi].rounded()), 0), size - 1)
                 let sy = min(max(y - Int(flowY[gi].rounded()), 0), size - 1)

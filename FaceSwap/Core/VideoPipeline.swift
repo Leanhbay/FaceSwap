@@ -75,7 +75,7 @@ struct SwapOptions {
     var sceneMarkers: [SceneMarker] = [] // [18] Per-scene keyframe markers
     var faceEditor = FaceEditorParams()  // [20] Manual LivePortrait Face Editor controls
     var faceDebugger: Bool = false       // FaceFusion Face Debugger overlay (boxes + landmarks)
-    var expressionRestorer: Bool = false // FaceFusion LivePortrait expression restorer
+    var expressionRestorer: Bool = true  // LivePortrait / 4-Zone Micro-Expression Restorer (ON by default!)
     var expressionFactor: Float = 0.80   // FaceFusion default 80%
     var expressionUpperFace: Bool = true // Restore eyes & brows
     var expressionLowerFace: Bool = true // Restore mouth & chin
@@ -126,10 +126,36 @@ final class TargetTracker {
         lastEyeDist = targets.map { _ -> CGFloat? in nil }
         kalmanBoxes = targets.map { _ in KalmanBox2D() }
         // Tighter One-Euro cutoff eliminates micro-jitter while keeping fast head turns responsive
-        euroFilters = targets.map { _ in FSOneEuroFilterBridge(pointCount: 5, minCutoff: 0.85, beta: 0.012) }
+        euroFilters = targets.map { _ in FSOneEuroFilterBridge(pointCount: 5, minCutoff: 1.15, beta: 0.035) }
         misses = targets.map { _ in 0 }
         embeddings = targets.map { $0.embedding }
         seedNormBoxes = targets.map { $0.normalizedBox }
+    }
+
+    /// True when at least one tracked target can safely coast across a 1-10 frame detection drop.
+    var hasCoastableTargets: Bool {
+        for t in 0..<boxes.count {
+            if misses[t] < 10, lastFaces[t] != nil, lastSmoothPoints[t] != nil { return true }
+        }
+        return false
+    }
+
+    /// Predicted Kalman bounding boxes for active targets (used as ROI rescue hints in FaceDetector).
+    var predictedBoxes: [CGRect] {
+        boxes.compactMap { $0 }
+    }
+
+    /// Resets all temporal tracker states cleanly on a detected scene cut.
+    func resetAll() {
+        for t in 0..<boxes.count {
+            boxes[t] = nil
+            lastFaces[t] = nil
+            lastSmoothPoints[t] = nil
+            lastEyeDist[t] = nil
+            misses[t] = 0
+            kalmanBoxes[t].reset()
+            euroFilters[t].reset()
+        }
     }
 
     func update(faces: [DetectedFace],
@@ -138,16 +164,11 @@ final class TargetTracker {
                 frameHeight: Int,
                 framePtr: UnsafePointer<UInt8>,
                 bpr: Int,
-                recognizer: ArcFace?) -> [(targetIndex: Int, face: DetectedFace, smoothPoints: [CGPoint])] {
-        guard !faces.isEmpty else {
-            for t in 0..<boxes.count {
-                misses[t] += 1
-                if misses[t] > 14 { boxes[t] = nil; euroFilters[t].reset() }
-            }
-            return []
-        }
+                recognizer: ArcFace?) -> [(targetIndex: Int, face: DetectedFace, smoothPoints: [CGPoint], coastFade: Double)] {
+        // v9.3 CRITICAL FIX: Never return [] early when `faces.isEmpty`!
+        // Always run the per-target loop so Kalman-predicted coasting bridges single/multi-frame drops seamlessly!
 
-        var result: [(targetIndex: Int, face: DetectedFace, smoothPoints: [CGPoint])] = []
+        var result: [(targetIndex: Int, face: DetectedFace, smoothPoints: [CGPoint], coastFade: Double)] = []
         var used = Set<Int>()
         var faceEmbeddings: [Int: [Float]] = [:]
 
@@ -190,7 +211,8 @@ final class TargetTracker {
             }
 
             if best < 0, !embeddings[t].isEmpty {
-                var bestCos: Float = 0.20
+                let minCos: Float = (boxes.count == 1 && faces.count == 1) ? 0.12 : 0.18
+                var bestCos: Float = minCos
                 for i in 0..<faces.count where !used.contains(i) {
                     if let emb = embeddingForFace(i) {
                         let sim = MLUtil.cosine(embeddings[t], emb)
@@ -198,13 +220,23 @@ final class TargetTracker {
                     }
                 }
             }
+            // Single-subject video continuity guard: if there is 1 target & 1 detected face near last box, keep lock
+            if best < 0, boxes.count == 1, faces.count == 1, !used.contains(0), let known = boxes[t] {
+                let dist = hypot(faces[0].center.x - known.midX, faces[0].center.y - known.midY)
+                if dist < max(known.width, known.height) * 2.5 {
+                    best = 0
+                }
+            }
 
             if best >= 0 {
                 used.insert(best)
                 let f = faces[best]
-                if let prevBox = boxes[t], TargetTracker.iou(prevBox, f.box) < 0.10 {
-                    euroFilters[t].reset()
-                    lastEyeDist[t] = nil
+                if let prevBox = boxes[t] {
+                    let jumpDist = hypot(f.center.x - prevBox.midX, f.center.y - prevBox.midY)
+                    if jumpDist > max(prevBox.width, prevBox.height) * 2.2 {
+                        euroFilters[t].reset()
+                        lastEyeDist[t] = nil
+                    }
                 }
                 let nsPts = f.points.map { NSValue(cgPoint: $0) }
                 var filtered = euroFilters[t].filterPoints(nsPts, dt: max(dt, 1.0 / 60.0)).map { $0.cgPointValue }
@@ -240,14 +272,38 @@ final class TargetTracker {
                 lastFaces[t] = f
                 lastSmoothPoints[t] = filtered
                 misses[t] = 0
-                result.append((targetIndex: t, face: f, smoothPoints: filtered))
+                result.append((targetIndex: t, face: f, smoothPoints: filtered, coastFade: 1.0))
             } else {
                 misses[t] += 1
-                // 3-frame coasting prevents single-frame face dropout flashing ("giật lag") during fast motion
+                // v9.3: Kalman-Predicted Velocity Coasting (up to 10 frames) eliminates all on/off face flashing!
                 if misses[t] <= 10, let lf = lastFaces[t], let lp = lastSmoothPoints[t] {
-                    result.append((targetIndex: t, face: lf, smoothPoints: lp))
+                    let prevBox = boxes[t] ?? lf.box
+                    let predBox = kalmanBoxes[t].predict() ?? prevBox
+                    let dx = predBox.midX - prevBox.midX
+                    let dy = predBox.midY - prevBox.midY
+                    let shiftPt: (CGPoint) -> CGPoint = { CGPoint(x: $0.x + dx, y: $0.y + dy) }
+                    let shiftedPts = lp.map(shiftPt)
+                    let shiftedFace = DetectedFace(
+                        box: predBox,
+                        points: lf.points.map(shiftPt),
+                        contourPoints: lf.contourPoints.map(shiftPt),
+                        innerMouthPoints: lf.innerMouthPoints.map(shiftPt),
+                        leftEyePoints: lf.leftEyePoints.map(shiftPt),
+                        rightEyePoints: lf.rightEyePoints.map(shiftPt),
+                        expression: lf.expression,
+                        geometry: lf.geometry,
+                        score: lf.score,
+                        yawDeg: lf.yawDeg,
+                        pitchDeg: lf.pitchDeg
+                    )
+                    boxes[t] = predBox
+                    lastFaces[t] = shiftedFace
+                    lastSmoothPoints[t] = shiftedPts
+                    let fade = misses[t] <= 6 ? 1.0 : max(0.35, 1.0 - Double(misses[t] - 6) * 0.16)
+                    result.append((targetIndex: t, face: shiftedFace, smoothPoints: shiftedPts, coastFade: fade))
                 } else if misses[t] > 14 {
                     boxes[t] = nil; lastFaces[t] = nil; lastSmoothPoints[t] = nil; lastEyeDist[t] = nil
+                    kalmanBoxes[t].reset()
                     euroFilters[t].reset()
                 }
             }
@@ -457,14 +513,16 @@ final class VideoPipeline {
                 let scaled = shifted.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
                 ciContext.render(scaled, to: dst, bounds: bounds, colorSpace: CGColorSpaceCreateDeviceRGB())
 
-                let faces = (try? detector.detectTracked(in: dst)) ?? []
-                if !faces.isEmpty {
+                let faces = (try? detector.detectWithAutoRotation(
+                    in: dst, tracked: true, allowRotation: options.autoRotation, hintBoxes: tracker.predictedBoxes
+                )) ?? []
+                if !faces.isEmpty || tracker.hasCoastableTargets {
                     CVPixelBufferLockBaseAddress(dst, [])
                     if let base = CVPixelBufferGetBaseAddress(dst) {
                         let bpr = CVPixelBufferGetBytesPerRow(dst)
                         let ptr = base.bindMemory(to: UInt8.self, capacity: bpr * outH)
 
-                        // v9.2: Scene-Cut Auto-Reset (16x16 luma MAD > 0.22 resets all temporal caches cleanly)
+                        // v9.3: Scene-Cut Auto-Reset (16x16 luma MAD > 0.22 resets tracker + all temporal caches cleanly)
                         var curLuma = [Float]()
                         curLuma.reserveCapacity(256)
                         let stepX = max(1, outW / 16)
@@ -482,6 +540,7 @@ final class VideoPipeline {
                             var mad: Float = 0
                             for i in 0..<curLuma.count { mad += abs(curLuma[i] - prevFrameLumaSample[i]) }
                             if (mad / Float(curLuma.count)) > 0.22 {
+                                tracker.resetAll()
                                 prevFaceCache.removeAll()
                                 prevOrigCache.removeAll()
                                 prevMaskCache.removeAll()
@@ -516,7 +575,7 @@ final class VideoPipeline {
                                 let eyeDist5 = m.smoothPoints.count >= 5 ? hypot(m.smoothPoints[1].x - m.smoothPoints[0].x, m.smoothPoints[1].y - m.smoothPoints[0].y) : 1.0
                                 let mouthMidY5 = m.smoothPoints.count >= 5 ? (m.smoothPoints[3].y + m.smoothPoints[4].y) * 0.5 : 0.0
                                 let noseToMouth5 = m.smoothPoints.count >= 5 ? max(0.0, mouthMidY5 - m.smoothPoints[2].y) : 0.0
-                                let mouthOpenRatio5 = Float(max(0.0, min(1.0, (noseToMouth5 / max(1.0, eyeDist5) - 0.52) * 3.0)))
+                                let mouthOpenRatio5 = max(m.face.expression.mouthOpenRatio, Float(max(0.0, min(1.0, (noseToMouth5 / max(1.0, eyeDist5) - 0.52) * 3.0))))
 
                                 if options.detailBoost2x {
                                     // Exact LiveFaceCam 2x Pixel Boost (512x512 interleaved 4-tile weave!)
@@ -650,7 +709,7 @@ final class VideoPipeline {
                                         let effBright = activeMarker?.brightness ?? options.faceBrightness
                                         let effWarmth = activeMarker?.warmth ?? options.faceWarmth
                                         let effEyesBlend = activeMarker?.restoreEyesBlend ?? options.restoreEyesBlend
-                                        var effBlendStr = activeMarker?.blendStrength ?? options.blendStrength
+                                        var effBlendStr = (activeMarker?.blendStrength ?? options.blendStrength) * m.coastFade
 
                                         // [14] Closed-Loop Identity Anchor check on keyframes / extreme angles
                                         if options.identityAnchor && (frameIndex % 15 == 0 || abs(m.face.yawDeg) > 35.0),
@@ -709,12 +768,21 @@ final class VideoPipeline {
                                         if options.glassesReflection || options.differencingMask {
                                             CinemaVFXEngine.applyThinEyewearEdgeLock(orig: activeOrig, gen: face, mask: &activeMask, size: outSize)
                                         }
-                                        // v9.2: Temporal Mask EMA (eliminates frame-by-frame mask flicker on glasses/bangs)
+                                        // v9.3: Temporal Mask EMA + Anti-Collapse Guard (prevents sudden mask dropout flashing!)
                                         if options.temporalSmooth, let prevM = prevMaskCache[m.targetIndex], prevM.count == activeMask.count {
-                                            for i in 0..<activeMask.count {
-                                                let cur = activeMask[i]
-                                                let ema = 0.65 * cur + 0.35 * prevM[i]
-                                                activeMask[i] = cur < 0.25 ? min(cur, ema) : ema
+                                            let curVis = activeMask.reduce(Float(0), +) / Float(max(1, activeMask.count))
+                                            let prevVis = prevM.reduce(Float(0), +) / Float(max(1, prevM.count))
+                                            if prevVis > 0.14 && curVis < prevVis * 0.45 {
+                                                // Sudden single-frame mask collapse (e.g., BiSeNet/XSeg glitch): cushion with prevM
+                                                for i in 0..<activeMask.count {
+                                                    activeMask[i] = 0.30 * activeMask[i] + 0.70 * prevM[i]
+                                                }
+                                            } else {
+                                                for i in 0..<activeMask.count {
+                                                    let cur = activeMask[i]
+                                                    let ema = 0.65 * cur + 0.35 * prevM[i]
+                                                    activeMask[i] = cur < 0.25 ? min(cur, ema) : ema
+                                                }
                                             }
                                         }
                                         prevMaskCache[m.targetIndex] = activeMask
@@ -734,8 +802,8 @@ final class VideoPipeline {
                                         }
                                         if options.temporalSmooth, let prev = prevFaceCache[m.targetIndex], prev.count == face.count {
                                             if options.opticalFlowSmooth, let prevO = prevOrigCache[m.targetIndex], prevO.count == activeOrig.count {
-                                                ImageOps.opticalFlowTemporalStabilize(current: &face, previous: prev, currOrig: activeOrig, prevOrig: prevO, size: outSize, alpha: 0.72)
-                                                ImageOps.perPartTemporalStabilize(current: &face, previous: prev, size: outSize)
+                                                // v9.3: Single unified Optical-Flow + Per-Part Adaptive Alpha pass (zero double-lag!)
+                                                ImageOps.opticalFlowTemporalStabilize(current: &face, previous: prev, currOrig: activeOrig, prevOrig: prevO, size: outSize, alpha: 0.68)
                                             } else {
                                                 ImageOps.perPartTemporalStabilize(current: &face, previous: prev, size: outSize)
                                             }
