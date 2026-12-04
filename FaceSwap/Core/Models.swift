@@ -449,3 +449,99 @@ final class FaceEnhancer {
         return (enhanced, dstSize)
     }
 }
+
+
+/// [13] CodeFormer (NeurIPS 2022) Transformer Codebook Face Restorer with controllable Fidelity Weight `w` (0...1).
+/// Ideal for dark, blurry, or heavily compressed video; automatically switches to `.cpuOnly` in background!
+final class CodeFormerRestorer {
+    private let model: MLModel
+    private let modelURL: URL
+    private var cpuModel: MLModel?
+    private let imageInName: String
+    private let weightInName: String?
+    private let outputName: String
+    private var imageArray: MLMultiArray
+    private var weightArray: MLMultiArray?
+
+    init(url: URL) throws {
+        self.modelURL = url
+        let cfg = MLModelConfiguration()
+        cfg.computeUnits = .cpuAndGPU
+        self.model = try MLModel(contentsOf: url, configuration: cfg)
+
+        var imgN: String?
+        var wN: String?
+        for (name, desc) in model.modelDescription.inputDescriptionsByName {
+            let s = desc.multiArrayConstraint?.shape.map { $0.intValue } ?? []
+            if s.count == 4 { imgN = name }
+            else { wN = name }
+        }
+        guard let iName = imgN,
+              let oName = model.modelDescription.outputDescriptionsByName.keys.sorted().first else {
+            throw ModelError.badIO("codeformer")
+        }
+        self.imageInName = iName
+        self.weightInName = wN
+        self.outputName = oName
+        self.imageArray = try MLUtil.makeInput(shape: [1, 3, 512, 512])
+        if wN != nil {
+            self.weightArray = try? MLUtil.makeInput(shape: [1])
+        }
+    }
+
+    func restore(face: [Float], srcSize: Int, fidelity: Float = 0.65, blend: Float = 0.70) throws -> (pixels: [Float], size: Int) {
+        let dstSize = 512
+        var up = face
+        if srcSize != dstSize {
+            ImageOps.upscaleBicubic(src: face, fromSize: srcSize, toSize: dstSize, out: &up)
+        }
+        guard blend > 0.02 else { return (up, dstSize) }
+
+        let n = dstSize * dstSize * 3
+        var norm = [Float](repeating: 0, count: n)
+        for i in 0..<n { norm[i] = up[i] * 2.0 - 1.0 }
+        MLUtil.fill(imageArray, with: norm)
+
+        var dict: [String: MLFeatureValue] = [imageInName: MLFeatureValue(multiArray: imageArray)]
+        if let wN = weightInName, let wArr = weightArray {
+            MLUtil.fill(wArr, with: [min(max(fidelity, 0), 1)])
+            dict[wN] = MLFeatureValue(multiArray: wArr)
+        }
+        let provider = try MLDictionaryFeatureProvider(dictionary: dict)
+        let activeModel: MLModel
+        if BackgroundRenderManager.shared.isInBackground {
+            if cpuModel == nil {
+                let c = MLModelConfiguration(); c.computeUnits = .cpuOnly
+                cpuModel = try? MLModel(contentsOf: modelURL, configuration: c)
+            }
+            activeModel = cpuModel ?? model
+        } else {
+            activeModel = model
+        }
+
+        let res = try activeModel.prediction(from: provider)
+        guard let arr = res.featureValue(for: outputName)?.multiArrayValue else { return (up, dstSize) }
+        var out = MLUtil.readFloats(arr)
+        guard out.count >= n else { return (up, dstSize) }
+
+        let w = min(max(blend, 0), 1)
+        var nonFinite = 0, sumE: Float = 0, sumU: Float = 0
+        for i in 0..<n {
+            sumU += up[i]
+            let r = out[i]
+            if r.isFinite {
+                let e = min(max(r * 0.5 + 0.5, 0), 1)
+                sumE += e
+                out[i] = up[i] * (1 - w) + e * w
+            } else {
+                nonFinite += 1
+                sumE += up[i]
+                out[i] = up[i]
+            }
+        }
+        if nonFinite > (n / 12) || ((sumE / Float(n)) < 0.03 && (sumU / Float(n)) > 0.08) {
+            return (up, dstSize)
+        }
+        return (out, dstSize)
+    }
+}

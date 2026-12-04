@@ -17,7 +17,7 @@ final class PhotoSwapPipeline {
             throw ModelError.badIO("target photo")
         }
         let buffer = try FaceScanner.pixelBuffer(from: cg)
-        let faces = try detector.detect(in: buffer, deepSmallFaceScan: true)
+        let faces = try detector.detectWithAutoRotation(in: buffer, tracked: false, allowRotation: options.autoRotation)
         guard !faces.isEmpty else { throw ModelError.badIO("no face in target photo") }
 
         let hyperSwapper: HyperSwapper? = FaceModels.hyperSwapper.flatMap { try? HyperSwapper(url: $0) }
@@ -28,7 +28,7 @@ final class PhotoSwapPipeline {
 
         let enhancer: FaceEnhancer? = (options.enhancerBlend > 0.05 && FaceModels.enhancer != nil)
             ? (try? FaceEnhancer(url: FaceModels.enhancer!)) : nil
-        let expressionRestorer: ExpressionRestorer? = options.expressionRestorer ? ExpressionRestorer() : nil
+        let expressionRestorer: ExpressionRestorer? = (options.expressionRestorer || options.faceEditor.isActive) ? ExpressionRestorer() : nil
         let masker = FaceFusionMasker()
 
         let w = cg.width, h = cg.height
@@ -88,9 +88,33 @@ final class PhotoSwapPipeline {
                                                     toFace: to256, size: 256,
                                                     blend: options.restoreEyesBlend)
                     }
+                    if options.mklColorTransfer && options.colorMatch {
+                        CinemaVFXEngine.applyMKLColorTransfer(orig: orig256, gen: &faceOut, mask: mask, size: 256, blend: 0.55)
+                    }
+                    if options.physicsRelighting {
+                        CinemaVFXEngine.applyPhysicsRelighting(orig: orig256, gen: &faceOut, mask: mask, size: 256, strength: 0.42)
+                    }
+                    CinemaVFXEngine.applyPerPartAndMakeup(orig: orig256, gen: &faceOut, size: 256,
+                                                          lipSaturationBoost: options.lipSaturationBoost,
+                                                          makeupTransfer: options.makeupTransfer)
+                    if options.gazeAlignment {
+                        CinemaVFXEngine.applyGazeAlignment(orig: orig256, gen: &faceOut, size: 256, strength: 0.55)
+                    }
+                    if options.glassesReflection {
+                        CinemaVFXEngine.preserveGlassesReflection(orig: orig256, gen: &faceOut, size: 256)
+                    }
                     if options.preserveInnerMouth {
                         let mouthMask = options.bisenetRegion ? masker.createInnerMouthMask(origPlanarRGB: orig256, size: 256) : nil
                         ImageOps.restoreNaturalMouthInterior(orig: orig256, gen: &faceOut, innerMouthMask: mouthMask, size: 256)
+                    }
+                    if options.differencingMask {
+                        CinemaVFXEngine.applyDifferencingMask(orig: orig256, gen: faceOut, mask: &mask, size: 256, threshold: 0.42)
+                    }
+                    if options.defocusMatch {
+                        CinemaVFXEngine.applyDefocusMatch(orig: orig256, gen: &faceOut, mask: mask, size: 256)
+                    }
+                    if options.spectralReGrain {
+                        CinemaVFXEngine.applySpectralReGrain(orig: orig256, gen: &faceOut, mask: mask, size: 256, frameSeed: idx + 1, strength: 0.50)
                     }
                     if options.laplacianBlend {
                         ImageOps.laplacianPasteBack(frame: ptr, width: w, height: h, bpr: bpr,

@@ -18,6 +18,20 @@ import CoreML
 /// If Core ML LivePortrait models are not bundled on device, gracefully falls back to a
 /// high-frequency luminance micro-expression transfer (eyes/brows/mouth contrast preservation)
 /// so the toggle always works cleanly without crashing.
+/// [20] Manual LivePortrait Face Editor controls (Smile, Eye Open, Lip Open, Head Yaw/Pitch offsets).
+struct FaceEditorParams: Equatable {
+    var enabled: Bool = false
+    var smile: Float = 0.0        // -0.5 .. +1.0
+    var eyeOpen: Float = 0.0      // -0.5 .. +0.5
+    var lipOpen: Float = 0.0      // -0.3 .. +0.8
+    var headYawDeg: Float = 0.0   // -15 .. +15
+    var headPitchDeg: Float = 0.0 // -12 .. +12
+
+    var isActive: Bool {
+        enabled && (abs(smile) > 0.02 || abs(eyeOpen) > 0.02 || abs(lipOpen) > 0.02 || abs(headYawDeg) > 0.5 || abs(headPitchDeg) > 0.5)
+    }
+}
+
 final class ExpressionRestorer {
     private let featureModel: MLModel?
     private let motionModel: MLModel?
@@ -168,9 +182,10 @@ final class ExpressionRestorer {
                  size: Int,
                  factor: Float,
                  upperFace: Bool = true,
-                 lowerFace: Bool = true) -> [Float] {
+                 lowerFace: Bool = true,
+                 editor: FaceEditorParams = FaceEditorParams()) -> [Float] {
         let clampedFactor = max(0, min(1, factor))
-        guard clampedFactor > 0.01, upperFace || lowerFace else { return swappedPlanarRGB }
+        guard (clampedFactor > 0.01 && (upperFace || lowerFace)) || editor.isActive else { return swappedPlanarRGB }
 
         if isNeuralReady,
            let neural = runLivePortrait(origPlanarRGB: origPlanarRGB,
@@ -178,7 +193,8 @@ final class ExpressionRestorer {
                                         size: size,
                                         factor: clampedFactor,
                                         upperFace: upperFace,
-                                        lowerFace: lowerFace) {
+                                        lowerFace: lowerFace,
+                                        editor: editor) {
             return neural
         }
 
@@ -208,7 +224,8 @@ final class ExpressionRestorer {
                                  size: Int,
                                  factor: Float,
                                  upperFace: Bool,
-                                 lowerFace: Bool) -> [Float]? {
+                                 lowerFace: Bool,
+                                 editor: FaceEditorParams) -> [Float]? {
         guard let fMod = featureModel,
               let mMod = motionModel,
               let gMod = generatorModel,
@@ -259,7 +276,19 @@ final class ExpressionRestorer {
         }
 
         // 4. Compute 3D motion points: scale * (motion_points @ R^T + expr) + translation
-        let rot = Self.createRotation(pitchDeg: tempMotion.pitch, yawDeg: tempMotion.yaw, rollDeg: tempMotion.roll)
+        // [20] Apply manual LivePortrait Face Editor deltas (smile, eyeOpen, lipOpen, headYaw, headPitch)
+        if editor.isActive {
+            // Smile lifts mouth corners (pts 19, 20 y-axis); lipOpen widens jaw (pt 19/14); eyeOpen lifts upper eyelids (pts 11, 15)
+            blendedExpr[19 * 3 + 1] = max(Self.expressionMin[19][1], min(Self.expressionMax[19][1], blendedExpr[19 * 3 + 1] - editor.smile * 0.030 + editor.lipOpen * 0.045))
+            blendedExpr[20 * 3 + 1] = max(Self.expressionMin[20][1], min(Self.expressionMax[20][1], blendedExpr[20 * 3 + 1] - editor.smile * 0.025))
+            blendedExpr[11 * 3 + 1] = max(Self.expressionMin[11][1], min(Self.expressionMax[11][1], blendedExpr[11 * 3 + 1] - editor.eyeOpen * 0.018))
+            blendedExpr[15 * 3 + 1] = max(Self.expressionMin[15][1], min(Self.expressionMax[15][1], blendedExpr[15 * 3 + 1] - editor.eyeOpen * 0.018))
+        }
+        let rot = Self.createRotation(
+            pitchDeg: tempMotion.pitch + (editor.isActive ? editor.headPitchDeg : 0),
+            yawDeg: tempMotion.yaw + (editor.isActive ? editor.headYawDeg : 0),
+            rollDeg: tempMotion.roll
+        )
         var targetPoints = [Float](repeating: 0, count: 63)
         var tempPoints = [Float](repeating: 0, count: 63)
         let s = tempMotion.scale

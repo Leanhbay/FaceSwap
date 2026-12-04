@@ -56,6 +56,24 @@ struct SwapOptions {
     var laplacianBlend: Bool = true      // True 3-Level Laplacian Pyramid Multi-Band Blending
     var opticalFlowSmooth: Bool = true   // Motion-compensated optical-flow temporal consistency
     var dense68Landmarks: Bool = true    // FaceFusion 2DFAN4 68-point 3D facial landmarker
+    // v9.0 Full 20-Feature Cinema VFX Options
+    var motionBlurMatch: Bool = true     // [01] Directional shutter motion blur matching
+    var defocusMatch: Bool = true        // [02] Optical lens depth-of-field sharpness match
+    var spectralReGrain: Bool = true     // [03] Reality-referenced sensor ISO re-graining
+    var mklColorTransfer: Bool = true    // [04] DeepFaceLab MKL 3x3 covariance color transfer
+    var hdrWideGamut: Bool = true        // [05] Preserve Display P3 / Rec.709 color profile
+    var physicsRelighting: Bool = true   // [06] 2.5D cast-shadow & Cook-Torrance specular transfer
+    var glassesReflection: Bool = true   // [07] Preserve specular reflections on eyeglass lenses
+    var lipSaturationBoost: Float = 0.0  // [08] Per-part lip color saturation (-0.5..+0.5)
+    var makeupTransfer: Float = 0.35     // [09] Layered lipstick/makeup chromaticity preservation
+    var gazeAlignment: Bool = true       // [10] 3D-aware eye pupil gaze alignment
+    var differencingMask: Bool = false   // [11] VisoMaster differencing mask for fine accessories
+    var autoRotation: Bool = true        // [12] Auto-rotate 90/180/270 deg for lying/tilted faces
+    var useCodeFormer: Bool = false      // [13] CodeFormer Transformer restorer (when bundled)
+    var codeFormerFidelity: Float = 0.65 // [13] CodeFormer fidelity weight w (0..1)
+    var identityAnchor: Bool = true      // [14] Closed-loop ArcFace identity drift guard
+    var sceneMarkers: [SceneMarker] = [] // [18] Per-scene keyframe markers
+    var faceEditor = FaceEditorParams()  // [20] Manual LivePortrait Face Editor controls
     var faceDebugger: Bool = false       // FaceFusion Face Debugger overlay (boxes + landmarks)
     var expressionRestorer: Bool = false // FaceFusion LivePortrait expression restorer
     var expressionFactor: Float = 0.80   // FaceFusion default 80%
@@ -95,6 +113,7 @@ final class TargetTracker {
     private var lastFaces: [DetectedFace?]
     private var lastSmoothPoints: [[CGPoint]?]
     private var lastEyeDist: [CGFloat?]
+    private var kalmanBoxes: [KalmanBox2D]
     private var euroFilters: [FSOneEuroFilterBridge]
     private var misses: [Int]
     private let embeddings: [[Float]]
@@ -105,6 +124,7 @@ final class TargetTracker {
         lastFaces = targets.map { _ -> DetectedFace? in nil }
         lastSmoothPoints = targets.map { _ -> [CGPoint]? in nil }
         lastEyeDist = targets.map { _ -> CGFloat? in nil }
+        kalmanBoxes = targets.map { _ in KalmanBox2D() }
         // Tighter One-Euro cutoff eliminates micro-jitter while keeping fast head turns responsive
         euroFilters = targets.map { _ in FSOneEuroFilterBridge(pointCount: 5, minCutoff: 0.85, beta: 0.012) }
         misses = targets.map { _ in 0 }
@@ -216,7 +236,7 @@ final class TargetTracker {
                     }
                 }
 
-                boxes[t] = f.box
+                boxes[t] = kalmanBoxes[t].update(box: f.box)
                 lastFaces[t] = f
                 lastSmoothPoints[t] = filtered
                 misses[t] = 0
@@ -233,6 +253,11 @@ final class TargetTracker {
             }
         }
         return result
+    }
+
+    func headVelocity(for targetIndex: Int) -> (vx: CGFloat, vy: CGFloat) {
+        guard targetIndex >= 0, targetIndex < kalmanBoxes.count else { return (0, 0) }
+        return kalmanBoxes[targetIndex].velocity
     }
 
     static func iou(_ a: CGRect, _ b: CGRect) -> CGFloat {
@@ -303,7 +328,8 @@ final class VideoPipeline {
             throw ModelError.missing("hyperswap_256")
         }
         let recognizer = try? ArcFace(url: try req(FaceModels.recognizer, "w600k_r50"))
-        let enhancer: FaceEnhancer? = (options.enhancerBlend > 0.05 && FaceModels.enhancer != nil)
+        let codeFormer: CodeFormerRestorer? = (options.useCodeFormer && FaceModels.codeFormer != nil) ? (try? CodeFormerRestorer(url: FaceModels.codeFormer!)) : nil
+        let enhancer: FaceEnhancer? = (codeFormer == nil && options.enhancerBlend > 0.05 && FaceModels.enhancer != nil)
             ? (try? FaceEnhancer(url: FaceModels.enhancer!))
             : nil
 
@@ -356,7 +382,7 @@ final class VideoPipeline {
         writer.shouldOptimizeForNetworkUse = true
 
         let bitrate = max(8_000_000, Int(Double(outW * outH) * 0.22))
-        let settings: [String: Any] = [
+        var settings: [String: Any] = [
             AVVideoCodecKey: AVVideoCodecType.h264,
             AVVideoWidthKey: outW,
             AVVideoHeightKey: outH,
@@ -366,6 +392,13 @@ final class VideoPipeline {
                 AVVideoMaxKeyFrameIntervalKey: 60
             ]
         ]
+        if options.hdrWideGamut {
+            settings[AVVideoColorPropertiesKey] = [
+                AVVideoColorPrimariesKey: AVVideoColorPrimaries_P3_D65,
+                AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2,
+                AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2
+            ]
+        }
         let writerInput = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
         writerInput.expectsMediaDataInRealTime = false
         let adaptor = AVAssetWriterInputPixelBufferAdaptor(
@@ -532,7 +565,16 @@ final class VideoPipeline {
                                         var activeOrig = orig256
                                         var activeMask = mask
                                         var activeToFace = to256
-                                        if let enh = enhancer, effectiveGpenWeight > 0.05,
+                                        if let cf = codeFormer, effectiveGpenWeight > 0.05,
+                                           let res = try? cf.restore(face: face, srcSize: 256, fidelity: options.codeFormerFidelity, blend: effectiveGpenWeight) {
+                                            face = res.pixels
+                                            outSize = res.size
+                                            if outSize == 512 {
+                                                ImageOps.upscaleBicubic(src: orig256, fromSize: 256, toSize: 512, out: &activeOrig)
+                                                activeMask = FaceFusionMasker.resizeMask(mask, fromSize: 256, toSize: 512)
+                                                activeToFace = FaceAlign.similarity(from: m.smoothPoints, to: FaceAlign.template(size: 512)) ?? to256
+                                            }
+                                        } else if let enh = enhancer, effectiveGpenWeight > 0.05,
                                            let res = try? enh.enhance(face: face, srcSize: 256, weight: effectiveGpenWeight),
                                            (res.size == 256 || res.size == 512) {
                                             face = res.pixels
@@ -549,7 +591,8 @@ final class VideoPipeline {
                                                                        size: outSize,
                                                                        factor: options.expressionFactor,
                                                                        upperFace: options.expressionUpperFace,
-                                                                       lowerFace: options.expressionLowerFace)
+                                                                       lowerFace: options.expressionLowerFace,
+                                                                       editor: options.faceEditor)
                                         }
                                         metalProcessor.process(
                                             orig: activeOrig, gen: &face, mask: activeMask, size: outSize,
@@ -569,9 +612,47 @@ final class VideoPipeline {
                                                                         toFace: eyeTransform, size: outSize,
                                                                         blend: options.restoreEyesBlend)
                                         }
+                                        // [04] MKL 3x3 Covariance Color Transfer (handles neon / colored lights)
+                                        if options.mklColorTransfer && options.colorMatch {
+                                            CinemaVFXEngine.applyMKLColorTransfer(orig: activeOrig, gen: &face, mask: activeMask, size: outSize, blend: 0.55)
+                                        }
+                                        // [06] Physics-Guided 2.5D Cast-Shadow & Specular Relighting
+                                        if options.physicsRelighting {
+                                            CinemaVFXEngine.applyPhysicsRelighting(orig: activeOrig, gen: &face, mask: activeMask, size: outSize, strength: 0.42)
+                                        }
+                                        // [08] & [09] Per-Part Lip Grading + Layered Makeup Preservation
+                                        CinemaVFXEngine.applyPerPartAndMakeup(orig: activeOrig, gen: &face, size: outSize,
+                                                                              lipSaturationBoost: options.lipSaturationBoost,
+                                                                              makeupTransfer: options.makeupTransfer)
+                                        // [10] 3D-Aware Eye Gaze Alignment
+                                        if options.gazeAlignment {
+                                            CinemaVFXEngine.applyGazeAlignment(orig: activeOrig, gen: &face, size: outSize, strength: 0.55)
+                                        }
+                                        // [07] Eyeglasses Specular Reflection Recovery
+                                        if options.glassesReflection {
+                                            CinemaVFXEngine.preserveGlassesReflection(orig: activeOrig, gen: &face, size: outSize)
+                                        }
                                         if options.preserveInnerMouth {
                                             let mouthMask = options.bisenetRegion ? masker.createInnerMouthMask(origPlanarRGB: activeOrig, size: outSize) : nil
                                             ImageOps.restoreNaturalMouthInterior(orig: activeOrig, gen: &face, innerMouthMask: mouthMask, size: outSize)
+                                        }
+                                        // [11] VisoMaster Differencing Mask for thin accessories/hair strands
+                                        if options.differencingMask {
+                                            CinemaVFXEngine.applyDifferencingMask(orig: activeOrig, gen: face, mask: &activeMask, size: outSize, threshold: 0.42)
+                                        }
+                                        // [02] Lens Defocus / Depth-of-Field Sharpness Match
+                                        if options.defocusMatch {
+                                            CinemaVFXEngine.applyDefocusMatch(orig: activeOrig, gen: &face, mask: activeMask, size: outSize)
+                                        }
+                                        // [01] Directional Shutter Motion Blur Matching from Kalman head velocity
+                                        if options.motionBlurMatch {
+                                            let vel = tracker.headVelocity(for: m.targetIndex)
+                                            let scaleF = Float(activeToFace.scale)
+                                            CinemaVFXEngine.applyMotionBlurMatch(gen: &face, size: outSize, vx: Float(vel.vx) * scaleF, vy: Float(vel.vy) * scaleF, strength: 0.65)
+                                        }
+                                        // [03] Reality-Referenced Spectral ISO Re-Graining
+                                        if options.spectralReGrain {
+                                            CinemaVFXEngine.applySpectralReGrain(orig: activeOrig, gen: &face, mask: activeMask, size: outSize, frameSeed: frameIndex, strength: 0.55)
                                         }
                                         if options.temporalSmooth, let prev = prevFaceCache[m.targetIndex], prev.count == face.count {
                                             if options.opticalFlowSmooth, let prevO = prevOrigCache[m.targetIndex], prevO.count == activeOrig.count {

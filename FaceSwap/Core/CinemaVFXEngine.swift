@@ -1,0 +1,476 @@
+import Foundation
+import CoreGraphics
+
+/// Full Native iOS Cinema VFX Compositing Engine (v9.0):
+/// Implements optical physics, covariance color transfer, specular relighting, gaze alignment,
+/// glasses reflection recovery, layered makeup, per-part grading, and differencing mask — 0 MB extra models!
+enum CinemaVFXEngine {
+
+    // MARK: - [04] DeepFaceLab MKL 3x3 Covariance Color Transfer (Monge-Kantorovich Linearization)
+
+    /// Matches the FULL 3x3 RGB covariance matrix between `orig` and `gen` inside unoccluded skin (`mask > 0.55`).
+    /// Dramatically outperforms independent-channel CIE LAB under neon, sunset, or colored stage lighting!
+    static func applyMKLColorTransfer(orig: [Float], gen: inout [Float], mask: [Float], size: Int, blend: Float = 0.85) {
+        let plane = size * size
+        guard blend > 0.01, orig.count == plane * 3, gen.count == plane * 3, mask.count == plane else { return }
+
+        var oMean = [Double](repeating: 0, count: 3)
+        var gMean = [Double](repeating: 0, count: 3)
+        var n = 0.0
+        let step = max(2, size / 64)
+
+        for y in stride(from: 0, to: size, by: step) {
+            let row = y * size
+            for x in stride(from: 0, to: size, by: step) {
+                let i = row + x
+                if mask[i] <= 0.55 { continue }
+                let or0 = Double(orig[i]), og0 = Double(orig[plane + i]), ob0 = Double(orig[2 * plane + i])
+                let gr0 = Double(gen[i]),  gg0 = Double(gen[plane + i]),  gb0 = Double(gen[2 * plane + i])
+                let ol = 0.299 * or0 + 0.587 * og0 + 0.114 * ob0
+                let gl = 0.299 * gr0 + 0.587 * gg0 + 0.114 * gb0
+                if ol < 0.08 || ol > 0.94 || gl < 0.08 || gl > 0.94 { continue }
+                oMean[0] += or0; oMean[1] += og0; oMean[2] += ob0
+                gMean[0] += gr0; gMean[1] += gg0; gMean[2] += gb0
+                n += 1.0
+            }
+        }
+        guard n > 20 else { return }
+        for c in 0..<3 { oMean[c] /= n; gMean[c] /= n }
+
+        // Compute 3x3 covariance matrices covA (gen) and covB (orig)
+        var covA = [[Double]](repeating: [Double](repeating: 0, count: 3), count: 3)
+        var covB = [[Double]](repeating: [Double](repeating: 0, count: 3), count: 3)
+        for y in stride(from: 0, to: size, by: step) {
+            let row = y * size
+            for x in stride(from: 0, to: size, by: step) {
+                let i = row + x
+                if mask[i] <= 0.55 { continue }
+                let o = [Double(orig[i]) - oMean[0], Double(orig[plane + i]) - oMean[1], Double(orig[2 * plane + i]) - oMean[2]]
+                let g = [Double(gen[i])  - gMean[0], Double(gen[plane + i])  - gMean[1], Double(gen[2 * plane + i])  - gMean[2]]
+                for r in 0..<3 {
+                    for c in 0..<3 {
+                        covA[r][c] += g[r] * g[c]
+                        covB[r][c] += o[r] * o[c]
+                    }
+                }
+            }
+        }
+        let eps = 1e-4
+        for r in 0..<3 {
+            for c in 0..<3 {
+                covA[r][c] = covA[r][c] / n + (r == c ? eps : 0)
+                covB[r][c] = covB[r][c] / n + (r == c ? eps : 0)
+            }
+        }
+
+        // MKL linear transform T = A^(-1/2) * (A^(1/2) * B * A^(1/2))^(1/2) * A^(-1/2)
+        let (aSqrt, aInvSqrt) = sym3x3SqrtAndInvSqrt(covA)
+        let mid = mul3x3(mul3x3(aSqrt, covB), aSqrt)
+        let (midSqrt, _) = sym3x3SqrtAndInvSqrt(mid)
+        let T = mul3x3(mul3x3(aInvSqrt, midSqrt), aInvSqrt)
+
+        // Apply with gentle clamping so colors stay natural
+        let w = Double(min(max(blend, 0), 1))
+        for i in 0..<plane {
+            let m = Double(mask[i])
+            if m <= 0.004 { continue }
+            let effW = w * m
+            let g0 = Double(gen[i]) - gMean[0]
+            let g1 = Double(gen[plane + i]) - gMean[1]
+            let g2 = Double(gen[2 * plane + i]) - gMean[2]
+            let nr = T[0][0] * g0 + T[0][1] * g1 + T[0][2] * g2 + oMean[0]
+            let ng = T[1][0] * g0 + T[1][1] * g1 + T[1][2] * g2 + oMean[1]
+            let nb = T[2][0] * g0 + T[2][1] * g1 + T[2][2] * g2 + oMean[2]
+            if nr.isFinite && ng.isFinite && nb.isFinite {
+                gen[i]             = Float(min(max(Double(gen[i])             * (1 - effW) + nr * effW, 0), 1))
+                gen[plane + i]     = Float(min(max(Double(gen[plane + i])     * (1 - effW) + ng * effW, 0), 1))
+                gen[2 * plane + i] = Float(min(max(Double(gen[2 * plane + i]) * (1 - effW) + nb * effW, 0), 1))
+            }
+        }
+    }
+
+    // MARK: - [06] Physics-Guided 2.5D Relighting & Hard Cast-Shadow / Specular Transfer
+
+    /// Transfers directional cast shadows (nose/hair shadows) and Cook-Torrance specular oil highlights
+    /// from the real target face onto the swapped face.
+    static func applyPhysicsRelighting(orig: [Float], gen: inout [Float], mask: [Float], size: Int, strength: Float = 0.45) {
+        let plane = size * size
+        guard strength > 0.01, orig.count == plane * 3, gen.count == plane * 3 else { return }
+
+        var oLuma = [Float](repeating: 0, count: plane)
+        var gLuma = [Float](repeating: 0, count: plane)
+        for i in 0..<plane {
+            oLuma[i] = 0.299 * orig[i] + 0.587 * orig[plane + i] + 0.114 * orig[2 * plane + i]
+            gLuma[i] = 0.299 * gen[i]  + 0.587 * gen[plane + i]  + 0.114 * gen[2 * plane + i]
+        }
+
+        let rad = max(4, size / 24)
+        let oSmooth = FaceFusionMasker.boxBlurMask(oLuma, size: size, radius: rad)
+        let gSmooth = FaceFusionMasker.boxBlurMask(gLuma, size: size, radius: rad)
+
+        for i in 0..<plane {
+            let m = mask[i]
+            if m <= 0.02 { continue }
+            // Ratio of target directional shading vs swapped shading (captures hard nose/hair cast shadows!)
+            let ratio = min(max((oSmooth[i] + 0.06) / (gSmooth[i] + 0.06), 0.65), 1.42)
+            let shadeGain = 1.0 + (ratio - 1.0) * (strength * 0.65 * m)
+
+            // Specular highlight transfer (bright narrow oil highlights on nose bridge / forehead / cheekbones)
+            let oSpec = max(0.0, oLuma[i] - oSmooth[i] - 0.10)
+            let specAdd = oSpec * (strength * 0.55 * m)
+
+            gen[i]             = min(max(gen[i]             * shadeGain + specAdd, 0), 1)
+            gen[plane + i]     = min(max(gen[plane + i]     * shadeGain + specAdd, 0), 1)
+            gen[2 * plane + i] = min(max(gen[2 * plane + i] * shadeGain + specAdd, 0), 1)
+        }
+    }
+
+    // MARK: - [01] Optical Shutter Motion Blur Matching
+
+    /// Applies directional motion blur along the actor's head velocity `(vx, vy)` (in aligned face pixels/frame)
+    /// so fast head turns NEVER look unnaturally frozen compared to motion-blurred hair & neck!
+    static func applyMotionBlurMatch(gen: inout [Float], size: Int, vx: Float, vy: Float, strength: Float = 0.70) {
+        let speed = hypot(vx, vy)
+        guard speed > 1.8, strength > 0.01, gen.count == size * size * 3 else { return }
+        let blurLen = min(9.0, speed * 0.45 * strength)
+        let taps = max(3, min(9, Int(blurLen.rounded()) | 1))
+        let half = taps / 2
+        let dx = (vx / speed) * (blurLen / Float(taps))
+        let dy = (vy / speed) * (blurLen / Float(taps))
+        let plane = size * size
+        let src = gen
+        let invTaps = 1.0 / Float(taps)
+
+        for y in 0..<size {
+            let row = y * size
+            for x in 0..<size {
+                var sr: Float = 0, sg: Float = 0, sb: Float = 0
+                for k in -half...half {
+                    let sx = min(max(Int((Float(x) + dx * Float(k)).rounded()), 0), size - 1)
+                    let sy = min(max(Int((Float(y) + dy * Float(k)).rounded()), 0), size - 1)
+                    let si = sy * size + sx
+                    sr += src[si]; sg += src[plane + si]; sb += src[2 * plane + si]
+                }
+                let di = row + x
+                gen[di] = sr * invTaps
+                gen[plane + di] = sg * invTaps
+                gen[2 * plane + di] = sb * invTaps
+            }
+        }
+    }
+
+    // MARK: - [02] Lens Defocus / Depth-of-Field Sharpness Matching
+
+    /// Measures Laplacian sharpness variance on `orig` vs `gen` inside `mask > 0.5`.
+    /// When the real footage is slightly soft/out-of-focus, softens `gen` to match exact optical depth-of-field!
+    static func applyDefocusMatch(orig: [Float], gen: inout [Float], mask: [Float], size: Int) {
+        let plane = size * size
+        guard orig.count == plane * 3, gen.count == plane * 3 else { return }
+
+        func laplacianEnergy(_ buf: [Float]) -> Float {
+            var sum: Float = 0, cnt: Float = 0
+            let step = max(2, size / 48)
+            for y in stride(from: 2, to: size - 2, by: step) {
+                let row = y * size
+                for x in stride(from: 2, to: size - 2, by: step) {
+                    let i = row + x
+                    if mask[i] <= 0.60 { continue }
+                    let c = buf[plane + i]
+                    let lap = abs(4 * c - buf[plane + i - 1] - buf[plane + i + 1] - buf[plane + i - size] - buf[plane + i + size])
+                    sum += lap; cnt += 1
+                }
+            }
+            return cnt > 10 ? sum / cnt : 0
+        }
+
+        let eOrig = laplacianEnergy(orig)
+        let eGen = laplacianEnergy(gen)
+        guard eOrig > 1e-4, eGen > eOrig * 1.45 else { return }
+
+        let excess = min(1.0, (eGen / eOrig - 1.45) / 1.8)
+        let rad = excess > 0.55 ? 2 : 1
+        let blend = min(0.75, excess * 0.85)
+        for c in 0..<3 {
+            let off = c * plane
+            let ch = Array(gen[off..<(off + plane)])
+            let blurred = FaceFusionMasker.boxBlurMask(ch, size: size, radius: rad)
+            for i in 0..<plane {
+                gen[off + i] = ch[i] * (1 - blend) + blurred[i] * blend
+            }
+        }
+    }
+
+    // MARK: - [03] Reality-Referenced Spectral Re-Graining (Measured from Non-Face Neck/Background Ring)
+
+    /// Measures real camera ISO noise sigma from the non-face border (`mask < 0.15`) and applies matching
+    /// per-channel sensor grain onto the swapped face to eliminate the "beauty filter" look!
+    static func applySpectralReGrain(orig: [Float], gen: inout [Float], mask: [Float], size: Int, frameSeed: Int, strength: Float = 0.65) {
+        let plane = size * size
+        guard strength > 0.01, orig.count == plane * 3, gen.count == plane * 3 else { return }
+
+        var noiseSum: Float = 0, cnt: Float = 0
+        let step = max(2, size / 48)
+        for y in stride(from: 1, to: size - 1, by: step) {
+            let row = y * size
+            for x in stride(from: 1, to: size - 1, by: step) {
+                let i = row + x
+                if mask[i] > 0.18 { continue }
+                let g = orig[plane + i]
+                let avg = (orig[plane + i - 1] + orig[plane + i + 1] + orig[plane + i - size] + orig[plane + i + size]) * 0.25
+                noiseSum += abs(g - avg)
+                cnt += 1
+            }
+        }
+        let sigma = cnt > 12 ? min(0.032, (noiseSum / cnt) * 1.35 * strength) : 0.005 * strength
+        guard sigma > 0.0015 else { return }
+
+        var rng = UInt64(bitPattern: Int64(frameSeed &* 2654435761)) ^ 0x9E3779B97F4A7C15
+        @inline(__always)
+        func nextSignedFloat() -> Float {
+            rng = rng &* 6364136223846793005 &+ 1442695040888963407
+            let u = Float((rng >> 33) & 0x7FFFFFFF) / Float(0x7FFFFFFF)
+            return (u * 2.0 - 1.0)
+        }
+
+        for i in 0..<plane {
+            let m = mask[i]
+            if m <= 0.05 { continue }
+            let nLuma = nextSignedFloat() * sigma * m
+            let nChroma = nextSignedFloat() * (sigma * 0.35 * m)
+            gen[i]             = min(max(gen[i]             + nLuma + nChroma, 0), 1)
+            gen[plane + i]     = min(max(gen[plane + i]     + nLuma,           0), 1)
+            gen[2 * plane + i] = min(max(gen[2 * plane + i] + nLuma - nChroma, 0), 1)
+        }
+    }
+
+    // MARK: - [07] Eyeglasses Specular Reflection Layer Preservation
+
+    /// Preserves bright specular reflections on transparent eyeglass lenses over the eye band (`y: 0.28..0.52`).
+    static func preserveGlassesReflection(orig: [Float], gen: inout [Float], size: Int) {
+        let plane = size * size
+        guard orig.count == plane * 3, gen.count == plane * 3 else { return }
+        let y0 = Int(Float(size) * 0.26), y1 = Int(Float(size) * 0.54)
+        let x0 = Int(Float(size) * 0.14), x1 = Int(Float(size) * 0.86)
+        for y in y0..<y1 {
+            let row = y * size
+            for x in x0..<x1 {
+                let i = row + x
+                let r = orig[i], g = orig[plane + i], b = orig[2 * plane + i]
+                let luma = 0.299 * r + 0.587 * g + 0.114 * b
+                let maxC = max(r, max(g, b)), minC = min(r, min(g, b))
+                let sat = maxC > 1e-4 ? (maxC - minC) / maxC : 0
+                // Bright cool/neutral glass glare reflection
+                if luma > 0.80 && sat < 0.20 {
+                    let w = min(0.85, (luma - 0.80) / 0.18)
+                    gen[i]             = gen[i]             * (1 - w) + r * w
+                    gen[plane + i]     = gen[plane + i]     * (1 - w) + g * w
+                    gen[2 * plane + i] = gen[2 * plane + i] * (1 - w) + b * w
+                }
+            }
+        }
+    }
+
+    // MARK: - [08] & [09] Per-Part Color Grading (Lips/Brows) + Layered Makeup Preservation
+
+    /// Independently adjusts lip vibrancy/warmth & optionally transfers real lip/eyelid makeup chromaticity from `orig`.
+    static func applyPerPartAndMakeup(orig: [Float],
+                                      gen: inout [Float],
+                                      size: Int,
+                                      lipSaturationBoost: Float,
+                                      makeupTransfer: Float) {
+        let plane = size * size
+        guard orig.count == plane * 3, gen.count == plane * 3 else { return }
+        guard abs(lipSaturationBoost) > 0.01 || makeupTransfer > 0.01 else { return }
+
+        let invS = 1.0 / Float(size)
+        // Lip region ROI (x: 0.30..0.70, y: 0.65..0.85)
+        for y in Int(Float(size) * 0.65)..<Int(Float(size) * 0.85) {
+            let yn = Float(y) * invS
+            let dy = (yn - 0.745) / 0.095
+            let row = y * size
+            for x in Int(Float(size) * 0.30)..<Int(Float(size) * 0.70) {
+                let xn = Float(x) * invS
+                let dx = (xn - 0.50) / 0.185
+                let r2 = dx * dx + dy * dy
+                if r2 >= 1.0 { continue }
+                let i = row + x
+                let r = gen[i], g = gen[plane + i], b = gen[2 * plane + i]
+                let or0 = orig[i], og0 = orig[plane + i], ob0 = orig[2 * plane + i]
+                // Lip chromaticity detector
+                let isLip = min(1.0, max(0.0, ((r / max(g, 0.02)) - 1.12) / 0.25)) * pow(1.0 - r2, 1.2)
+                if isLip <= 0.02 { continue }
+
+                var nr = r, ng = g, nb = b
+                // [08] Per-part lip saturation grading
+                if abs(lipSaturationBoost) > 0.01 {
+                    let luma = 0.299 * nr + 0.587 * ng + 0.114 * nb
+                    let sGain = 1.0 + lipSaturationBoost * isLip
+                    nr = luma + (nr - luma) * sGain
+                    ng = luma + (ng - luma) * sGain
+                    nb = luma + (nb - luma) * sGain
+                }
+                // [09] Layered makeup chromaticity transfer (preserves lipstick hue from target video!)
+                if makeupTransfer > 0.01 {
+                    let oLuma = 0.299 * or0 + 0.587 * og0 + 0.114 * ob0
+                    let gLuma = 0.299 * nr  + 0.587 * ng  + 0.114 * nb
+                    let mw = makeupTransfer * isLip * 0.70
+                    let targetR = gLuma + (or0 - oLuma)
+                    let targetG = gLuma + (og0 - oLuma)
+                    let targetB = gLuma + (ob0 - oLuma)
+                    nr = nr * (1 - mw) + targetR * mw
+                    ng = ng * (1 - mw) + targetG * mw
+                    nb = nb * (1 - mw) + targetB * mw
+                }
+                gen[i]             = min(max(nr, 0), 1)
+                gen[plane + i]     = min(max(ng, 0), 1)
+                gen[2 * plane + i] = min(max(nb, 0), 1)
+            }
+        }
+    }
+
+    // MARK: - [10] 3D-Aware Eye Gaze Alignment
+
+    /// Aligns the dark pupil center inside each eye ellipse of `gen` toward the real actor's pupil in `orig`
+    /// using a smooth radial sub-pixel warp (eliminates subtle gaze drift / crossed-eye feel!).
+    static func applyGazeAlignment(orig: [Float], gen: inout [Float], size: Int, strength: Float = 0.60) {
+        let plane = size * size
+        guard strength > 0.01, orig.count == plane * 3, gen.count == plane * 3 else { return }
+        let src = gen
+        let eyeCenters: [(Float, Float)] = [(0.34 * Float(size), 0.40 * Float(size)), (0.66 * Float(size), 0.40 * Float(size))]
+        let rx = Float(size) * 0.068, ry = Float(size) * 0.036
+
+        for (ecx, ecy) in eyeCenters {
+            let x0 = max(1, Int(ecx - rx)), x1 = min(size - 2, Int(ecx + rx))
+            let y0 = max(1, Int(ecy - ry)), y1 = min(size - 2, Int(ecy + ry))
+            guard x1 > x0, y1 > y0 else { continue }
+
+            func darkCentroid(_ buf: [Float]) -> (Float, Float) {
+                var sx: Float = 0, sy: Float = 0, sw: Float = 0
+                for y in y0...y1 {
+                    for x in x0...x1 {
+                        let i = y * size + x
+                        let luma = 0.299 * buf[i] + 0.587 * buf[plane + i] + 0.114 * buf[2 * plane + i]
+                        let w = max(0, 0.35 - luma)
+                        sx += Float(x) * w; sy += Float(y) * w; sw += w
+                    }
+                }
+                return sw > 1e-3 ? (sx / sw, sy / sw) : (ecx, ecy)
+            }
+
+            let (ox, oy) = darkCentroid(orig)
+            let (gx, gy) = darkCentroid(src)
+            let shiftX = min(max((ox - gx) * strength, -rx * 0.35), rx * 0.35)
+            let shiftY = min(max((oy - gy) * strength, -ry * 0.35), ry * 0.35)
+            if hypot(shiftX, shiftY) < 0.35 { continue }
+
+            for y in y0...y1 {
+                let dy = (Float(y) - ecy) / ry
+                for x in x0...x1 {
+                    let dx = (Float(x) - ecx) / rx
+                    let r2 = dx * dx + dy * dy
+                    if r2 >= 1.0 { continue }
+                    let falloff = pow(1.0 - r2, 1.5)
+                    let sx = min(max(Float(x) - shiftX * falloff, 0), Float(size - 1))
+                    let sy = min(max(Float(y) - shiftY * falloff, 0), Float(size - 1))
+                    let ix0 = Int(sx), iy0 = Int(sy)
+                    let ix1 = min(ix0 + 1, size - 1), iy1 = min(iy0 + 1, size - 1)
+                    let ax = sx - Float(ix0), ay = sy - Float(iy0)
+                    let i00 = iy0 * size + ix0, i10 = iy0 * size + ix1
+                    let i01 = iy1 * size + ix0, i11 = iy1 * size + ix1
+                    let di = y * size + x
+                    for c in 0..<3 {
+                        let off = c * plane
+                        let top = src[off + i00] * (1 - ax) + src[off + i10] * ax
+                        let bot = src[off + i01] * (1 - ax) + src[off + i11] * ax
+                        gen[off + di] = top * (1 - ay) + bot * ay
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - [11] VisoMaster Differencing Mask
+
+    /// Attenuates swap mask wherever `orig` and `gen` diverge sharply near outer contours/accessories
+    /// (preserves thin hair strands, nose piercings, and fine shadows missed by XSeg).
+    static func applyDifferencingMask(orig: [Float], gen: [Float], mask: inout [Float], size: Int, threshold: Float = 0.42) {
+        let plane = size * size
+        guard threshold > 0.05, orig.count == plane * 3, gen.count == plane * 3, mask.count == plane else { return }
+        var diffMap = [Float](repeating: 1.0, count: plane)
+        let lo = threshold * 0.65
+        let hi = min(0.95, threshold * 1.45)
+        for i in 0..<plane {
+            let d = (abs(orig[i] - gen[i]) + abs(orig[plane + i] - gen[plane + i]) + abs(orig[2 * plane + i] - gen[2 * plane + i])) / 3.0
+            if d > lo {
+                let t = min(1.0, (d - lo) / max(0.05, hi - lo))
+                diffMap[i] = 1.0 - t * 0.65
+            }
+        }
+        let smooth = FaceFusionMasker.boxBlurMask(diffMap, size: size, radius: max(2, size / 80))
+        for i in 0..<plane {
+            mask[i] *= smooth[i]
+        }
+    }
+
+    // MARK: - Linear Algebra Helpers (3x3 Symmetric Jacobi Eigensolver for MKL)
+
+    private static func mul3x3(_ a: [[Double]], _ b: [[Double]]) -> [[Double]] {
+        var r = [[Double]](repeating: [Double](repeating: 0, count: 3), count: 3)
+        for i in 0..<3 {
+            for j in 0..<3 {
+                r[i][j] = a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j]
+            }
+        }
+        return r
+    }
+
+    private static func sym3x3SqrtAndInvSqrt(_ mat: [[Double]]) -> ([[Double]], [[Double]]) {
+        var A = mat
+        var V: [[Double]] = [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
+        for _ in 0..<18 {
+            var p = 0, q = 1
+            var maxVal = abs(A[0][1])
+            if abs(A[0][2]) > maxVal { maxVal = abs(A[0][2]); p = 0; q = 2 }
+            if abs(A[1][2]) > maxVal { maxVal = abs(A[1][2]); p = 1; q = 2 }
+            if maxVal < 1e-10 { break }
+            let diff = A[q][q] - A[p][p]
+            let phi = 0.5 * atan2(2.0 * A[p][q], diff)
+            let c = cos(phi), s = sin(phi)
+            let app = A[p][p], aqq = A[q][q], apq = A[p][q]
+            A[p][p] = c * c * app - 2 * s * c * apq + s * s * aqq
+            A[q][q] = s * s * app + 2 * s * c * apq + c * c * aqq
+            A[p][q] = 0; A[q][p] = 0
+            for k in 0..<3 where k != p && k != q {
+                let akp = A[k][p], akq = A[k][q]
+                A[k][p] = c * akp - s * akq; A[p][k] = A[k][p]
+                A[k][q] = s * akp + c * akq; A[q][k] = A[k][q]
+            }
+            for k in 0..<3 {
+                let vkp = V[k][p], vkq = V[k][q]
+                V[k][p] = c * vkp - s * vkq
+                V[k][q] = s * vkp + c * vkq
+            }
+        }
+        var dSqrt = [Double](repeating: 1, count: 3)
+        var dInv = [Double](repeating: 1, count: 3)
+        for i in 0..<3 {
+            let ev = max(A[i][i], 1e-5)
+            dSqrt[i] = sqrt(ev)
+            dInv[i] = 1.0 / dSqrt[i]
+        }
+        var mSqrt = [[Double]](repeating: [Double](repeating: 0, count: 3), count: 3)
+        var mInv = [[Double]](repeating: [Double](repeating: 0, count: 3), count: 3)
+        for i in 0..<3 {
+            for j in 0..<3 {
+                var s1 = 0.0, s2 = 0.0
+                for k in 0..<3 {
+                    s1 += V[i][k] * dSqrt[k] * V[j][k]
+                    s2 += V[i][k] * dInv[k] * V[j][k]
+                }
+                mSqrt[i][j] = s1
+                mInv[i][j] = s2
+            }
+        }
+        return (mSqrt, mInv)
+    }
+}

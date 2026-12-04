@@ -28,6 +28,8 @@ enum FaceModels {
     static var recognizer: URL? { url("w600k_r50") }
     static var enhancer: URL? { url("gpen_512") ?? url("gpen_256") ?? url("gfpgan") }
     static var hasGPEN512: Bool { url("gpen_512") != nil }
+    static var codeFormer: URL? { url("codeformer") }
+    static var hasCodeFormer: Bool { codeFormer != nil }
     static var occluder: URL? { url("xseg_1") }
     static var occluderExtra: URL? { url("xseg_3") }
     static var faceParser: URL? { url("bisenet_18") }
