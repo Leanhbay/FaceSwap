@@ -738,25 +738,30 @@ struct RootView: View {
                         )
                 )
 
-                // v10.7: 3 One-Tap Cinema Presets (Siêu thực · Cận mặt 512 · Kính / Tóc che)
-                HStack(spacing: 6) {
+                // v12.1: 4 One-Tap Cinema Presets (AI Tối Đa · Siêu thực · Cận mặt 512 · Kính / Tóc che)
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6)], spacing: 6) {
                     ForEach(SwapViewModel.CinemaPreset.allCases) { preset in
                         let isSel = (vm.activePreset == preset)
+                        let isMax = (preset == .ultraMax)
                         Button {
                             vm.applyCinemaPreset(preset)
                         } label: {
                             HStack(spacing: 4) {
-                                FSIcon(kind: preset == .closeUp512 ? .spark : (preset == .glassesHair ? .shield : .check), size: 11, lineWidth: 1.7)
+                                FSIcon(kind: (isMax || preset == .closeUp512) ? .spark : (preset == .glassesHair ? .shield : .check), size: 11, lineWidth: 1.7)
                                 Text(preset.rawValue)
                                     .font(.system(size: 11, weight: .semibold))
                                     .lineLimit(1)
                             }
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 7)
-                            .foregroundStyle(isSel ? .black : .white.opacity(0.86))
+                            .foregroundStyle(isSel ? .black : (isMax ? Color.cyan : .white.opacity(0.86)))
                             .background(
                                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .fill(isSel ? Color.cyan : Color.white.opacity(0.08))
+                                    .fill(isSel ? Color.cyan : (isMax ? Color.cyan.opacity(0.14) : Color.white.opacity(0.08)))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .stroke(isMax && !isSel ? Color.cyan.opacity(0.45) : Color.clear, lineWidth: 1)
+                                    )
                             )
                         }
                         .buttonStyle(.plain)
