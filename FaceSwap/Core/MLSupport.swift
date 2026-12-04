@@ -23,18 +23,23 @@ enum FaceModels {
             ?? Bundle.main.url(forResource: name, withExtension: "mlmodel")
     }
 
+    static var hyperSwapper: URL? { url("hyperswap_256") }
     static var swapper: URL? { url("inswapper") }
     static var recognizer: URL? { url("w600k_r50") }
-    static var enhancer: URL? { url("gfpgan") }
+    static var enhancer: URL? { url("gpen_256") ?? url("gfpgan") }
     static var emap: URL? { Bundle.main.url(forResource: "emap", withExtension: "bin") }
 
-    static var isReady: Bool { swapper != nil && recognizer != nil && emap != nil }
+    static var hasHyperSwap: Bool { hyperSwapper != nil }
+    static var isReady: Bool {
+        recognizer != nil && (hyperSwapper != nil || (swapper != nil && emap != nil))
+    }
 
     static var missingList: [String] {
         var m: [String] = []
-        if swapper == nil { m.append("inswapper.mlmodelc") }
         if recognizer == nil { m.append("w600k_r50.mlmodelc") }
-        if emap == nil { m.append("emap.bin") }
+        if hyperSwapper == nil && (swapper == nil || emap == nil) {
+            m.append("hyperswap_256.mlmodelc")
+        }
         return m
     }
 }

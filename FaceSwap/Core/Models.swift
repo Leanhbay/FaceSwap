@@ -1,12 +1,13 @@
 import Foundation
 import CoreML
 
-/// ArcFace (w600k_r50) -> 512-d identity embedding.
+/// ArcFace (w600k_r50) -> 512-d L2-normalized identity embedding.
 final class ArcFace {
     private let model: MLModel
     private let inputName: String
     private let outputName: String
     private var inputArray: MLMultiArray
+    private let chw: Bool
 
     static let inputSize = 112
 
@@ -26,19 +27,16 @@ final class ArcFace {
         inputName = inp.key
         outputName = out.key
 
-        // Shape can be [1,3,112,112] or [1,112,112,3] depending on conversion; handle both.
         var shape: [NSNumber] = [1, 3, 112, 112]
         if let constraint = inp.value.multiArrayConstraint {
             let s = constraint.shape.map { $0.intValue }
             if s.count == 4 { shape = s.map { NSNumber(value: $0) } }
         }
-        self.chw = shape[3].intValue == 112   // true when layout is NCHW
+        self.chw = shape[3].intValue == 112
         inputArray = try MLUtil.makeInput(shape: shape)
     }
 
-    private let chw: Bool
-
-    /// `rgb` is planar RGB in 0...1 with layout [R plane][G plane][B plane], 112*112.
+    /// `rgb` is planar RGB in [0...1], layout [R][G][B], 112*112.
     func embedding(planarRGB rgb: [Float]) throws -> [Float] {
         let size = ArcFace.inputSize
         let plane = size * size
@@ -46,15 +44,11 @@ final class ArcFace {
 
         let n = plane * 3
         var buf = [Float](repeating: 0, count: n)
-        // ArcFace normalisation: (x*255 - 127.5) / 127.5
-        for c in 0..<3 {
-            for i in 0..<plane {
-                buf[c * plane + i] = (rgb[c * plane + i] * 255.0 - 127.5) / 127.5
-            }
+        for i in 0..<n {
+            buf[i] = (rgb[i] * 255.0 - 127.5) / 127.5
         }
 
         if !chw {
-            // NHWC: interleave
             var nhwc = [Float](repeating: 0, count: n)
             for i in 0..<plane {
                 nhwc[i * 3 + 0] = buf[i]
@@ -77,108 +71,108 @@ final class ArcFace {
     }
 }
 
-/// inswapper_128 wrapped in Core ML.
-final class FaceSwapper {
-    static let faceSize = 128
+/// LiveFaceCam / FaceFusion HyperSwap 1B (256x256):
+/// - Takes plain L2-normalized 512-d ArcFace embedding (NO emap matrix!)
+/// - Input target RGB normalized to [-1, 1] at 256x256
+/// - Outputs swapped RGB [0, 1] (256x256) PLUS its own neural occlusion-aware mask [0, 1] (256x256)!
+final class HyperSwapper {
+    static let faceSize = 256
 
     private let model: MLModel
     private let targetName: String
     private let sourceName: String
-    private let outputName: String
-    private let targetShape: [NSNumber]
-
+    private let faceOutName: String
+    private let maskOutName: String?
+    private let targetCHW: Bool
     private var targetArray: MLMultiArray
     private var sourceArray: MLMultiArray
-    private let emap: [Float]   // 512 x 512, row-major
 
-    init(swapperURL: URL, emapURL: URL) throws {
+    init(url: URL) throws {
         let cfg = MLModelConfiguration()
         cfg.computeUnits = .all
         do {
-            model = try MLModel(contentsOf: swapperURL, configuration: cfg)
+            model = try MLModel(contentsOf: url, configuration: cfg)
         } catch {
-            throw ModelError.loadFailed("inswapper")
+            throw ModelError.loadFailed("hyperswap_256")
         }
 
-        // Find the image input (3x128x128) and the latent input (512).
         var imgName: String?
-        var imgShape: [NSNumber] = [1, 3, 128, 128]
-        var latName: String?
+        var imgShape: [NSNumber] = [1, 3, 256, 256]
+        var srcName: String?
+        var srcShape: [NSNumber] = [1, 512]
         for (name, desc) in model.modelDescription.inputDescriptionsByName {
             if let c = desc.multiArrayConstraint {
-                let shape = c.shape.map { $0.intValue }
-                if shape.contains(512) {
-                    latName = name
-                } else if shape.count == 4 {
+                let s = c.shape.map { $0.intValue }
+                if s.contains(512) && s.count <= 2 {
+                    srcName = name
+                    srcShape = s.map { NSNumber(value: $0) }
+                } else if s.count == 4 {
                     imgName = name
-                    imgShape = shape.map { NSNumber(value: $0) }
+                    imgShape = s.map { NSNumber(value: $0) }
                 }
             }
         }
-        guard let img = imgName, let lat = latName,
-              let outName = model.modelDescription.outputDescriptionsByName.keys.first else {
-            throw ModelError.badIO("inswapper")
+        guard let tName = imgName, let sName = srcName else {
+            throw ModelError.badIO("hyperswap_256 inputs")
         }
-        targetName = img
-        sourceName = lat
-        outputName = outName
-        targetShape = imgShape
 
+        // Identify the 3-channel RGB face output and optional 1-channel AI occlusion mask output
+        var fOut: String?
+        var mOut: String?
+        for (name, desc) in model.modelDescription.outputDescriptionsByName {
+            if let c = desc.multiArrayConstraint {
+                let s = c.shape.map { $0.intValue }
+                if s.contains(3) {
+                    fOut = name
+                } else if s.count >= 3 {
+                    mOut = name
+                }
+            }
+        }
+        if fOut == nil {
+            fOut = model.modelDescription.outputDescriptionsByName.keys.sorted().first
+        }
+        guard let faceOut = fOut else { throw ModelError.badIO("hyperswap_256 outputs") }
+
+        targetName = tName
+        sourceName = sName
+        faceOutName = faceOut
+        maskOutName = mOut
+        targetCHW = imgShape[3].intValue == Self.faceSize
         targetArray = try MLUtil.makeInput(shape: imgShape)
-        let latShape = model.modelDescription.inputDescriptionsByName[lat]?.multiArrayConstraint?.shape.map { NSNumber(value: $0.intValue) } ?? [1, 512]
-        sourceArray = try MLUtil.makeInput(shape: latShape)
-
-        let data = try Data(contentsOf: emapURL)
-        guard data.count == 512 * 512 * 4 else { throw ModelError.badIO("emap") }
-        var table = [Float](repeating: 0, count: 512 * 512)
-        _ = table.withUnsafeMutableBytes { raw in
-            data.copyBytes(to: raw)
-        }
-        emap = table
+        sourceArray = try MLUtil.makeInput(shape: srcShape)
     }
 
-    /// insightface emap: latent = embedding * emap  (i.e. emapᵀ · e), then L2 normalise.
-    func latent(from embedding: [Float]) -> [Float] {
+    func setEmbedding(_ embedding: [Float]) {
         var e = embedding
-        guard e.count >= 512 else { return [] }
+        guard e.count >= 512 else { return }
         if e.count > 512 { e = Array(e[0..<512]) }
         MLUtil.l2Normalize(&e)
-
-        var out = [Float](repeating: 0, count: 512)
-        e.withUnsafeBufferPointer { ep in
-            emap.withUnsafeBufferPointer { mp in
-                out.withUnsafeMutableBufferPointer { op in
-                    for k in 0..<512 {
-                        let ek = ep[k]
-                        if ek == 0 { continue }
-                        let row = k * 512
-                        for j in 0..<512 {
-                            op[j] += ek * mp[row + j]
-                        }
-                    }
-                }
-            }
-        }
-        MLUtil.l2Normalize(&out)
-        return out
+        MLUtil.fill(sourceArray, with: e)
     }
 
-    /// `target` is planar RGB 0...1, 128*128*3.
-    func swap(target: [Float]) throws -> [Float] {
-        let size = FaceSwapper.faceSize
+    /// `targetPlanarRGB` is in [0...1], 256*256*3.
+    /// Returns `(swappedPlanarRGB [0...1], optional AI occlusion mask [0...1] of size 256*256)`.
+    func swap(targetPlanarRGB rgb: [Float]) throws -> (face: [Float], aiMask: [Float]?) {
+        let size = Self.faceSize
         let plane = size * size
-        guard target.count >= plane * 3 else { throw ModelError.badIO("swapper input") }
+        let n = plane * 3
+        guard rgb.count >= n else { throw ModelError.badIO("hyperswap input") }
 
-        // NCHW (standard for inswapper). If conversion produced NHWC, adapt.
-        let nchw = targetShape.count == 4 && targetShape[3].intValue == size
-        if nchw {
-            MLUtil.fill(targetArray, with: target)
-        } else if targetShape.count == 4 {
-            var nhwc = [Float](repeating: 0, count: plane * 3)
+        // Exact LiveFaceCam HyperSwapper normalization: RGB [0..1] -> [-1..1]
+        var norm = [Float](repeating: 0, count: n)
+        for i in 0..<n {
+            norm[i] = rgb[i] * 2.0 - 1.0
+        }
+
+        if targetCHW {
+            MLUtil.fill(targetArray, with: norm)
+        } else {
+            var nhwc = [Float](repeating: 0, count: n)
             for i in 0..<plane {
-                nhwc[i * 3 + 0] = target[i]
-                nhwc[i * 3 + 1] = target[plane + i]
-                nhwc[i * 3 + 2] = target[plane * 2 + i]
+                nhwc[i * 3 + 0] = norm[i]
+                nhwc[i * 3 + 1] = norm[plane + i]
+                nhwc[i * 3 + 2] = norm[plane * 2 + i]
             }
             MLUtil.fill(targetArray, with: nhwc)
         }
@@ -188,62 +182,130 @@ final class FaceSwapper {
             sourceName: MLFeatureValue(multiArray: sourceArray)
         ])
         let result = try model.prediction(from: provider)
-        guard let arr = result.featureValue(for: outputName)?.multiArrayValue else {
-            throw ModelError.badIO("swapper output")
+        guard let fArr = result.featureValue(for: faceOutName)?.multiArrayValue else {
+            throw ModelError.badIO("hyperswap face output")
         }
-        var raw = MLUtil.readFloats(arr)
-        guard raw.count >= plane * 3 else { throw ModelError.badIO("swapper output size") }
+        var raw = MLUtil.readFloats(fArr)
+        guard raw.count >= n else { throw ModelError.badIO("hyperswap output count") }
 
-        // Check output layout (convert NHWC -> NCHW if CoreML exported NHWC)
-        let outShape = arr.shape.map { $0.intValue }
+        let outShape = fArr.shape.map { $0.intValue }
         if outShape.count == 4 && outShape[3] == 3 && outShape[1] == size {
-            var nchwOut = [Float](repeating: 0, count: plane * 3)
+            var nchw = [Float](repeating: 0, count: n)
             for i in 0..<plane {
-                nchwOut[i]             = raw[i * 3 + 0]
-                nchwOut[plane + i]     = raw[i * 3 + 1]
-                nchwOut[plane * 2 + i] = raw[i * 3 + 2]
+                nchw[i]             = raw[i * 3 + 0]
+                nchw[plane + i]     = raw[i * 3 + 1]
+                nchw[plane * 2 + i] = raw[i * 3 + 2]
             }
-            raw = nchwOut
+            raw = nchw
         }
 
-        // Robust range detection using mean & negative fraction (prevents a single outlier pixel from
-        // triggering [-1,1] or /255 rescaling and causing random gray/black flash frames!)
-        let count = plane * 3
-        var sumV: Double = 0
-        var negCount = 0
-        var highCount = 0
-        for i in 0..<count {
-            let v = raw[i]
-            if !v.isFinite { raw[i] = 0; continue }
-            sumV += Double(v)
-            if v < -0.15 { negCount += 1 }
-            if v > 2.5 { highCount += 1 }
+        // Exact LiveFaceCam HyperSwapper de-normalization: [-1..1] -> [0..1]
+        for i in 0..<n {
+            let v = raw[i].isFinite ? (raw[i] * 0.5 + 0.5) : 0.0
+            raw[i] = min(max(v, 0.0), 1.0)
         }
-        let meanV = sumV / Double(count)
-        let negFrac = Double(negCount) / Double(count)
-        let highFrac = Double(highCount) / Double(count)
 
-        if highFrac > 0.15 || meanV > 4.0 {
-            for i in 0..<count { raw[i] = raw[i] / 255.0 }
-        } else if negFrac > 0.12 && meanV < 0.25 {
-            for i in 0..<count { raw[i] = (raw[i] + 1.0) * 0.5 }
+        var aiMask: [Float]? = nil
+        if let mName = maskOutName, let mArr = result.featureValue(for: mName)?.multiArrayValue {
+            let mRaw = MLUtil.readFloats(mArr)
+            if mRaw.count >= plane {
+                var cleanMask = [Float](repeating: 1.0, count: plane)
+                for i in 0..<plane {
+                    let v = mRaw[i]
+                    cleanMask[i] = v.isFinite ? min(max(v, 0.0), 1.0) : 1.0
+                }
+                aiMask = cleanMask
+            }
         }
-        for i in 0..<count {
-            raw[i] = min(max(raw[i], 0.0), 1.0)
+        return (raw, aiMask)
+    }
+}
+
+/// Classic InSwapper 128x128 fallback (used only if hyperswap_256.mlmodelc is absent).
+final class FaceSwapper {
+    static let faceSize = 128
+
+    private let model: MLModel
+    private let targetName: String
+    private let sourceName: String
+    private let outputName: String
+    private let targetShape: [NSNumber]
+    private var targetArray: MLMultiArray
+    private var sourceArray: MLMultiArray
+    private let emap: [Float]
+
+    init(swapperURL: URL, emapURL: URL) throws {
+        let cfg = MLModelConfiguration()
+        cfg.computeUnits = .all
+        model = try MLModel(contentsOf: swapperURL, configuration: cfg)
+        var imgName: String?
+        var imgShape: [NSNumber] = [1, 3, 128, 128]
+        var latName: String?
+        for (name, desc) in model.modelDescription.inputDescriptionsByName {
+            if let c = desc.multiArrayConstraint {
+                let s = c.shape.map { $0.intValue }
+                if s.contains(512) { latName = name }
+                else if s.count == 4 { imgName = name; imgShape = s.map { NSNumber(value: $0) } }
+            }
         }
-        return raw
+        guard let img = imgName, let lat = latName,
+              let outName = model.modelDescription.outputDescriptionsByName.keys.first else {
+            throw ModelError.badIO("inswapper")
+        }
+        targetName = img; sourceName = lat; outputName = outName; targetShape = imgShape
+        targetArray = try MLUtil.makeInput(shape: imgShape)
+        let latShape = model.modelDescription.inputDescriptionsByName[lat]?.multiArrayConstraint?.shape.map { NSNumber(value: $0.intValue) } ?? [1, 512]
+        sourceArray = try MLUtil.makeInput(shape: latShape)
+        let data = try Data(contentsOf: emapURL)
+        guard data.count == 512 * 512 * 4 else { throw ModelError.badIO("emap") }
+        var table = [Float](repeating: 0, count: 512 * 512)
+        _ = table.withUnsafeMutableBytes { data.copyBytes(to: $0) }
+        emap = table
+    }
+
+    func latent(from embedding: [Float]) -> [Float] {
+        var e = embedding
+        guard e.count >= 512 else { return [] }
+        if e.count > 512 { e = Array(e[0..<512]) }
+        MLUtil.l2Normalize(&e)
+        var out = [Float](repeating: 0, count: 512)
+        for k in 0..<512 {
+            let ek = e[k]
+            if ek == 0 { continue }
+            let row = k * 512
+            for j in 0..<512 { out[j] += ek * emap[row + j] }
+        }
+        MLUtil.l2Normalize(&out)
+        return out
     }
 
     func setLatent(_ latent: [Float]) {
         MLUtil.fill(sourceArray, with: latent)
     }
+
+    func swap(target: [Float]) throws -> [Float] {
+        let size = Self.faceSize
+        let plane = size * size
+        let n = plane * 3
+        guard target.count >= n else { throw ModelError.badIO("swapper input") }
+        MLUtil.fill(targetArray, with: target)
+        let provider = try MLDictionaryFeatureProvider(dictionary: [
+            targetName: MLFeatureValue(multiArray: targetArray),
+            sourceName: MLFeatureValue(multiArray: sourceArray)
+        ])
+        let res = try model.prediction(from: provider)
+        guard let arr = res.featureValue(for: outputName)?.multiArrayValue else { throw ModelError.badIO("swapper output") }
+        var raw = MLUtil.readFloats(arr)
+        for i in 0..<min(raw.count, n) {
+            raw[i] = raw[i].isFinite ? min(max(raw[i], 0), 1) : 0
+        }
+        return raw
+    }
 }
 
-
-/// Optional 512x512 Face Enhancer (GFPGAN v1.4) wrapped in Core ML for ultra-crisp eyes, lips, and skin.
+/// LiveFaceCam GPEN-BFR-256 (or GFPGAN 512) Core ML Face Detail Enhancer.
 final class FaceEnhancer {
-    static let inputSize = 512
-
+    let inputSize: Int
     private let model: MLModel
     private let inputName: String
     private let outputName: String
@@ -251,21 +313,26 @@ final class FaceEnhancer {
 
     init(url: URL) throws {
         let cfg = MLModelConfiguration()
-        cfg.computeUnits = .cpuAndGPU
+        cfg.computeUnits = .all
         model = try MLModel(contentsOf: url, configuration: cfg)
         guard let inp = model.modelDescription.inputDescriptionsByName.first,
               let out = model.modelDescription.outputDescriptionsByName.first else {
-            throw ModelError.badIO("gfpgan")
+            throw ModelError.badIO("enhancer")
         }
         inputName = inp.key
         outputName = out.key
-        inputArray = try MLUtil.makeInput(shape: [1, 3, NSNumber(value: Self.inputSize), NSNumber(value: Self.inputSize)])
+        let shape = inp.value.multiArrayConstraint?.shape.map { $0.intValue } ?? [1, 3, 256, 256]
+        self.inputSize = shape.count == 4 ? max(shape[2], shape[3]) : 256
+        inputArray = try MLUtil.makeInput(shape: [1, 3, NSNumber(value: self.inputSize), NSNumber(value: self.inputSize)])
     }
 
-    /// Upsamples 128x128 planar RGB [0...1] -> 512x512 -> runs GFPGAN -> blends back at `weight` (0...1).
-    func enhance(face128: [Float], weight: Float) throws -> (pixels: [Float], size: Int) {
-        let dstSize = Self.inputSize
-        let up = Self.bilinearResize(face128, srcSize: 128, dstSize: dstSize)
+    /// Enhances a planar RGB [0...1] face crop of `srcSize` and blends at `weight` (0...1).
+    func enhance(face: [Float], srcSize: Int, weight: Float) throws -> (pixels: [Float], size: Int) {
+        let dstSize = self.inputSize
+        var up = face
+        if srcSize != dstSize {
+            ImageOps.upscaleBicubic(src: face, fromSize: srcSize, toSize: dstSize, out: &up)
+        }
         guard weight > 0.02 else { return (up, dstSize) }
 
         let n = dstSize * dstSize * 3
@@ -283,36 +350,9 @@ final class FaceEnhancer {
 
         let w = min(max(weight, 0), 1)
         for i in 0..<n {
-            let e = min(max((enhanced[i] + 1.0) * 0.5, 0.0), 1.0)
+            let e = enhanced[i].isFinite ? min(max(enhanced[i] * 0.5 + 0.5, 0.0), 1.0) : up[i]
             enhanced[i] = up[i] * (1.0 - w) + e * w
         }
         return (enhanced, dstSize)
-    }
-
-    private static func bilinearResize(_ src: [Float], srcSize: Int, dstSize: Int) -> [Float] {
-        let sPlane = srcSize * srcSize
-        let dPlane = dstSize * dstSize
-        var out = [Float](repeating: 0, count: dPlane * 3)
-        let scale = Float(srcSize - 1) / Float(max(dstSize - 1, 1))
-        for c in 0..<3 {
-            let sOff = c * sPlane
-            let dOff = c * dPlane
-            for y in 0..<dstSize {
-                let fy = Float(y) * scale
-                let y0 = Int(fy), y1 = min(y0 + 1, srcSize - 1)
-                let ay = fy - Float(y0)
-                for x in 0..<dstSize {
-                    let fx = Float(x) * scale
-                    let x0 = Int(fx), x1 = min(x0 + 1, srcSize - 1)
-                    let ax = fx - Float(x0)
-                    let v00 = src[sOff + y0 * srcSize + x0]
-                    let v10 = src[sOff + y0 * srcSize + x1]
-                    let v01 = src[sOff + y1 * srcSize + x0]
-                    let v11 = src[sOff + y1 * srcSize + x1]
-                    out[dOff + y * dstSize + x] = (v00 * (1 - ax) + v10 * ax) * (1 - ay) + (v01 * (1 - ax) + v11 * ax) * ay
-                }
-            }
-        }
-        return out
     }
 }
