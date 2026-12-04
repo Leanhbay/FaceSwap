@@ -103,6 +103,19 @@ final class FaceDetector {
         if needsRescue {
             faces = rescueAndRefineSmallFaces(pixelBuffer: pixelBuffer, existing: faces, width: w, height: h, allowTiledSearch: faces.isEmpty)
         }
+
+        // v9.5 Disney EGSR 2020 Multi-Shift Landmark Ensemble for high-res close-ups (>= 200px):
+        // Averages landmarks across +-3px shifted ROIs to cut high-res landmark variance to sub-pixel stability!
+        if faces.contains(where: { min($0.box.width, $0.box.height) >= 200 }) {
+            let fullCI = CIImage(cvPixelBuffer: pixelBuffer)
+            let fullRect = CGRect(x: 0, y: 0, width: w, height: h)
+            faces = faces.map { f in
+                if min(f.box.width, f.box.height) >= 200 {
+                    return refineCloseUpMultiShift(fullCI: fullCI, frameRect: fullRect, base: f)
+                }
+                return f
+            }
+        }
         return faces.sorted { $0.area > $1.area }
     }
 
@@ -175,6 +188,43 @@ final class FaceDetector {
         }
 
         return result
+    }
+
+    /// Disney Research (EGSR 2020) Multi-Shift Landmark Ensemble:
+    /// Evaluates two +-3px shifted crops around high-res faces and averages the 5 alignment points for sub-pixel lock.
+    private func refineCloseUpMultiShift(fullCI: CIImage, frameRect: CGRect, base: DetectedFace) -> DetectedFace {
+        guard base.points.count == 5 else { return base }
+        let shifts: [(CGFloat, CGFloat)] = [(-3.0, -2.0), (3.0, 2.0)]
+        var sumPts = base.points.map { CGPoint(x: $0.x * 0.5, y: $0.y * 0.5) }
+        var totalW: CGFloat = 0.5
+        for (dx, dy) in shifts {
+            let shiftedBox = base.box.offsetBy(dx: dx, dy: dy)
+            if let est = detectInMagnifiedROI(fullCI: fullCI, frameRect: frameRect, approxBox: shiftedBox),
+               est.points.count == 5,
+               Self.iou(est.box, base.box) > 0.65 {
+                for i in 0..<5 {
+                    sumPts[i].x += est.points[i].x * 0.25
+                    sumPts[i].y += est.points[i].y * 0.25
+                }
+                totalW += 0.25
+            }
+        }
+        guard totalW > 0.51 else { return base }
+        let invW = 1.0 / totalW
+        let avgPts = sumPts.map { CGPoint(x: $0.x * invW, y: $0.y * invW) }
+        return DetectedFace(
+            box: base.box,
+            points: avgPts,
+            contourPoints: base.contourPoints,
+            innerMouthPoints: base.innerMouthPoints,
+            leftEyePoints: base.leftEyePoints,
+            rightEyePoints: base.rightEyePoints,
+            expression: base.expression,
+            geometry: base.geometry,
+            score: base.score,
+            yawDeg: base.yawDeg,
+            pitchDeg: base.pitchDeg
+        )
     }
 
     private func detectInMagnifiedROI(fullCI: CIImage, frameRect: CGRect, approxBox: CGRect) -> DetectedFace? {

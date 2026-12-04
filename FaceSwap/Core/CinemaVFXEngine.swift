@@ -611,6 +611,166 @@ enum CinemaVFXEngine {
             }
         }
     }
+
+    // MARK: - [v9.5] Mutual Inter-Face Occlusion Exclusion (#5)
+
+    /// Excludes any closer/foreground person's expanded head & hair ellipse from the background person's swap mask
+    /// so a person standing behind NEVER bleeds over the hair, ear, or cheek of the person in front!
+    static func applyMutualFaceExclusion(mask: inout [Float],
+                                         toFace: Similarity,
+                                         frontHeadBoxes: [CGRect],
+                                         size: Int) {
+        let plane = size * size
+        guard !frontHeadBoxes.isEmpty, mask.count == plane else { return }
+
+        for fb in frontHeadBoxes {
+            // Project foreground head center & expanded hair/ear ellipse into background face's aligned crop space
+            let centerInCrop = toFace.apply(CGPoint(x: fb.midX, y: fb.midY - fb.height * 0.08))
+            let rx = max(6.0, Float(fb.width * toFace.scale) * 0.64)
+            let ry = max(8.0, Float(fb.height * toFace.scale) * 0.74)
+            let cx = Float(centerInCrop.x)
+            let cy = Float(centerInCrop.y)
+
+            let x0 = max(0, Int(floor(cx - rx * 1.15)))
+            let x1 = min(size - 1, Int(ceil(cx + rx * 1.15)))
+            let y0 = max(0, Int(floor(cy - ry * 1.15)))
+            let y1 = min(size - 1, Int(ceil(cy + ry * 1.15)))
+            guard x1 > x0, y1 > y0 else { continue }
+
+            for y in y0...y1 {
+                let dy = (Float(y) - cy) / ry
+                let row = y * size
+                for x in x0...x1 {
+                    let dx = (Float(x) - cx) / rx
+                    let d = sqrt(dx * dx + dy * dy)
+                    if d < 1.12 {
+                        let t = max(0.0, min(1.0, (d - 0.88) / 0.24))
+                        let smooth = t * t * (3.0 - 2.0 * t)
+                        mask[row + x] *= smooth
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - [v9.5] Optical Chroma 4:2:0 Subsampling & Lens Chromatic Aberration Match (#7)
+
+    /// Matches real phone/camera H.264/HEVC 4:2:0 chroma softness and subtle radial R/B lens chromatic aberration
+    /// (FreqBlender / Deepfake Forensic principles) so swapped faces share identical optical/codec signatures with the scene!
+    static func applyOpticalChromaAndAberrationMatch(orig: [Float],
+                                                     gen: inout [Float],
+                                                     mask: [Float],
+                                                     size: Int,
+                                                     frameNormX: Float,
+                                                     frameNormY: Float) {
+        let plane = size * size
+        guard orig.count == plane * 3, gen.count == plane * 3, mask.count == plane else { return }
+
+        // 1. Convert gen to YCbCr, softly low-pass Cb/Cr (radius 1) to match H.264 4:2:0 chroma bandwidth while keeping Y razor-sharp!
+        var yBuf = [Float](repeating: 0, count: plane)
+        var cbBuf = [Float](repeating: 0, count: plane)
+        var crBuf = [Float](repeating: 0, count: plane)
+        for i in 0..<plane {
+            let r = gen[i], g = gen[plane + i], b = gen[2 * plane + i]
+            let y  =  0.299 * r + 0.587 * g + 0.114 * b
+            yBuf[i]  = y
+            cbBuf[i] = -0.168736 * r - 0.331264 * g + 0.500000 * b
+            crBuf[i] =  0.500000 * r - 0.418688 * g - 0.081312 * b
+        }
+        let cbSoft = FaceFusionMasker.boxBlurMask(cbBuf, size: size, radius: 1)
+        let crSoft = FaceFusionMasker.boxBlurMask(crBuf, size: size, radius: 1)
+
+        // Blend 45% of 4:2:0-matched chroma so color edges never look artificially sharper than compressed video
+        for i in 0..<plane {
+            let w = mask[i] * 0.45
+            if w <= 0.01 { continue }
+            let y  = yBuf[i]
+            let cb = cbBuf[i] * (1 - w) + cbSoft[i] * w
+            let cr = crBuf[i] * (1 - w) + crSoft[i] * w
+            gen[i]             = min(max(y + 1.402 * cr, 0), 1)
+            gen[plane + i]     = min(max(y - 0.344136 * cb - 0.714136 * cr, 0), 1)
+            gen[2 * plane + i] = min(max(y + 1.772 * cb, 0), 1)
+        }
+
+        // 2. Subtle radial lens Chromatic Aberration (sub-pixel R/B shift when face is off-center in lens FOV)
+        let rxOff = (frameNormX - 0.5) * 1.15
+        let ryOff = (frameNormY - 0.5) * 1.15
+        let caMag = hypot(rxOff, ryOff)
+        guard caMag > 0.14 else { return }
+
+        let shiftR_x = min(max(rxOff * 0.65, -0.75), 0.75)
+        let shiftR_y = min(max(ryOff * 0.65, -0.75), 0.75)
+        let shiftB_x = -shiftR_x
+        let shiftB_y = -shiftR_y
+
+        let srcR = Array(gen[0..<plane])
+        let srcB = Array(gen[(2 * plane)..<(3 * plane)])
+
+        func sampleChan(_ ch: [Float], fx: Float, fy: Float) -> Float {
+            let cx = min(max(fx, 0), Float(size - 1))
+            let cy = min(max(fy, 0), Float(size - 1))
+            let x0 = Int(cx), y0 = Int(cy)
+            let x1 = min(x0 + 1, size - 1), y1 = min(y0 + 1, size - 1)
+            let ax = cx - Float(x0), ay = cy - Float(y0)
+            let top = ch[y0 * size + x0] * (1 - ax) + ch[y0 * size + x1] * ax
+            let bot = ch[y1 * size + x0] * (1 - ax) + ch[y1 * size + x1] * ax
+            return top * (1 - ay) + bot * ay
+        }
+
+        for y in 1..<(size - 1) {
+            let row = y * size
+            for x in 1..<(size - 1) {
+                let i = row + x
+                let m = mask[i]
+                if m < 0.05 { continue }
+                let nr = sampleChan(srcR, fx: Float(x) + shiftR_x, fy: Float(y) + shiftR_y)
+                let nb = sampleChan(srcB, fx: Float(x) + shiftB_x, fy: Float(y) + shiftB_y)
+                gen[i]             = gen[i] * (1 - m * 0.55) + nr * (m * 0.55)
+                gen[2 * plane + i] = gen[2 * plane + i] * (1 - m * 0.55) + nb * (m * 0.55)
+            }
+        }
+    }
+
+    // MARK: - [v9.5] Disney EGSR 2020 Local Contrast Normalization Before Multi-Band Blending (#8)
+
+    /// Gently matches local 9x9 luminance contrast of `gen` to `orig` inside `mask` right before Laplacian blending
+    /// so nose shadows, eye sockets, and cheek highlights sit in the exact same dynamic range as the real footage!
+    static func applyLocalContrastNorm(orig: [Float], gen: inout [Float], mask: [Float], size: Int, strength: Float = 0.35) {
+        let plane = size * size
+        guard strength > 0.01, orig.count == plane * 3, gen.count == plane * 3, mask.count == plane else { return }
+
+        var oL = [Float](repeating: 0, count: plane)
+        var gL = [Float](repeating: 0, count: plane)
+        for i in 0..<plane {
+            oL[i] = 0.299 * orig[i] + 0.587 * orig[plane + i] + 0.114 * orig[2 * plane + i]
+            gL[i] = 0.299 * gen[i]  + 0.587 * gen[plane + i]  + 0.114 * gen[2 * plane + i]
+        }
+        let rad = max(3, size / 48)
+        let oMean = FaceFusionMasker.boxBlurMask(oL, size: size, radius: rad)
+        let gMean = FaceFusionMasker.boxBlurMask(gL, size: size, radius: rad)
+
+        var oDev = [Float](repeating: 0, count: plane)
+        var gDev = [Float](repeating: 0, count: plane)
+        for i in 0..<plane {
+            oDev[i] = abs(oL[i] - oMean[i])
+            gDev[i] = abs(gL[i] - gMean[i])
+        }
+        let oStd = FaceFusionMasker.boxBlurMask(oDev, size: size, radius: rad)
+        let gStd = FaceFusionMasker.boxBlurMask(gDev, size: size, radius: rad)
+
+        for i in 0..<plane {
+            let w = mask[i] * strength
+            if w <= 0.01 { continue }
+            let ratio = min(max((oStd[i] + 0.018) / (gStd[i] + 0.018), 0.78), 1.28)
+            let gain = 1.0 + (ratio - 1.0) * w
+            let gm = gMean[i]
+            for c in 0..<3 {
+                let off = c * plane + i
+                let v = gm + (gen[off] - gm) * gain
+                gen[off] = min(max(v, 0.0), 1.0)
+            }
+        }
+    }
 }
 
 // MARK: - [v9.4] Sliding-Window Temporal Lighting & Local-Contrast Lock

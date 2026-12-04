@@ -25,13 +25,17 @@ final class MetalFaceProcessor {
     private let device: MTLDevice?
     private let queue: MTLCommandQueue?
     private let postPSO: MTLComputePipelineState?
-    private var emaOrigMean: SIMD3<Float>?
-    private var emaOrigStd: SIMD3<Float>?
-    private var emaGenMean: SIMD3<Float>?
-    private var emaGenStd: SIMD3<Float>?
+    private struct ColorEMAState {
+        var origMean: SIMD3<Float>
+        var origStd: SIMD3<Float>
+        var genMean: SIMD3<Float>
+        var genStd: SIMD3<Float>
+    }
+    // v9.5: Per-Target isolated LAB temporal EMA (zero cross-face color flickering on multi-person videos!)
+    private var colorStates: [Int: ColorEMAState] = [:]
 
     func resetColorTemporalState() {
-        emaOrigMean = nil; emaOrigStd = nil; emaGenMean = nil; emaGenStd = nil
+        colorStates.removeAll()
     }
 
     init() {
@@ -55,7 +59,8 @@ final class MetalFaceProcessor {
                  skinSmooth: Float,
                  brightness: Float,
                  warmth: Float,
-                 grainAmount: Float = 0.09) {
+                 grainAmount: Float = 0.09,
+                 targetIndex: Int = 0) {
         let plane = size * size
         guard orig.count == plane * 3, gen.count == plane * 3, mask.count == plane else { return }
 
@@ -74,17 +79,16 @@ final class MetalFaceProcessor {
         let oStd: SIMD3<Float>
         let gMean: SIMD3<Float>
         let gStd: SIMD3<Float>
-        if let pm = emaOrigMean, let ps = emaOrigStd, let pgm = emaGenMean, let pgs = emaGenStd,
-           abs(rawOM.x - pm.x) < 18.0 {
+        if let st = colorStates[targetIndex], abs(rawOM.x - st.origMean.x) < 18.0 {
             let a: Float = 0.35
-            oMean = pm * (1 - a) + rawOM * a
-            oStd  = ps * (1 - a) + rawOS * a
-            gMean = pgm * (1 - a) + rawGM * a
-            gStd  = pgs * (1 - a) + rawGS * a
+            oMean = st.origMean * (1 - a) + rawOM * a
+            oStd  = st.origStd  * (1 - a) + rawOS * a
+            gMean = st.genMean  * (1 - a) + rawGM * a
+            gStd  = st.genStd   * (1 - a) + rawGS * a
         } else {
             oMean = rawOM; oStd = rawOS; gMean = rawGM; gStd = rawGS
         }
-        emaOrigMean = oMean; emaOrigStd = oStd; emaGenMean = gMean; emaGenStd = gStd
+        colorStates[targetIndex] = ColorEMAState(origMean: oMean, origStd: oStd, genMean: gMean, genStd: gStd)
         let illumDelta = colorMatch
             ? Self.computeLowFreqIllumDelta(orig: orig, gen: gen, mask: mask, oMean: oMean, gMean: gMean, size: size)
             : [Float](repeating: 0, count: plane * 3)

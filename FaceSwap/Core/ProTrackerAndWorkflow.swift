@@ -38,9 +38,18 @@ final class KalmanBox2D {
     private var h: CGFloat = 0
     private var vx: CGFloat = 0
     private var vy: CGFloat = 0
+    private var lastObsX: CGFloat = 0
+    private var lastObsY: CGFloat = 0
     private var initialized = false
 
-    func reset() { initialized = false; vx = 0; vy = 0 }
+    func reset() { initialized = false; vx = 0; vy = 0; lastObsX = 0; lastObsY = 0 }
+
+    /// v9.5 BoT-SORT Camera Motion Compensation (CMC): shifts tracked state by global camera pan/tilt.
+    func applyCameraShift(dx: CGFloat, dy: CGFloat) {
+        guard initialized else { return }
+        cx += dx; cy += dy
+        lastObsX += dx; lastObsY += dy
+    }
 
     func predict() -> CGRect? {
         guard initialized else { return nil }
@@ -54,9 +63,26 @@ final class KalmanBox2D {
     /// Returns instantaneous head velocity `(vx, vy)` in frame pixels/frame (for [01] Motion Blur!).
     var velocity: (vx: CGFloat, vy: CGFloat) { (vx, vy) }
 
+    /// v9.5 OC-SORT Observation-Centric Virtual Trajectory Re-Acquisition:
+    /// Fixes accumulated Kalman velocity drift after multi-frame occlusion/non-linear turns!
+    func reacquire(box: CGRect, missedFrames: Int) -> CGRect {
+        guard initialized, missedFrames > 0 else { return update(box: box) }
+        let ncx = box.midX, ncy = box.midY
+        let span = CGFloat(max(1, missedFrames + 1))
+        // Compute true observation-centric velocity along virtual trajectory from last real observation
+        vx = (ncx - lastObsX) / span
+        vy = (ncy - lastObsY) / span
+        cx = ncx; cy = ncy
+        w = w * 0.30 + box.width * 0.70
+        h = h * 0.30 + box.height * 0.70
+        lastObsX = ncx; lastObsY = ncy
+        return CGRect(x: cx - w * 0.5, y: cy - h * 0.5, width: w, height: h)
+    }
+
     func update(box: CGRect) -> CGRect {
         if !initialized {
             cx = box.midX; cy = box.midY; w = box.width; h = box.height
+            lastObsX = cx; lastObsY = cy
             vx = 0; vy = 0; initialized = true
             return box
         }
@@ -67,7 +93,143 @@ final class KalmanBox2D {
         cy = cy * 0.25 + ncy * 0.75
         w  = w  * 0.35 + box.width * 0.65
         h  = h  * 0.35 + box.height * 0.65
+        lastObsX = ncx; lastObsY = ncy
         return CGRect(x: cx - w * 0.5, y: cy - h * 0.5, width: w, height: h)
+    }
+}
+
+// MARK: - [v9.5] Exact Hungarian (Kuhn-Munkres) Optimal Global Assignment for Multi-Face Tracking
+
+enum HungarianMatcher {
+    /// Solves the global minimum-cost bipartite assignment between `rows` (targets) and `cols` (detected faces).
+    /// Returns array of `(row, col)` pairs that globally minimize total cost (eliminates multi-face ID switching!).
+    static func solve(costMatrix: [[Float]]) -> [(row: Int, col: Int)] {
+        let numRows = costMatrix.count
+        guard numRows > 0 else { return [] }
+        let numCols = costMatrix[0].count
+        guard numCols > 0 else { return [] }
+
+        let dim = max(numRows, numCols)
+        let padVal: Float = 1e4
+        var a = [[Float]](repeating: [Float](repeating: padVal, count: dim + 1), count: dim + 1)
+        for i in 0..<numRows {
+            for j in 0..<numCols {
+                a[i + 1][j + 1] = costMatrix[i][j]
+            }
+        }
+
+        var u = [Float](repeating: 0, count: dim + 1)
+        var v = [Float](repeating: 0, count: dim + 1)
+        var p = [Int](repeating: 0, count: dim + 1)
+        var way = [Int](repeating: 0, count: dim + 1)
+
+        for i in 1...dim {
+            p[0] = i
+            var j0 = 0
+            var minv = [Float](repeating: Float.greatestFiniteMagnitude, count: dim + 1)
+            var used = [Bool](repeating: false, count: dim + 1)
+            repeat {
+                used[j0] = true
+                let i0 = p[j0]
+                var delta = Float.greatestFiniteMagnitude
+                var j1 = 0
+                for j in 1...dim where !used[j] {
+                    let cur = a[i0][j] - u[i0] - v[j]
+                    if cur < minv[j] {
+                        minv[j] = cur
+                        way[j] = j0
+                    }
+                    if minv[j] < delta {
+                        delta = minv[j]
+                        j1 = j
+                    }
+                }
+                for j in 0...dim {
+                    if used[j] {
+                        u[p[j]] += delta
+                        v[j] -= delta
+                    } else {
+                        minv[j] -= delta
+                    }
+                }
+                j0 = j1
+            } while p[j0] != 0
+
+            repeat {
+                let j1 = way[j0]
+                p[j0] = p[j1]
+                j0 = j1
+            } while j0 != 0
+        }
+
+        var pairs: [(row: Int, col: Int)] = []
+        for j in 1...dim {
+            let r = p[j] - 1
+            let c = j - 1
+            if r >= 0 && r < numRows && c >= 0 && c < numCols {
+                pairs.append((row: r, col: c))
+            }
+        }
+        return pairs
+    }
+}
+
+// MARK: - [v9.5] BoT-SORT Camera Motion Compensation (CMC) Global Pan/Tilt Estimator
+
+final class CameraMotionEstimator {
+    private let gridW = 32
+    private let gridH = 18
+    private var prevGrid: [Float] = []
+
+    func reset() { prevGrid.removeAll() }
+
+    /// Estimates global background camera pan/tilt `(dx, dy)` in full-frame pixels via coarse 32x18 block matching.
+    func estimateShift(framePtr: UnsafePointer<UInt8>, width: Int, height: Int, bpr: Int) -> (dx: CGFloat, dy: CGFloat) {
+        var cur = [Float](repeating: 0, count: gridW * gridH)
+        let sx = max(1, width / gridW)
+        let sy = max(1, height / gridH)
+        for gy in 0..<gridH {
+            let py = min(height - 1, gy * sy + sy / 2)
+            let row = py * bpr
+            for gx in 0..<gridW {
+                let px = min(width - 1, gx * sx + sx / 2) * 4
+                cur[gy * gridW + gx] = (0.114 * Float(framePtr[row + px]) + 0.587 * Float(framePtr[row + px + 1]) + 0.299 * Float(framePtr[row + px + 2])) / 255.0
+            }
+        }
+        defer { prevGrid = cur }
+        guard prevGrid.count == cur.count else { return (0, 0) }
+
+        var bestSAD: Float = 1e9
+        var bestDx = 0, bestDy = 0
+        // Search +-2 grid cells (~+-6% of frame width/height) using outer border + upper background cells
+        for dy in -2...2 {
+            for dx in -2...2 {
+                var sad: Float = 0
+                var cnt = 0
+                for gy in 2..<(gridH - 2) {
+                    for gx in 2..<(gridW - 2) {
+                        // Prioritize background border ring (ignore center subject region)
+                        let isBorder = (gy < 5 || gy > gridH - 5 || gx < 6 || gx > gridW - 6)
+                        if !isBorder { continue }
+                        let v1 = cur[gy * gridW + gx]
+                        let v0 = prevGrid[(gy - dy) * gridW + (gx - dx)]
+                        sad += abs(v1 - v0)
+                        cnt += 1
+                    }
+                }
+                if cnt > 0 {
+                    let avg = sad / Float(cnt)
+                    if avg < bestSAD {
+                        bestSAD = avg
+                        bestDx = dx
+                        bestDy = dy
+                    }
+                }
+            }
+        }
+        // Only apply CMC if background match is confident (not a scene cut)
+        guard bestSAD < 0.14 else { return (0, 0) }
+        return (CGFloat(bestDx * sx), CGFloat(bestDy * sy))
     }
 }
 
