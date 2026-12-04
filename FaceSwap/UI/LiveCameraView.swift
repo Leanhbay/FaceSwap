@@ -52,6 +52,17 @@ struct LiveCameraTabView: View {
                         .padding(.horizontal, 10).padding(.vertical, 6)
                         .liquidGlassPill(isActive: cam.isRunning, accent: .green)
 
+                        if cam.isRecording {
+                            HStack(spacing: 5) {
+                                Circle().fill(Color.red).frame(width: 7, height: 7)
+                                Text(String(format: "REC %02d:%02d", cam.recordSeconds / 60, cam.recordSeconds % 60))
+                                    .font(.system(size: 11, weight: .bold).monospacedDigit())
+                                    .foregroundStyle(.white)
+                            }
+                            .padding(.horizontal, 10).padding(.vertical, 6)
+                            .liquidGlassPill(isActive: true, accent: .red)
+                        }
+
                         Spacer()
 
                         Button { cam.swapEnabled.toggle() } label: {
@@ -97,12 +108,25 @@ struct LiveCameraTabView: View {
                         .disabled(!cam.isRunning && activePoses.isEmpty)
 
                         if cam.isRunning {
+                            Button { cam.toggleRecording() } label: {
+                                HStack(spacing: 6) {
+                                    Circle()
+                                        .fill(cam.isRecording ? Color.white : Color.red)
+                                        .frame(width: 9, height: 9)
+                                    Text(cam.isRecording ? "Dừng quay" : "Quay").font(.caption.bold())
+                                }
+                                .padding(.horizontal, 14).padding(.vertical, 10)
+                                .foregroundStyle(cam.isRecording ? .white : .red)
+                                .liquidGlassPill(isActive: true, accent: .red)
+                            }
+                            .buttonStyle(.plain)
+
                             Button { cam.saveSnapshotToPhotos() } label: {
                                 HStack(spacing: 6) {
                                     FSIcon(kind: .save, size: 13, lineWidth: 1.8)
                                     Text("Chụp").font(.caption.bold())
                                 }
-                                .padding(.horizontal, 16).padding(.vertical, 10)
+                                .padding(.horizontal, 14).padding(.vertical, 10)
                                 .foregroundStyle(.green)
                                 .liquidGlassPill(isActive: true, accent: .green)
                             }
