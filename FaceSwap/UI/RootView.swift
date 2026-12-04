@@ -677,7 +677,7 @@ struct RootView: View {
                     }
                     VStack(alignment: .leading, spacing: 2) {
                         HStack {
-                            Text(vm.hasEnhancer ? "GPEN 256" : "Độ nét").font(.caption2).foregroundStyle(.white.opacity(0.75))
+                            Text(FaceModels.hasGPEN512 ? "GPEN 512" : (vm.hasEnhancer ? "GPEN 256" : "Độ nét")).font(.caption2).foregroundStyle(.white.opacity(0.75))
                             Spacer()
                             Text("\(Int((vm.hasEnhancer ? vm.options.enhancerBlend : vm.options.sharpenStrength) * 100))%").font(.caption2.monospacedDigit().bold())
                         }
@@ -747,6 +747,9 @@ struct RootView: View {
                     glassToggle("Giữ răng/miệng", icon: .smile, isOn: $vm.options.preserveInnerMouth)
                     glassToggle("Giữ ánh mắt", icon: .faces, isOn: $vm.options.restoreEyes)
                     glassToggle("Viền hàm 76 điểm", icon: .shield, isOn: $vm.options.contourMask)
+                    glassToggle("Lưới 68 điểm AI", icon: .faces, isOn: $vm.options.dense68Landmarks)
+                    glassToggle("Hòa trộn 3 tầng", icon: .spark, isOn: $vm.options.laplacianBlend)
+                    glassToggle("Optical Flow", icon: .tune, isOn: $vm.options.opticalFlowSmooth)
                     glassToggle("Màu da", icon: .color, isOn: $vm.options.colorMatch)
                     glassToggle("Nét 2x (512)", icon: .spark, isOn: $vm.options.detailBoost2x)
                     glassToggle("Chống rung", icon: .tune, isOn: $vm.options.temporalSmooth)
