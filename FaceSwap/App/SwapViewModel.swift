@@ -115,6 +115,8 @@ final class SwapViewModel: ObservableObject {
 
     var modelsReady: Bool { FaceModels.isReady }
     var hasEnhancer: Bool { FaceModels.enhancer != nil }
+    var hasExpressionRestorer: Bool { FaceModels.hasExpressionRestorer }
+    var hasFrameEnhancer: Bool { FaceModels.hasFrameEnhancer }
     var hasHyperSwap: Bool { FaceModels.hasHyperSwap }
     var hasXSeg: Bool { FaceModels.occluder != nil }
     var hasBiSeNet: Bool { FaceModels.faceParser != nil }
