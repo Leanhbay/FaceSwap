@@ -22,6 +22,7 @@ final class ExpressionRestorer {
     private let featureModel: MLModel?
     private let motionModel: MLModel?
     private let generatorModel: MLModel?
+    private let stitcherModel: MLModel?
 
     private let featureInName: String
     private let featureOutName: String
@@ -95,11 +96,12 @@ final class ExpressionRestorer {
 
     init() {
         let cfg = MLModelConfiguration()
-        cfg.computeUnits = .all
+        cfg.computeUnits = .cpuAndGPU
 
         let fMod = FaceModels.lpFeature.flatMap { try? MLModel(contentsOf: $0, configuration: cfg) }
         let mMod = FaceModels.lpMotion.flatMap { try? MLModel(contentsOf: $0, configuration: cfg) }
         let gMod = FaceModels.lpGenerator.flatMap { try? MLModel(contentsOf: $0, configuration: cfg) }
+        self.stitcherModel = FaceModels.lpStitcher.flatMap { try? MLModel(contentsOf: $0, configuration: cfg) }
 
         if let fMod, let mMod, let gMod,
            let fIn = fMod.modelDescription.inputDescriptionsByName.first?.key,
@@ -289,6 +291,34 @@ final class ExpressionRestorer {
               let dstArr = try? MLUtil.makeInput(shape: [1, 21, 3]) else { return nil }
         MLUtil.fill(srcArr, with: targetPoints)
         MLUtil.fill(dstArr, with: tempPoints)
+
+        // 4b. Apply LivePortrait Stitching MLP when bundled (aligns transformed jaw/head seamlessly)
+        if let stMod = stitcherModel,
+           let stIn = stMod.modelDescription.inputDescriptionsByName.first?.key,
+           let stOut = stMod.modelDescription.outputDescriptionsByName.first?.key,
+           let stArr = try? MLUtil.makeInput(shape: [1, 126]) {
+            var cat126 = [Float](repeating: 0, count: 126)
+            for i in 0..<63 {
+                cat126[i] = tempPoints[i]
+                cat126[63 + i] = targetPoints[i]
+            }
+            MLUtil.fill(stArr, with: cat126)
+            if let stProv = try? MLDictionaryFeatureProvider(dictionary: [stIn: MLFeatureValue(multiArray: stArr)]),
+               let stRes = try? stMod.prediction(from: stProv),
+               let deltaArr = stRes.featureValue(for: stOut)?.multiArrayValue {
+                let dVals = MLUtil.readFloats(deltaArr)
+                if dVals.count >= 65 {
+                    let dx = dVals[63], dy = dVals[64]
+                    for pt in 0..<21 {
+                        let i = pt * 3
+                        targetPoints[i + 0] += dVals[i + 0] + dx
+                        targetPoints[i + 1] += dVals[i + 1] + dy
+                        targetPoints[i + 2] += dVals[i + 2]
+                    }
+                    MLUtil.fill(srcArr, with: targetPoints)
+                }
+            }
+        }
 
         // 5. Generate restored 512x512 face crop
         guard let gProv = try? MLDictionaryFeatureProvider(dictionary: [

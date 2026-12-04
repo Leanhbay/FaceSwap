@@ -11,6 +11,9 @@ final class FaceFusionMasker {
     private let xsegOutName: String?
     private let xsegNHWC: Bool
     private var xsegInput: MLMultiArray?
+    private let xsegExtraModel: MLModel?
+    private let xsegExtraInName: String?
+    private let xsegExtraOutName: String?
 
     private let bisenetModel: MLModel?
     private let bisenetInName: String?
@@ -38,6 +41,18 @@ final class FaceFusionMasker {
             self.xsegInput = try? MLUtil.makeInput(shape: isNHWC ? [1, 256, 256, 3] : [1, 3, 256, 256])
         } else {
             self.xsegModel = nil; self.xsegInName = nil; self.xsegOutName = nil; self.xsegNHWC = true; self.xsegInput = nil
+        }
+
+        // Load secondary XSeg-3 Neural Occluder for Dual-XSeg Ensemble (FaceFusion `many` mode)
+        if let url3 = FaceModels.occluderExtra,
+           let m3 = try? MLModel(contentsOf: url3, configuration: cfg),
+           let inp3 = m3.modelDescription.inputDescriptionsByName.first,
+           let out3 = m3.modelDescription.outputDescriptionsByName.first {
+            self.xsegExtraModel = m3
+            self.xsegExtraInName = inp3.key
+            self.xsegExtraOutName = out3.key
+        } else {
+            self.xsegExtraModel = nil; self.xsegExtraInName = nil; self.xsegExtraOutName = nil
         }
 
         // Load BiSeNet ResNet-34/18 19-Class Face Parser (512x512)
@@ -129,6 +144,30 @@ final class FaceFusionMasker {
             else { p = min(max(v, 0.0), 1.0) }
             mask256[i] = p
             sumM += p
+        }
+        // Dual-XSeg Ensemble: intersect with XSeg-3 when bundled for ultra-clean hands/glasses/tongue separation
+        if let m3 = xsegExtraModel, let in3 = xsegExtraInName, let out3 = xsegExtraOutName,
+           let prov3 = try? MLDictionaryFeatureProvider(dictionary: [in3: MLFeatureValue(multiArray: arr)]),
+           let res3 = try? m3.prediction(from: prov3),
+           let arr3 = res3.featureValue(for: out3)?.multiArrayValue {
+            let raw3 = MLUtil.readFloats(arr3)
+            if raw3.count >= plane {
+                var sum3: Float = 0
+                var tmp3 = [Float](repeating: 1.0, count: plane)
+                for i in 0..<plane {
+                    let v = raw3[i]
+                    let p: Float = !v.isFinite ? 1.0 : ((v < -0.5 || v > 1.5) ? (1.0 / (1.0 + exp(-min(max(v, -12.0), 12.0)))) : min(max(v, 0.0), 1.0))
+                    tmp3[i] = p
+                    sum3 += p
+                }
+                if (sum3 / Float(plane)) >= 0.08 {
+                    sumM = 0
+                    for i in 0..<plane {
+                        mask256[i] = min(mask256[i], tmp3[i])
+                        sumM += mask256[i]
+                    }
+                }
+            }
         }
         // Safety guard: if XSeg collapsed (< 8% active area in extreme dark), return nil to keep clean boxMask
         if (sumM / Float(plane)) < 0.08 { return nil }

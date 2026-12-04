@@ -26,11 +26,17 @@ enum FaceModels {
     static var hyperSwapper: URL? { url("hyperswap_256") }
     static var swapper: URL? { url("inswapper") }
     static var recognizer: URL? { url("w600k_r50") }
-    static var enhancer: URL? { url("gpen_256") ?? url("gfpgan") }
+    static var enhancer: URL? { url("gpen_512") ?? url("gpen_256") ?? url("gfpgan") }
+    static var hasGPEN512: Bool { url("gpen_512") != nil }
     static var occluder: URL? { url("xseg_1") }
+    static var occluderExtra: URL? { url("xseg_3") }
     static var faceParser: URL? { url("bisenet_18") }
+    static var landmarker68: URL? { url("fan68") }
     static var lpFeature: URL? { url("lp_feature") }
     static var lpMotion: URL? { url("lp_motion") }
+    static var lpStitcher: URL? { url("lp_stitcher") }
+    static var lpEyeRetargeter: URL? { url("lp_eye_retarget") }
+    static var lpLipRetargeter: URL? { url("lp_lip_retarget") }
     static var lpGenerator: URL? { url("lp_generator") }
     static var frameEnhancerSpan: URL? { url("span_x4") }
     static var frameEnhancerESRGAN: URL? { url("realesrgan_x2") }

@@ -53,6 +53,9 @@ struct SwapOptions {
     var restoreEyesBlend: Float = 0.35   // 0..1 natural eye sparkle blend
     var contourMask: Bool = true         // Vision 76-point jawline/cheek/chin polygon mask
     var textureTransfer: Float = 0.30    // VisoMaster-style high-freq skin pore texture transfer
+    var laplacianBlend: Bool = true      // True 3-Level Laplacian Pyramid Multi-Band Blending
+    var opticalFlowSmooth: Bool = true   // Motion-compensated optical-flow temporal consistency
+    var dense68Landmarks: Bool = true    // FaceFusion 2DFAN4 68-point 3D facial landmarker
     var faceDebugger: Bool = false       // FaceFusion Face Debugger overlay (boxes + landmarks)
     var expressionRestorer: Bool = false // FaceFusion LivePortrait expression restorer
     var expressionFactor: Float = 0.80   // FaceFusion default 80%
@@ -326,6 +329,7 @@ final class VideoPipeline {
 
         // FaceFusion Composable Mask Engine (Box Mask + XSeg Occluder + BiSeNet 19-Class Parser)
         let masker = FaceFusionMasker()
+        let landmarker68: DenseFaceLandmarker? = options.dense68Landmarks ? DenseFaceLandmarker() : nil
         let expressionRestorer: ExpressionRestorer? = options.expressionRestorer ? ExpressionRestorer() : nil
         let frameEnhancer: FrameEnhancer? = (options.frameEnhancer && options.frameEnhancerBlend > 0.01) ? FrameEnhancer() : nil
         let ellipse256 = FaceFusionMasker.createBoxMask(size: 256, blur: options.maskBlur, paddingPct: 2)
@@ -381,6 +385,7 @@ final class VideoPipeline {
 
         let tracker = TargetTracker(targets: targets)
         var prevFaceCache: [Int: [Float]] = [:]
+        var prevOrigCache: [Int: [Float]] = [:]
         let totalFrames = max(1, Int((clipDuration * Double(nominalFPS)).rounded()))
         let nominalDt = 1.0 / Double(nominalFPS)
         var frameIndex = 0
@@ -514,16 +519,31 @@ final class VideoPipeline {
                                         }
                                         // Check occlusion ratio: skip GPEN when heavy accessories/hands cover >28% of face
                                         // so GPEN never hallucinates blurry/noisy texture over glasses frames or fingers!
+                                        // Optional 2DFAN4 68-point 3D facial landmarker refinement for exact jaw/eye/lip polygons
+                                        let lm68 = landmarker68?.detect(planarRGB: orig256, size: 256)
+                                        if let lm68, options.contourMask,
+                                           let cm68 = FaceFusionMasker.createLandmarkContourMask(contourPoints: lm68.jawContour, toFace: .identity, size: 256, blur: options.maskBlur) {
+                                            for i in 0..<mask.count { mask[i] = min(mask[i], cm68[i]) }
+                                        }
+
                                         let preVis = mask.reduce(Float(0), +) / Float(max(1, mask.count))
                                         let effectiveGpenWeight: Float = preVis < 0.18 ? 0.0 : options.enhancerBlend
+                                        var activeOrig = orig256
+                                        var activeMask = mask
+                                        var activeToFace = to256
                                         if let enh = enhancer, effectiveGpenWeight > 0.05,
                                            let res = try? enh.enhance(face: face, srcSize: 256, weight: effectiveGpenWeight),
-                                           res.size == 256 {
+                                           (res.size == 256 || res.size == 512) {
                                             face = res.pixels
                                             outSize = res.size
+                                            if outSize == 512 {
+                                                ImageOps.upscaleBicubic(src: orig256, fromSize: 256, toSize: 512, out: &activeOrig)
+                                                activeMask = FaceFusionMasker.resizeMask(mask, fromSize: 256, toSize: 512)
+                                                activeToFace = FaceAlign.similarity(from: m.smoothPoints, to: FaceAlign.template(size: 512)) ?? to256
+                                            }
                                         }
                                         if let expRestorer = expressionRestorer {
-                                            face = expRestorer.restore(origPlanarRGB: orig256,
+                                            face = expRestorer.restore(origPlanarRGB: activeOrig,
                                                                        swappedPlanarRGB: face,
                                                                        size: outSize,
                                                                        factor: options.expressionFactor,
@@ -531,7 +551,7 @@ final class VideoPipeline {
                                                                        lowerFace: options.expressionLowerFace)
                                         }
                                         metalProcessor.process(
-                                            orig: orig256, gen: &face, mask: mask, size: outSize,
+                                            orig: activeOrig, gen: &face, mask: activeMask, size: outSize,
                                             colorMatch: options.colorMatch,
                                             sharpenAmount: options.sharpenStrength,
                                             skinSmooth: options.skinSmoothing,
@@ -540,26 +560,38 @@ final class VideoPipeline {
                                             grainAmount: options.textureTransfer
                                         )
                                         if options.restoreEyes && options.restoreEyesBlend > 0.01 {
-                                            ImageOps.restoreNaturalEyes(orig: orig256, gen: &face,
-                                                                        leftEyePoints: m.face.leftEyePoints,
-                                                                        rightEyePoints: m.face.rightEyePoints,
-                                                                        toFace: to256, size: outSize,
+                                            let eyeL = lm68 != nil ? lm68!.leftEye.map { CGPoint(x: $0.x * CGFloat(outSize) / 256.0, y: $0.y * CGFloat(outSize) / 256.0) } : m.face.leftEyePoints
+                                            let eyeR = lm68 != nil ? lm68!.rightEye.map { CGPoint(x: $0.x * CGFloat(outSize) / 256.0, y: $0.y * CGFloat(outSize) / 256.0) } : m.face.rightEyePoints
+                                            let eyeTransform: Similarity = (lm68 != nil) ? .identity : activeToFace
+                                            ImageOps.restoreNaturalEyes(orig: activeOrig, gen: &face,
+                                                                        leftEyePoints: eyeL, rightEyePoints: eyeR,
+                                                                        toFace: eyeTransform, size: outSize,
                                                                         blend: options.restoreEyesBlend)
                                         }
                                         if options.preserveInnerMouth {
-                                            let mouthMask = options.bisenetRegion ? masker.createInnerMouthMask(origPlanarRGB: orig256, size: outSize) : nil
-                                            ImageOps.restoreNaturalMouthInterior(orig: orig256, gen: &face, innerMouthMask: mouthMask, size: outSize)
+                                            let mouthMask = options.bisenetRegion ? masker.createInnerMouthMask(origPlanarRGB: activeOrig, size: outSize) : nil
+                                            ImageOps.restoreNaturalMouthInterior(orig: activeOrig, gen: &face, innerMouthMask: mouthMask, size: outSize)
                                         }
                                         if options.temporalSmooth, let prev = prevFaceCache[m.targetIndex], prev.count == face.count {
-                                            ImageOps.temporalStabilize(current: &face, previous: prev, alpha: 0.72)
+                                            if options.opticalFlowSmooth, let prevO = prevOrigCache[m.targetIndex], prevO.count == activeOrig.count {
+                                                ImageOps.opticalFlowTemporalStabilize(current: &face, previous: prev, currOrig: activeOrig, prevOrig: prevO, size: outSize, alpha: 0.72)
+                                            } else {
+                                                ImageOps.temporalStabilize(current: &face, previous: prev, alpha: 0.72)
+                                            }
                                         }
                                         prevFaceCache[m.targetIndex] = face
-                                        // Only skip if mask is genuinely almost empty (< 5% visible); never fade out due to bangs!
-                                        let visRatio = mask.reduce(Float(0), +) / Float(max(1, mask.count))
+                                        prevOrigCache[m.targetIndex] = activeOrig
+                                        let visRatio = activeMask.reduce(Float(0), +) / Float(max(1, activeMask.count))
                                         if visRatio > 0.05 {
-                                            ImageOps.pasteBack(frame: ptr, width: outW, height: outH, bpr: bpr,
-                                                               faceToFrame: to256.inverse(), face: face, size: outSize,
-                                                               mask: mask, strength: options.blendStrength)
+                                            if options.laplacianBlend {
+                                                ImageOps.laplacianPasteBack(frame: ptr, width: outW, height: outH, bpr: bpr,
+                                                                            faceToFrame: activeToFace.inverse(), face: face, size: outSize,
+                                                                            mask: activeMask, strength: options.blendStrength)
+                                            } else {
+                                                ImageOps.pasteBack(frame: ptr, width: outW, height: outH, bpr: bpr,
+                                                                   faceToFrame: activeToFace.inverse(), face: face, size: outSize,
+                                                                   mask: activeMask, strength: options.blendStrength)
+                                            }
                                         }
                                         if options.faceDebugger {
                                             Self.drawDebugOverlay(frame: ptr, width: outW, height: outH, bpr: bpr, box: m.face.box, points: m.smoothPoints)

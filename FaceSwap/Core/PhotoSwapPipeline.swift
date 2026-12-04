@@ -92,9 +92,15 @@ final class PhotoSwapPipeline {
                         let mouthMask = options.bisenetRegion ? masker.createInnerMouthMask(origPlanarRGB: orig256, size: 256) : nil
                         ImageOps.restoreNaturalMouthInterior(orig: orig256, gen: &faceOut, innerMouthMask: mouthMask, size: 256)
                     }
-                    ImageOps.pasteBack(frame: ptr, width: w, height: h, bpr: bpr,
-                                       faceToFrame: to256.inverse(), face: faceOut, size: 256,
-                                       mask: mask, strength: options.blendStrength)
+                    if options.laplacianBlend {
+                        ImageOps.laplacianPasteBack(frame: ptr, width: w, height: h, bpr: bpr,
+                                                    faceToFrame: to256.inverse(), face: faceOut, size: 256,
+                                                    mask: mask, strength: options.blendStrength)
+                    } else {
+                        ImageOps.pasteBack(frame: ptr, width: w, height: h, bpr: bpr,
+                                           faceToFrame: to256.inverse(), face: faceOut, size: 256,
+                                           mask: mask, strength: options.blendStrength)
+                    }
                 }
             } else if let cSwap = classicSwapper {
                 cSwap.setLatent(cSwap.latent(from: firstEmb))

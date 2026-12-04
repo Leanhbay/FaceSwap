@@ -792,4 +792,260 @@ enum ImageOps {
             }
         }
     }
+
+    /// Motion-Compensated Optical-Flow Temporal Stabilizer:
+    /// Estimates 2D block motion between `prevOrig` and `currOrig` on a 16x16 grid, warps `prevFace`
+    /// along the motion field, and blends adaptively -> ZERO skin flicker AND ZERO fast-motion ghosting!
+    static func opticalFlowTemporalStabilize(current: inout [Float],
+                                             previous: [Float],
+                                             currOrig: [Float],
+                                             prevOrig: [Float],
+                                             size: Int,
+                                             alpha: Float = 0.72) {
+        let plane = size * size
+        guard current.count == plane * 3, previous.count == plane * 3,
+              currOrig.count == plane * 3, prevOrig.count == plane * 3 else {
+            temporalStabilize(current: &current, previous: previous, alpha: alpha)
+            return
+        }
+
+        let grid = 16
+        let cell = max(4, size / grid)
+        var flowX = [Float](repeating: 0, count: grid * grid)
+        var flowY = [Float](repeating: 0, count: grid * grid)
+
+        // Coarse block-matching search (+-3 px) on luminance inside each 16x16 cell
+        for gy in 1..<(grid - 1) {
+            let cy = gy * cell + cell / 2
+            for gx in 1..<(grid - 1) {
+                let cx = gx * cell + cell / 2
+                var bestSAD: Float = 1e9
+                var bdx = 0, bdy = 0
+                for dy in -3...3 {
+                    for dx in -3...3 {
+                        var sad: Float = 0
+                        for sy in stride(from: -cell / 3, through: cell / 3, by: 2) {
+                            let y1 = min(max(cy + sy, 0), size - 1)
+                            let y0 = min(max(cy + sy - dy, 0), size - 1)
+                            for sx in stride(from: -cell / 3, through: cell / 3, by: 2) {
+                                let x1 = min(max(cx + sx, 0), size - 1)
+                                let x0 = min(max(cx + sx - dx, 0), size - 1)
+                                let i1 = y1 * size + x1, i0 = y0 * size + x0
+                                sad += abs(currOrig[i1] - prevOrig[i0]) + abs(currOrig[plane + i1] - prevOrig[plane + i0])
+                            }
+                        }
+                        if sad < bestSAD { bestSAD = sad; bdx = dx; bdy = dy }
+                    }
+                }
+                flowX[gy * grid + gx] = Float(bdx)
+                flowY[gy * grid + gx] = Float(bdy)
+            }
+        }
+
+        let invA = 1.0 - alpha
+        let gScale = Float(grid - 1) / Float(max(size - 1, 1))
+        for y in 0..<size {
+            let gy = min(grid - 1, Int(Float(y) * gScale))
+            let row = y * size
+            for x in 0..<size {
+                let gx = min(grid - 1, Int(Float(x) * gScale))
+                let gi = gy * grid + gx
+                let sx = min(max(x - Int(flowX[gi].rounded()), 0), size - 1)
+                let sy = min(max(y - Int(flowY[gi].rounded()), 0), size - 1)
+                let srcI = sy * size + sx
+                let dstI = row + x
+                for c in 0..<3 {
+                    let off = c * plane
+                    let cv = current[off + dstI]
+                    let pv = previous[off + srcI]
+                    if !cv.isFinite || !pv.isFinite { continue }
+                    let diff = abs(cv - pv)
+                    if diff < 0.085 {
+                        let t = 1.0 - (diff / 0.085)
+                        let smoothT = t * t * (3.0 - 2.0 * t)
+                        let blend = 1.0 - invA * smoothT
+                        current[off + dstI] = cv * blend + pv * (1.0 - blend)
+                    }
+                }
+            }
+        }
+    }
+
+    /// True 3-Level Laplacian Pyramid Multi-Band Blending inside the face ROI:
+    /// Blends low-frequency illumination with a wide soft mask, mid-frequency contours with medium mask,
+    /// and fine skin pores/eyelashes with sharp interior mask -> completely invisible cinema seams!
+    static func laplacianPasteBack(frame base: UnsafeMutablePointer<UInt8>,
+                                   width: Int, height: Int, bpr: Int,
+                                   faceToFrame m: Similarity,
+                                   face: [Float],
+                                   size: Int,
+                                   mask: [Float],
+                                   strength: Double = 1.0) {
+        guard face.count == size * size * 3 else { return }
+        let plane = size * size
+        let inv = m.inverse()
+
+        // Anti-black-circle kill switch
+        var fSum: Float = 0, fCnt: Float = 0
+        let fStep = max(4, size / 24)
+        for sy in stride(from: 0, to: size, by: fStep) {
+            let row = sy * size
+            for sx in stride(from: 0, to: size, by: fStep) {
+                let i = row + sx
+                if mask[i] > 0.5 {
+                    let r = face[i], g = face[plane + i], b = face[2 * plane + i]
+                    if r.isFinite && g.isFinite && b.isFinite { fSum += (r + g + b); fCnt += 3.0 }
+                }
+            }
+        }
+        if fCnt > 0 && (fSum / fCnt) < 0.045 { return }
+
+        var minX = Double.greatestFiniteMagnitude, minY = Double.greatestFiniteMagnitude
+        var maxX = -Double.greatestFiniteMagnitude, maxY = -Double.greatestFiniteMagnitude
+        for c in [(0.0, 0.0), (Double(size), 0.0), (0.0, Double(size)), (Double(size), Double(size))] {
+            let (fx, fy) = m.apply(c.0, c.1)
+            minX = min(minX, fx); maxX = max(maxX, fx)
+            minY = min(minY, fy); maxY = max(maxY, fy)
+        }
+        let x0 = max(0, Int(floor(minX)))
+        let y0 = max(0, Int(floor(minY)))
+        let x1 = min(width - 1, Int(ceil(maxX)))
+        let y1 = min(height - 1, Int(ceil(maxY)))
+        let rw = x1 - x0 + 1, rh = y1 - y0 + 1
+        guard rw > 8, rh > 8, rw * rh <= 1800 * 1800 else {
+            pasteBack(frame: base, width: width, height: height, bpr: bpr, faceToFrame: m, face: face, size: size, mask: mask, strength: strength)
+            return
+        }
+
+        // Extract ROI buffers: origRGB, warpedFaceRGB, and mask0 (3 channels planar in [0..1])
+        let n = rw * rh
+        var origROI = [Float](repeating: 0, count: n * 3)
+        var faceROI = [Float](repeating: 0, count: n * 3)
+        var m0 = [Float](repeating: 0, count: n)
+
+        for ry in 0..<rh {
+            let fy = y0 + ry
+            let rowBase = fy * bpr
+            let rOff = ry * rw
+            for rx in 0..<rw {
+                let fx = x0 + rx
+                let p = rowBase + fx * 4
+                let idx = rOff + rx
+                let oR = Float(base[p + 2]) / 255.0
+                let oG = Float(base[p + 1]) / 255.0
+                let oB = Float(base[p + 0]) / 255.0
+                origROI[idx] = oR; origROI[n + idx] = oG; origROI[2 * n + idx] = oB
+
+                let (ux, uy) = inv.apply(Double(fx), Double(fy))
+                let gx = ux - 0.5, gy = uy - 0.5
+                let gx0 = Int(floor(gx)), gy0 = Int(floor(gy))
+                let gx1 = gx0 + 1, gy1 = gy0 + 1
+                if gx0 >= 0 && gy0 >= 0 && gx1 < size && gy1 < size {
+                    let ax = gx - Double(gx0), ay = gy - Double(gy0)
+                    let i00 = gy0 * size + gx0, i10 = gy0 * size + gx1
+                    let i01 = gy1 * size + gx0, i11 = gy1 * size + gx1
+                    let w00 = (1 - ax) * (1 - ay), w10 = ax * (1 - ay), w01 = (1 - ax) * ay, w11 = ax * ay
+                    let mv = Float(Double(mask[i00]) * w00 + Double(mask[i10]) * w10 + Double(mask[i01]) * w01 + Double(mask[i11]) * w11)
+                    let cm = min(max(mv, 0.0), 1.0)
+                    m0[idx] = min(max(cm * cm * (3.0 - 2.0 * cm) * Float(strength), 0.0), 1.0)
+
+                    let useBicubic = (gx0 >= 1 && gy0 >= 1 && gx0 + 2 < size && gy0 + 2 < size)
+                    let fax = Float(ax), fay = Float(ay)
+                    let wx0 = useBicubic ? cubicWeight(fax + 1) : 0
+                    let wx1 = useBicubic ? cubicWeight(fax)     : 0
+                    let wx2 = useBicubic ? cubicWeight(1 - fax) : 0
+                    let wx3 = useBicubic ? cubicWeight(2 - fax) : 0
+                    let wy0 = useBicubic ? cubicWeight(fay + 1) : 0
+                    let wy1 = useBicubic ? cubicWeight(fay)     : 0
+                    let wy2 = useBicubic ? cubicWeight(1 - fay) : 0
+                    let wy3 = useBicubic ? cubicWeight(2 - fay) : 0
+
+                    for c in 0..<3 {
+                        let off = c * plane
+                        let v: Float
+                        if useBicubic {
+                            let r0 = (gy0 - 1) * size + (gx0 - 1), r1 = gy0 * size + (gx0 - 1)
+                            let r2 = (gy0 + 1) * size + (gx0 - 1), r3 = (gy0 + 2) * size + (gx0 - 1)
+                            let s0 = face[off + r0] * wx0 + face[off + r0 + 1] * wx1 + face[off + r0 + 2] * wx2 + face[off + r0 + 3] * wx3
+                            let s1 = face[off + r1] * wx0 + face[off + r1 + 1] * wx1 + face[off + r1 + 2] * wx2 + face[off + r1 + 3] * wx3
+                            let s2 = face[off + r2] * wx0 + face[off + r2 + 1] * wx1 + face[off + r2 + 2] * wx2 + face[off + r2 + 3] * wx3
+                            let s3 = face[off + r3] * wx0 + face[off + r3 + 1] * wx1 + face[off + r3 + 2] * wx2 + face[off + r3 + 3] * wx3
+                            v = s0 * wy0 + s1 * wy1 + s2 * wy2 + s3 * wy3
+                        } else {
+                            v = Float(Double(face[off + i00]) * w00 + Double(face[off + i10]) * w10 + Double(face[off + i01]) * w01 + Double(face[off + i11]) * w11)
+                        }
+                        faceROI[c * n + idx] = v.isFinite ? min(max(v, 0.0), 1.0) : origROI[c * n + idx]
+                    }
+                } else {
+                    faceROI[idx] = oR; faceROI[n + idx] = oG; faceROI[2 * n + idx] = oB
+                }
+            }
+        }
+
+        // Fast separable box blur on rectangular ROI (rw x rh)
+        func blurRect(_ src: [Float], radius: Int) -> [Float] {
+            guard radius > 0 else { return src }
+            let inv = 1.0 / Float(radius * 2 + 1)
+            var tmp = [Float](repeating: 0, count: n)
+            var dst = [Float](repeating: 0, count: n)
+            for y in 0..<rh {
+                let row = y * rw
+                var s: Float = 0
+                for dx in -radius...radius { s += src[row + min(max(dx, 0), rw - 1)] }
+                for x in 0..<rw {
+                    tmp[row + x] = s * inv
+                    s += src[row + min(x + radius + 1, rw - 1)] - src[row + max(x - radius, 0)]
+                }
+            }
+            for x in 0..<rw {
+                var s: Float = 0
+                for dy in -radius...radius { s += tmp[min(max(dy, 0), rh - 1) * rw + x] }
+                for y in 0..<rh {
+                    dst[y * rw + x] = s * inv
+                    s += tmp[min(y + radius + 1, rh - 1) * rw + x] - tmp[max(y - radius, 0) * rw + x]
+                }
+            }
+            return dst
+        }
+
+        let rMed = max(2, min(rw, rh) / 36)
+        let rLow = max(5, min(rw, rh) / 14)
+        let m1 = blurRect(m0, radius: rMed)
+        let m2 = blurRect(m1, radius: rLow)
+
+        // Blend each RGB channel across 3 Laplacian bands: Fine(m0) + Mid(m1) + Low(m2)
+        var outROI = [Float](repeating: 0, count: n * 3)
+        for c in 0..<3 {
+            let off = c * n
+            let oC = Array(origROI[off..<(off + n)])
+            let fC = Array(faceROI[off..<(off + n)])
+            let oG1 = blurRect(oC, radius: rMed)
+            let fG1 = blurRect(fC, radius: rMed)
+            let oG2 = blurRect(oG1, radius: rLow)
+            let fG2 = blurRect(fG1, radius: rLow)
+            for i in 0..<n {
+                let oL0 = oC[i] - oG1[i], fL0 = fC[i] - fG1[i]
+                let oL1 = oG1[i] - oG2[i], fL1 = fG1[i] - fG2[i]
+                let b0 = oL0 * (1 - m0[i]) + fL0 * m0[i]
+                let b1 = oL1 * (1 - m1[i]) + fL1 * m1[i]
+                let b2 = oG2[i] * (1 - m2[i]) + fG2[i] * m2[i]
+                outROI[off + i] = min(max(b0 + b1 + b2, 0.0), 1.0)
+            }
+        }
+
+        // Write seamlessly blended ROI back to BGRA frame
+        for ry in 0..<rh {
+            let fy = y0 + ry
+            let rowBase = fy * bpr
+            let rOff = ry * rw
+            for rx in 0..<rw {
+                let idx = rOff + rx
+                if m2[idx] <= 0.003 && m0[idx] <= 0.003 { continue }
+                let p = rowBase + (x0 + rx) * 4
+                base[p + 2] = UInt8(min(max(outROI[idx] * 255.0, 0), 255).rounded())
+                base[p + 1] = UInt8(min(max(outROI[n + idx] * 255.0, 0), 255).rounded())
+                base[p + 0] = UInt8(min(max(outROI[2 * n + idx] * 255.0, 0), 255).rounded())
+            }
+        }
+    }
 }
