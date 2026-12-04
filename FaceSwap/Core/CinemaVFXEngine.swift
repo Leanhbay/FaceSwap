@@ -332,9 +332,12 @@ enum CinemaVFXEngine {
 
     /// Aligns the dark pupil center inside each eye ellipse of `gen` toward the real actor's pupil in `orig`
     /// using a smooth radial sub-pixel warp (eliminates subtle gaze drift / crossed-eye feel!).
-    static func applyGazeAlignment(orig: [Float], gen: inout [Float], size: Int, strength: Float = 0.60) {
+    static func applyGazeAlignment(orig: [Float], gen: inout [Float], size: Int, strength: Float = 0.60, eyeOpenRatio: Float = 1.0) {
         let plane = size * size
-        guard strength > 0.01, orig.count == plane * 3, gen.count == plane * 3 else { return }
+        // v9.6 Blink Gate: smoothly disable pupil gaze warp when eyes close/squint so closed eyelids NEVER jitter!
+        let openGate = min(1.0, max(0.0, (eyeOpenRatio - 0.30) / 0.25))
+        let effStrength = strength * openGate
+        guard effStrength > 0.01, orig.count == plane * 3, gen.count == plane * 3 else { return }
         let src = gen
         let eyeCenters: [(Float, Float)] = [(0.34 * Float(size), 0.40 * Float(size)), (0.66 * Float(size), 0.40 * Float(size))]
         let rx = Float(size) * 0.068, ry = Float(size) * 0.036
@@ -359,8 +362,8 @@ enum CinemaVFXEngine {
 
             let (ox, oy) = darkCentroid(orig)
             let (gx, gy) = darkCentroid(src)
-            let shiftX = min(max((ox - gx) * strength, -rx * 0.35), rx * 0.35)
-            let shiftY = min(max((oy - gy) * strength, -ry * 0.35), ry * 0.35)
+            let shiftX = min(max((ox - gx) * effStrength, -rx * 0.35), rx * 0.35)
+            let shiftY = min(max((oy - gy) * effStrength, -ry * 0.35), ry * 0.35)
             if hypot(shiftX, shiftY) < 0.35 { continue }
 
             for y in y0...y1 {
@@ -680,16 +683,26 @@ enum CinemaVFXEngine {
         let cbSoft = FaceFusionMasker.boxBlurMask(cbBuf, size: size, radius: 1)
         let crSoft = FaceFusionMasker.boxBlurMask(crBuf, size: size, radius: 1)
 
-        // Blend 45% of 4:2:0-matched chroma so color edges never look artificially sharper than compressed video
-        for i in 0..<plane {
-            let w = mask[i] * 0.45
-            if w <= 0.01 { continue }
-            let y  = yBuf[i]
-            let cb = cbBuf[i] * (1 - w) + cbSoft[i] * w
-            let cr = crBuf[i] * (1 - w) + crSoft[i] * w
-            gen[i]             = min(max(y + 1.402 * cr, 0), 1)
-            gen[plane + i]     = min(max(y - 0.344136 * cb - 0.714136 * cr, 0), 1)
-            gen[2 * plane + i] = min(max(y + 1.772 * cb, 0), 1)
+        // Blend 45% of 4:2:0-matched chroma on skin while protecting iris/eye catchlights (75% attenuation in eyes!)
+        let invS = 1.0 / Float(size)
+        for yIdx in 0..<size {
+            let yn = Float(yIdx) * invS
+            let row = yIdx * size
+            for xIdx in 0..<size {
+                let i = row + xIdx
+                var w = mask[i] * 0.45
+                if w <= 0.01 { continue }
+                let xn = Float(xIdx) * invS
+                let dLE = hypot((xn - 0.34) / 0.085, (yn - 0.40) / 0.048)
+                let dRE = hypot((xn - 0.66) / 0.085, (yn - 0.40) / 0.048)
+                if dLE < 1.0 || dRE < 1.0 { w *= 0.25 }
+                let y  = yBuf[i]
+                let cb = cbBuf[i] * (1 - w) + cbSoft[i] * w
+                let cr = crBuf[i] * (1 - w) + crSoft[i] * w
+                gen[i]             = min(max(y + 1.402 * cr, 0), 1)
+                gen[plane + i]     = min(max(y - 0.344136 * cb - 0.714136 * cr, 0), 1)
+                gen[2 * plane + i] = min(max(y + 1.772 * cb, 0), 1)
+            }
         }
 
         // 2. Subtle radial lens Chromatic Aberration (sub-pixel R/B shift when face is off-center in lens FOV)

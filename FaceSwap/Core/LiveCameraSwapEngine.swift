@@ -341,7 +341,7 @@ final class LiveCameraSwapEngine: NSObject, ObservableObject, AVCaptureVideoData
                         let ptr = base.bindMemory(to: UInt8.self, capacity: bpr * h)
 
                         if let hSwap = hyperSwapper,
-                           let to256 = FaceAlign.similarity(from: pts5, to: FaceAlign.template(size: 256)) {
+                           let to256 = FaceAlign.weightedSimilarity(from: pts5, to: FaceAlign.template(size: 256), mouthOpenRatio: face.expression.mouthOpenRatio) {
                             hSwap.setEmbedding(activeEmb)
                             ImageOps.warpToFace(base: UnsafePointer(ptr), srcWidth: w, srcHeight: h, srcBPR: bpr,
                                                 dstToSrc: to256.inverse(), size: 256, out: &orig256)
@@ -371,8 +371,12 @@ final class LiveCameraSwapEngine: NSObject, ObservableObject, AVCaptureVideoData
                                 if activeOptions.preserveInnerMouth {
                                     ImageOps.restoreNaturalMouthInterior(orig: orig256, gen: &faceOut, innerMouthMask: nil, size: 256)
                                 }
+                                CinemaVFXEngine.applyPoseAwareJawContour(mask: &mask, size: 256, yawDeg: face.yawDeg, pitchDeg: face.pitchDeg)
+                                if activeOptions.glassesReflection || activeOptions.differencingMask {
+                                    CinemaVFXEngine.applyThinEyewearEdgeLock(orig: orig256, gen: faceOut, mask: &mask, size: 256)
+                                }
                                 if activeOptions.temporalSmooth, let prev = prevFace, prev.count == faceOut.count {
-                                    ImageOps.temporalStabilize(current: &faceOut, previous: prev, alpha: 0.76)
+                                    ImageOps.perPartTemporalStabilize(current: &faceOut, previous: prev, size: 256)
                                 }
                                 prevFace = faceOut
                                 // fastLiveMode: 4x faster pasteBack while GPU CAS keeps 256px face crisp!

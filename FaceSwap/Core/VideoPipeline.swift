@@ -671,7 +671,16 @@ final class VideoPipeline {
                                         var face = swapped512
                                         var mask = ellipse512
                                         if let am = aiMask512 {
-                                            for i in 0..<mask.count { mask[i] *= am[i] }
+                                            for i in 0..<mask.count { mask[i] = min(mask[i], am[i]) }
+                                        }
+                                        if options.xsegOcclusion, let xm = masker.createOcclusionMask(origPlanarRGB: orig512, size: 512) {
+                                            for i in 0..<mask.count { mask[i] = min(mask[i], xm[i]) }
+                                        }
+                                        if options.contourMask, let cm = FaceFusionMasker.createLandmarkContourMask(contourPoints: m.face.contourPoints, toFace: to512, size: 512, blur: options.maskBlur) {
+                                            for i in 0..<mask.count { mask[i] = min(mask[i], cm[i]) }
+                                        }
+                                        if options.bisenetRegion, let rm = masker.createRegionMask(origPlanarRGB: orig512, size: 512, preserveInnerMouth: options.preserveInnerMouth) {
+                                            for i in 0..<mask.count { mask[i] = min(mask[i], rm[i]) }
                                         }
                                         if let expRestorer = expressionRestorer {
                                             face = expRestorer.restore(origPlanarRGB: orig512,
@@ -679,47 +688,107 @@ final class VideoPipeline {
                                                                        size: 512,
                                                                        factor: options.expressionFactor,
                                                                        upperFace: options.expressionUpperFace,
-                                                                       lowerFace: options.expressionLowerFace)
+                                                                       lowerFace: options.expressionLowerFace,
+                                                                       editor: options.faceEditor)
                                         }
+                                        let curSec512 = CMTimeGetSeconds(outPTS)
+                                        let activeMarker512 = options.sceneMarkers.last(where: { $0.timeSeconds <= curSec512 })
+                                        let effBright512 = activeMarker512?.brightness ?? options.faceBrightness
+                                        let effWarmth512 = activeMarker512?.warmth ?? options.faceWarmth
+                                        let effEyes512 = activeMarker512?.restoreEyesBlend ?? options.restoreEyesBlend
+                                        let effBlend512 = (activeMarker512?.blendStrength ?? options.blendStrength) * m.coastFade
+
                                         metalProcessor.process(
                                             orig: orig512, gen: &face, mask: mask, size: 512,
                                             colorMatch: options.colorMatch,
                                             sharpenAmount: options.sharpenStrength,
                                             skinSmooth: options.skinSmoothing,
-                                            brightness: options.faceBrightness,
-                                            warmth: options.faceWarmth,
+                                            brightness: effBright512,
+                                            warmth: effWarmth512,
                                             grainAmount: options.textureTransfer,
                                             targetIndex: m.targetIndex
                                         )
-                                        if options.restoreEyes && options.restoreEyesBlend > 0.01 {
+                                        if options.restoreEyes && effEyes512 > 0.01 {
                                             ImageOps.restoreNaturalEyes(orig: orig512, gen: &face,
                                                                         leftEyePoints: m.face.leftEyePoints,
                                                                         rightEyePoints: m.face.rightEyePoints,
                                                                         toFace: to512, size: 512,
-                                                                        blend: options.restoreEyesBlend)
+                                                                        blend: effEyes512)
+                                        }
+                                        if options.mklColorTransfer && options.colorMatch {
+                                            CinemaVFXEngine.applyMKLColorTransfer(orig: orig512, gen: &face, mask: mask, size: 512, blend: 0.55)
+                                        }
+                                        if options.physicsRelighting {
+                                            CinemaVFXEngine.applyPhysicsRelighting(orig: orig512, gen: &face, mask: mask, size: 512, strength: 0.42)
+                                        }
+                                        CinemaVFXEngine.applyPerPartAndMakeup(orig: orig512, gen: &face, size: 512,
+                                                                              lipSaturationBoost: options.lipSaturationBoost,
+                                                                              makeupTransfer: options.makeupTransfer)
+                                        if options.gazeAlignment {
+                                            CinemaVFXEngine.applyGazeAlignment(orig: orig512, gen: &face, size: 512, strength: 0.55, eyeOpenRatio: m.face.expression.eyeOpenRatio)
+                                        }
+                                        if options.glassesReflection {
+                                            CinemaVFXEngine.preserveGlassesReflection(orig: orig512, gen: &face, size: 512)
                                         }
                                         if options.preserveInnerMouth {
                                             let mouthMask = options.bisenetRegion ? masker.createInnerMouthMask(origPlanarRGB: orig512, size: 512) : nil
                                             ImageOps.restoreNaturalMouthInterior(orig: orig512, gen: &face, innerMouthMask: mouthMask, size: 512)
                                         }
+                                        CinemaVFXEngine.applyPoseAwareJawContour(mask: &mask, size: 512, yawDeg: m.face.yawDeg, pitchDeg: m.face.pitchDeg)
+                                        if !frontHeads.isEmpty {
+                                            CinemaVFXEngine.applyMutualFaceExclusion(mask: &mask, toFace: to512, frontHeadBoxes: frontHeads, size: 512)
+                                        }
                                         if options.glassesReflection || options.differencingMask {
                                             CinemaVFXEngine.applyThinEyewearEdgeLock(orig: orig512, gen: face, mask: &mask, size: 512)
                                         }
                                         if options.temporalSmooth, let prevM = prevMaskCache[m.targetIndex], prevM.count == mask.count {
-                                            for i in 0..<mask.count {
-                                                let cur = mask[i]
-                                                let ema = 0.65 * cur + 0.35 * prevM[i]
-                                                mask[i] = cur < 0.25 ? min(cur, ema) : ema
+                                            let curVis = mask.reduce(Float(0), +) / Float(max(1, mask.count))
+                                            let prevVis = prevM.reduce(Float(0), +) / Float(max(1, prevM.count))
+                                            if prevVis > 0.14 && curVis < prevVis * 0.45 {
+                                                for i in 0..<mask.count { mask[i] = 0.30 * mask[i] + 0.70 * prevM[i] }
+                                            } else {
+                                                for i in 0..<mask.count {
+                                                    let cur = mask[i]
+                                                    let ema = 0.65 * cur + 0.35 * prevM[i]
+                                                    mask[i] = cur < 0.25 ? min(cur, ema) : ema
+                                                }
                                             }
                                         }
                                         prevMaskCache[m.targetIndex] = mask
+                                        if options.defocusMatch {
+                                            CinemaVFXEngine.applyDefocusMatch(orig: orig512, gen: &face, mask: mask, size: 512)
+                                        }
+                                        if options.temporalSmooth && options.colorMatch {
+                                            lightingStabilizer.stabilize(targetIndex: m.targetIndex, orig: orig512, gen: &face, mask: mask, size: 512)
+                                        }
+                                        if options.motionBlurMatch {
+                                            let scaleF = Float(to512.scale)
+                                            CinemaVFXEngine.applyMotionBlurMatch(gen: &face, size: 512, vx: Float(m.vx) * scaleF, vy: Float(m.vy) * scaleF, strength: 0.65)
+                                        }
+                                        if options.spectralReGrain {
+                                            CinemaVFXEngine.applySpectralReGrain(orig: orig512, gen: &face, mask: mask, size: 512, frameSeed: frameIndex, strength: 0.55)
+                                        }
                                         if options.temporalSmooth, let prev = prevFaceCache[m.targetIndex], prev.count == face.count {
                                             ImageOps.perPartTemporalStabilize(current: &face, previous: prev, size: 512)
                                         }
                                         prevFaceCache[m.targetIndex] = face
-                                        ImageOps.pasteBack(frame: ptr, width: outW, height: outH, bpr: bpr,
-                                                           faceToFrame: to512.inverse(), face: face, size: 512,
-                                                           mask: mask, strength: options.blendStrength)
+                                        if options.colorMatch {
+                                            CinemaVFXEngine.applyLocalContrastNorm(orig: orig512, gen: &face, mask: mask, size: 512, strength: 0.32)
+                                        }
+                                        CinemaVFXEngine.applyOpticalChromaAndAberrationMatch(
+                                            orig: orig512, gen: &face, mask: mask, size: 512,
+                                            frameNormX: Float(m.face.center.x / CGFloat(max(1, outW))),
+                                            frameNormY: Float(m.face.center.y / CGFloat(max(1, outH)))
+                                        )
+                                        if options.laplacianBlend {
+                                            ImageOps.laplacianPasteBack(frame: ptr, width: outW, height: outH, bpr: bpr,
+                                                                        faceToFrame: to512.inverse(), face: face, size: 512,
+                                                                        mask: mask, strength: effBlend512)
+                                        } else {
+                                            ImageOps.pasteBack(frame: ptr, width: outW, height: outH, bpr: bpr,
+                                                               faceToFrame: to512.inverse(), face: face, size: 512,
+                                                               mask: mask, strength: effBlend512)
+                                        }
                                     }
                                 } else {
                                     // Native LiveFaceCam HyperSwap 1B 256x256 + AI Occlusion Mask + Optional GPEN-BFR-256
@@ -835,7 +904,7 @@ final class VideoPipeline {
                                                                               makeupTransfer: options.makeupTransfer)
                                         // [10] 3D-Aware Eye Gaze Alignment
                                         if options.gazeAlignment {
-                                            CinemaVFXEngine.applyGazeAlignment(orig: activeOrig, gen: &face, size: outSize, strength: 0.55)
+                                            CinemaVFXEngine.applyGazeAlignment(orig: activeOrig, gen: &face, size: outSize, strength: 0.55, eyeOpenRatio: m.face.expression.eyeOpenRatio)
                                         }
                                         // [07] Eyeglasses Specular Reflection Recovery
                                         if options.glassesReflection {
@@ -949,7 +1018,8 @@ final class VideoPipeline {
                                         sharpenAmount: options.sharpenStrength,
                                         skinSmooth: options.skinSmoothing,
                                         brightness: options.faceBrightness,
-                                        warmth: options.faceWarmth
+                                        warmth: options.faceWarmth,
+                                        targetIndex: m.targetIndex
                                     )
                                     if options.preserveInnerMouth {
                                         ImageOps.restoreNaturalMouthInterior(orig: orig128, gen: &face, innerMouthMask: nil, size: 128)

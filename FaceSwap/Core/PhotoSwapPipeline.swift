@@ -41,7 +41,10 @@ final class PhotoSwapPipeline {
         let box256 = FaceFusionMasker.createBoxMask(size: 256, blur: options.maskBlur, paddingPct: 2)
         var orig256 = [Float](repeating: 0, count: 256 * 256 * 3)
 
-        for (idx, face) in faces.enumerated() {
+        metalProcessor.resetColorTemporalState()
+        // v9.6 Back-to-Front Depth Ordering for multi-face photos
+        let indexedFaces = faces.enumerated().sorted { $0.element.area < $1.element.area }
+        for (idx, face) in indexedFaces {
             if let sel = selectedIndices, !sel.contains(idx) { continue }
             let poses = customByFaceIndex[idx] ?? sourcePoses
             guard let firstEmb = poses.first?.embedding, firstEmb.count == 512 else { continue }
@@ -81,7 +84,8 @@ final class PhotoSwapPipeline {
                         orig: orig256, gen: &faceOut, mask: mask, size: 256,
                         colorMatch: options.colorMatch, sharpenAmount: options.sharpenStrength,
                         skinSmooth: options.skinSmoothing, brightness: options.faceBrightness, warmth: options.faceWarmth,
-                        grainAmount: options.textureTransfer
+                        grainAmount: options.textureTransfer,
+                        targetIndex: idx
                     )
                     if options.restoreEyes && options.restoreEyesBlend > 0.01 {
                         ImageOps.restoreNaturalEyes(orig: orig256, gen: &faceOut,
@@ -100,7 +104,7 @@ final class PhotoSwapPipeline {
                                                           lipSaturationBoost: options.lipSaturationBoost,
                                                           makeupTransfer: options.makeupTransfer)
                     if options.gazeAlignment {
-                        CinemaVFXEngine.applyGazeAlignment(orig: orig256, gen: &faceOut, size: 256, strength: 0.55)
+                        CinemaVFXEngine.applyGazeAlignment(orig: orig256, gen: &faceOut, size: 256, strength: 0.55, eyeOpenRatio: face.expression.eyeOpenRatio)
                     }
                     if options.glassesReflection {
                         CinemaVFXEngine.preserveGlassesReflection(orig: orig256, gen: &faceOut, size: 256)
@@ -113,6 +117,10 @@ final class PhotoSwapPipeline {
                         CinemaVFXEngine.applyDifferencingMask(orig: orig256, gen: faceOut, mask: &mask, size: 256, threshold: 0.42)
                     }
                     CinemaVFXEngine.applyPoseAwareJawContour(mask: &mask, size: 256, yawDeg: face.yawDeg, pitchDeg: face.pitchDeg)
+                    let frontPhotoHeads = faces.enumerated().filter { $0.offset != idx && $0.element.area > face.area * 1.05 }.map { $0.element.box }
+                    if !frontPhotoHeads.isEmpty {
+                        CinemaVFXEngine.applyMutualFaceExclusion(mask: &mask, toFace: to256, frontHeadBoxes: frontPhotoHeads, size: 256)
+                    }
                     if options.glassesReflection || options.differencingMask {
                         CinemaVFXEngine.applyThinEyewearEdgeLock(orig: orig256, gen: faceOut, mask: &mask, size: 256)
                     }
@@ -122,6 +130,14 @@ final class PhotoSwapPipeline {
                     if options.spectralReGrain {
                         CinemaVFXEngine.applySpectralReGrain(orig: orig256, gen: &faceOut, mask: mask, size: 256, frameSeed: idx + 1, strength: 0.50)
                     }
+                    if options.colorMatch {
+                        CinemaVFXEngine.applyLocalContrastNorm(orig: orig256, gen: &faceOut, mask: mask, size: 256, strength: 0.30)
+                    }
+                    CinemaVFXEngine.applyOpticalChromaAndAberrationMatch(
+                        orig: orig256, gen: &faceOut, mask: mask, size: 256,
+                        frameNormX: Float(face.center.x / CGFloat(max(1, w))),
+                        frameNormY: Float(face.center.y / CGFloat(max(1, h)))
+                    )
                     if options.laplacianBlend {
                         ImageOps.laplacianPasteBack(frame: ptr, width: w, height: h, bpr: bpr,
                                                     faceToFrame: to256.inverse(), face: faceOut, size: 256,
