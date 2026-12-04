@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """
-Chuyển đổi bộ model chuẩn của LiveFaceCam (huzaifa525/LiveFaceCam) sang Core ML (.mlpackage FP16) cho iOS:
-  - w600k_r50.mlpackage     (ArcFace 112x112 -> vector 512-d)
-  - hyperswap_256.mlpackage (FaceFusion HyperSwap 1B 256x256 -> mặt 256x256 + mặt nạ vật cản AI 256x256)
-  - gpen_256.mlpackage      (GPEN-BFR-256 -> tăng nét mắt, răng, da ở 256x256)
-  - Dự phòng tự động inswapper.mlpackage + emap.bin nếu môi trường không convert được HyperSwap.
+Chuyển đổi trọn bộ model chuẩn FaceFusion (github.com/facefusion/facefusion) sang Core ML FP16 cho iOS:
+  1. w600k_r50.mlpackage     (ArcFace 112x112 -> vector 512-d)
+  2. hyperswap_256.mlpackage (FaceFusion HyperSwap 1B 256x256 -> mặt + mặt nạ AI)
+  3. xseg_1.mlpackage        (FaceFusion XSeg Neural Occluder 256x256 -> tách tay/kính/tóc/khẩu trang)
+  4. bisenet_18.mlpackage    (FaceFusion BiSeNet ResNet-18 512x512 -> phân vùng 19 bộ phận khuôn mặt)
+  5. gpen_256.mlpackage      (FaceFusion GPEN-BFR-256 -> tăng nét mắt, răng, da)
 """
 
 import argparse
@@ -23,6 +24,14 @@ HYPERSWAP_URLS = [
     "https://huggingface.co/facefusion/models-3.3.0/resolve/main/hyperswap_1a_256.onnx",
 ]
 
+XSEG_URLS = [
+    "https://huggingface.co/facefusion/models-3.1.0/resolve/main/xseg_1.onnx",
+]
+
+BISENET_URLS = [
+    "https://huggingface.co/facefusion/models-3.1.0/resolve/main/bisenet_resnet_18.onnx",
+]
+
 GPEN256_URLS = [
     "https://huggingface.co/hacksider/deep-live-cam/resolve/main/GPEN-BFR-256.onnx",
     "https://github.com/harisreedhar/Face-Upscalers-ONNX/releases/download/GPEN-BFR/GPEN-BFR-256.onnx",
@@ -35,7 +44,7 @@ INSWAPPER_FALLBACK_URLS = [
 
 
 def log(msg):
-    print(f"[livefacecam-ios] {msg}", flush=True)
+    print(f"[facefusion-ios] {msg}", flush=True)
 
 
 def download(url, dest: Path, min_bytes=1024):
@@ -46,7 +55,7 @@ def download(url, dest: Path, min_bytes=1024):
     tmp = dest.with_suffix(dest.suffix + ".part")
     log(f"tải {url}")
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "LiveFaceCam-iOS/6.0"})
+        req = urllib.request.Request(url, headers={"User-Agent": "FaceFusion-iOS/7.0"})
         with urllib.request.urlopen(req, timeout=180) as r, open(tmp, "wb") as f:
             total = int(r.headers.get("Content-Length", 0))
             done = 0
@@ -140,6 +149,23 @@ def extract_emap(swapper_path: Path, out_bin: Path):
     arr.tofile(str(out_bin))
 
 
+def try_optional_model(urls, onnx_path: Path, out_pkg: Path, size: int, min_bytes: int):
+    if out_pkg.exists():
+        return
+    for url in urls:
+        if download(url, onnx_path, min_bytes):
+            break
+    if not onnx_path.exists():
+        log(f"Bỏ qua {out_pkg.name} (không tải được)")
+        return
+    for fmt in ("mlprogram", "neuralnetwork"):
+        try:
+            convert_onnx_to_coreml(onnx_path, out_pkg, size_override=size, convert_to=fmt)
+            return
+        except Exception as e:
+            log(f"  {out_pkg.name} ({fmt}) lỗi: {e}")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default="FaceSwap/Resources/Models")
@@ -152,7 +178,7 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     work.mkdir(parents=True, exist_ok=True)
 
-    # 1. ArcFace w600k_r50 (112x112 -> 512-d embedding)
+    # 1. ArcFace w600k_r50
     arcface_onnx = work / "w600k_r50.onnx"
     if not arcface_onnx.exists():
         buffalo_zip = work / "buffalo_l.zip"
@@ -171,7 +197,7 @@ def main():
     if not rec_pkg.exists():
         convert_onnx_to_coreml(arcface_onnx, rec_pkg, size_override=112)
 
-    # 2. LiveFaceCam Primary Swapper: HyperSwap 1B 256px (native 256x256 + AI occlusion mask!)
+    # 2. HyperSwap 1B 256px (FaceFusion 3.3)
     hyper_pkg = out / "hyperswap_256.mlpackage"
     hyper_ok = hyper_pkg.exists()
     if not hyper_ok:
@@ -186,37 +212,30 @@ def main():
                     hyper_ok = True
                     break
                 except Exception as e:
-                    log(f"HyperSwap convert ({fmt}) lỗi: {e}")
+                    log(f"HyperSwap ({fmt}) lỗi: {e}")
 
-    # Fallback to classic inswapper_128 ONLY if HyperSwap conversion failed
     if not hyper_ok:
-        log("Chuyển sang dự phòng inswapper_128...")
+        log("Dự phòng sang inswapper_128...")
         ins_onnx = work / "inswapper_128.onnx"
         for url in INSWAPPER_FALLBACK_URLS:
             if download(url, ins_onnx, 100_000_000):
                 break
         if not ins_onnx.exists():
-            raise SystemExit("Không tải được cả HyperSwap lẫn InSwapper")
+            raise SystemExit("Không tải được model hoán đổi nào")
         extract_emap(ins_onnx, out / "emap.bin")
         convert_onnx_to_coreml(ins_onnx, out / "inswapper.mlpackage", size_override=128)
 
-    # 3. LiveFaceCam Detail Booster: GPEN-BFR-256 (crisp eyes, teeth, skin at 256x256)
-    if args.with_enhancer:
-        gpen_pkg = out / "gpen_256.mlpackage"
-        if not gpen_pkg.exists():
-            gpen_onnx = work / "GPEN-BFR-256.onnx"
-            for url in GPEN256_URLS:
-                if download(url, gpen_onnx, 50_000_000):
-                    break
-            if gpen_onnx.exists():
-                for fmt in ("mlprogram", "neuralnetwork"):
-                    try:
-                        convert_onnx_to_coreml(gpen_onnx, gpen_pkg, size_override=256, convert_to=fmt)
-                        break
-                    except Exception as e:
-                        log(f"GPEN-256 convert ({fmt}) bỏ qua: {e}")
+    # 3. FaceFusion XSeg Neural Occluder (256x256)
+    try_optional_model(XSEG_URLS, work / "xseg_1.onnx", out / "xseg_1.mlpackage", size=256, min_bytes=40_000_000)
 
-    log("--- kết quả model LiveFaceCam iOS ---")
+    # 4. FaceFusion BiSeNet ResNet-18 Neural Face Parser (512x512, 19 facial regions)
+    try_optional_model(BISENET_URLS, work / "bisenet_resnet_18.onnx", out / "bisenet_18.mlpackage", size=512, min_bytes=30_000_000)
+
+    # 5. FaceFusion GPEN-BFR-256 Detail Enhancer
+    if args.with_enhancer:
+        try_optional_model(GPEN256_URLS, work / "GPEN-BFR-256.onnx", out / "gpen_256.mlpackage", size=256, min_bytes=50_000_000)
+
+    log("--- kết quả model FaceFusion iOS ---")
     for p in sorted(out.iterdir()):
         size = p.stat().st_size if p.is_file() else sum(f.stat().st_size for f in p.rglob("*") if f.is_file())
         log(f"  {p.name}: {size/1e6:.1f} MB")
