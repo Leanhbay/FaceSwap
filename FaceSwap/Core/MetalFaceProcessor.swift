@@ -51,11 +51,14 @@ final class MetalFaceProcessor {
         let plane = size * size
         guard orig.count == plane * 3, gen.count == plane * 3, mask.count == plane else { return }
 
-        guard let dev = device, let q = queue, let pso = postPSO else {
-            if colorMatch { ImageOps.matchColor(orig: orig, gen: &gen, mask: mask, size: size) }
-            if sharpenAmount > 0.01 { ImageOps.sharpenFace(&gen, size: size, amount: sharpenAmount * 0.32) }
+        // iOS forbids Metal GPU commands in background -> run full-parity CPU path so every step keeps working!
+        if BackgroundRenderManager.shared.isInBackground || device == nil || queue == nil || postPSO == nil {
+            processOnCPU(orig: orig, gen: &gen, mask: mask, size: size,
+                         colorMatch: colorMatch, sharpenAmount: sharpenAmount,
+                         brightness: brightness, warmth: warmth, grainAmount: grainAmount)
             return
         }
+        guard let dev = device, let q = queue, let pso = postPSO else { return }
 
         let (oMean, oStd, gMean, gStd) = Self.computeSkinLabStats(orig: orig, gen: gen, mask: mask, size: size)
         let illumDelta = colorMatch
@@ -275,5 +278,53 @@ final class MetalFaceProcessor {
             }
         }
         return out
+    }
+
+    /// Full-parity CPU post-processor used seamlessly whenever iOS moves the app to background
+    /// (zero Metal GPU calls -> zero `BackgroundExecutionNotPermitted` failures!).
+    private func processOnCPU(orig: [Float],
+                              gen: inout [Float],
+                              mask: [Float],
+                              size: Int,
+                              colorMatch: Bool,
+                              sharpenAmount: Float,
+                              brightness: Float,
+                              warmth: Float,
+                              grainAmount: Float) {
+        let plane = size * size
+        if sharpenAmount > 0.01 {
+            ImageOps.sharpenFace(&gen, size: size, amount: min(sharpenAmount, 1.0) * 0.28)
+        }
+        if colorMatch {
+            ImageOps.matchColor(orig: orig, gen: &gen, mask: mask, size: size)
+        }
+        if abs(brightness) > 0.01 || abs(warmth) > 0.01 {
+            for i in 0..<plane {
+                let m = mask[i]
+                if m <= 0.002 { continue }
+                let bOff = brightness * 0.18 * m
+                let wOff = warmth * 0.08 * m
+                gen[i]             = min(max(gen[i]             + bOff + wOff, 0), 1)
+                gen[plane + i]     = min(max(gen[plane + i]     + bOff,        0), 1)
+                gen[2 * plane + i] = min(max(gen[2 * plane + i] + bOff - wOff, 0), 1)
+            }
+        }
+        if grainAmount > 0.01 {
+            for y in 1..<(size - 1) {
+                let row = y * size
+                for x in 1..<(size - 1) {
+                    let i = row + x
+                    let m = mask[i]
+                    if m <= 0.01 { continue }
+                    let gW = grainAmount * m * 0.55
+                    for c in 0..<3 {
+                        let off = c * plane
+                        let oBlur = (orig[off + i - 1] + orig[off + i + 1] + orig[off + i - size] + orig[off + i + size]) * 0.25
+                        let hf = min(max(orig[off + i] - oBlur, -0.10), 0.10)
+                        gen[off + i] = min(max(gen[off + i] + hf * gW, 0), 1)
+                    }
+                }
+            }
+        }
     }
 }

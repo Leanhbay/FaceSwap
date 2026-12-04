@@ -79,6 +79,8 @@ final class HyperSwapper {
     static let faceSize = 256
 
     private let model: MLModel
+    private let modelURL: URL
+    private var cpuModel: MLModel?
     private let targetName: String
     private let sourceName: String
     private let faceOutName: String
@@ -89,7 +91,8 @@ final class HyperSwapper {
 
     init(url: URL) throws {
         let cfg = MLModelConfiguration()
-        // Use Metal GPU + CPU to prevent Apple Neural Engine FP16 dark/black oval corruption
+        self.modelURL = url
+        // Use Metal GPU + CPU in foreground; lazy `.cpuOnly` mirror runs seamlessly in background!
         cfg.computeUnits = .cpuAndGPU
         do {
             model = try MLModel(contentsOf: url, configuration: cfg)
@@ -182,7 +185,17 @@ final class HyperSwapper {
             targetName: MLFeatureValue(multiArray: targetArray),
             sourceName: MLFeatureValue(multiArray: sourceArray)
         ])
-        let result = try model.prediction(from: provider)
+        let activeModel: MLModel
+        if BackgroundRenderManager.shared.isInBackground {
+            if cpuModel == nil {
+                let cpuCfg = MLModelConfiguration(); cpuCfg.computeUnits = .cpuOnly
+                cpuModel = try? MLModel(contentsOf: modelURL, configuration: cpuCfg)
+            }
+            activeModel = cpuModel ?? model
+        } else {
+            activeModel = model
+        }
+        let result = try activeModel.prediction(from: provider)
         guard let fArr = result.featureValue(for: faceOutName)?.multiArrayValue else {
             throw ModelError.badIO("hyperswap face output")
         }
@@ -356,6 +369,8 @@ final class FaceSwapper {
 final class FaceEnhancer {
     let inputSize: Int
     private let model: MLModel
+    private let modelURL: URL
+    private var cpuModel: MLModel?
     private let inputName: String
     private let outputName: String
     private var inputArray: MLMultiArray
@@ -364,6 +379,7 @@ final class FaceEnhancer {
         let cfg = MLModelConfiguration()
         // GPEN-BFR-256 (StyleGAN2) can overflow FP16 on ANE causing black oval patches;
         // .cpuAndGPU runs smoothly on Apple Metal GPU with zero FP16 black-face corruption!
+        self.modelURL = url
         cfg.computeUnits = .cpuAndGPU
         model = try MLModel(contentsOf: url, configuration: cfg)
         guard let inp = model.modelDescription.inputDescriptionsByName.first,
@@ -392,7 +408,17 @@ final class FaceEnhancer {
 
         MLUtil.fill(inputArray, with: norm)
         let provider = try MLDictionaryFeatureProvider(dictionary: [inputName: MLFeatureValue(multiArray: inputArray)])
-        let res = try model.prediction(from: provider)
+        let activeEnh: MLModel
+        if BackgroundRenderManager.shared.isInBackground {
+            if cpuModel == nil {
+                let cpuCfg = MLModelConfiguration(); cpuCfg.computeUnits = .cpuOnly
+                cpuModel = try? MLModel(contentsOf: modelURL, configuration: cpuCfg)
+            }
+            activeEnh = cpuModel ?? model
+        } else {
+            activeEnh = model
+        }
+        let res = try activeEnh.prediction(from: provider)
         guard let arr = res.featureValue(for: outputName)?.multiArrayValue else {
             return (up, dstSize)
         }

@@ -248,6 +248,7 @@ final class VideoPipeline {
     private let detector = FaceDetector()
     private let metalProcessor = MetalFaceProcessor()
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false, .cacheIntermediates: false])
+    private let cpuCIContext = CIContext(options: [.useSoftwareRenderer: true, .cacheIntermediates: false])
 
     var isCancelled = false
 

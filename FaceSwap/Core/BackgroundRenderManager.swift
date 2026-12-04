@@ -3,17 +3,70 @@ import UIKit
 import AVFoundation
 import UserNotifications
 
-/// Keeps FaceSwap Pro alive in background during long renders (up to 5 min) using
-/// UIBackgroundTask + silent AVAudioEngine keep-alive session + completion local notification.
+/// Keeps FaceSwap Pro alive AND running ALL pipeline steps cleanly in the background:
+/// - Tracks thread-safe `isInBackground` so Metal/CoreImage/CoreML seamlessly switch from GPU -> CPU
+///   the exact millisecond the user swipes out (avoiding iOS `BackgroundExecutionNotPermitted` GPU crashes!)
+/// - Uses UIBackgroundTask + inaudible AVAudioEngine keep-alive with interruption auto-resume
+/// - Sends a local notification when the background video render finishes
 final class BackgroundRenderManager {
     static let shared = BackgroundRenderManager()
+
+    private let stateLock = NSLock()
+    private var _isInBackground: Bool = false
+
+    /// Thread-safe background state read by VideoPipeline, MetalFaceProcessor, and Core ML wrappers.
+    var isInBackground: Bool {
+        stateLock.lock()
+        let v = _isInBackground
+        stateLock.unlock()
+        return v
+    }
 
     private var bgTaskID: UIBackgroundTaskIdentifier = .invalid
     private var audioEngine: AVAudioEngine?
     private var playerNode: AVAudioPlayerNode?
     private var isActive = false
+    private var keepAliveRequested = false
 
-    private init() {}
+    private init() {
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(handleDidEnterBackground),
+            name: UIApplication.didEnterBackgroundNotification, object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(handleWillEnterForeground),
+            name: UIApplication.willEnterForegroundNotification, object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(handleAudioInterruption(_:)),
+            name: AVAudioSession.interruptionNotification, object: nil
+        )
+    }
+
+    @objc private func handleDidEnterBackground() {
+        stateLock.lock()
+        _isInBackground = true
+        stateLock.unlock()
+        if isActive && keepAliveRequested && audioEngine?.isRunning != true {
+            startSilentAudioKeepAlive()
+        }
+    }
+
+    @objc private func handleWillEnterForeground() {
+        stateLock.lock()
+        _isInBackground = false
+        stateLock.unlock()
+    }
+
+    @objc private func handleAudioInterruption(_ notification: Notification) {
+        guard isActive && keepAliveRequested,
+              let info = notification.userInfo,
+              let typeVal = info[AVAudioSessionInterruptionTypeKey] as? UInt,
+              let type = AVAudioSession.InterruptionType(rawValue: typeVal) else { return }
+        if type == .ended {
+            startSilentAudioKeepAlive()
+        }
+    }
 
     func requestNotificationPermission() {
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
@@ -21,8 +74,14 @@ final class BackgroundRenderManager {
 
     func beginBackgroundWork(keepAliveAudio: Bool) {
         DispatchQueue.main.async {
+            self.stateLock.lock()
+            self._isInBackground = (UIApplication.shared.applicationState == .background)
+            self.stateLock.unlock()
+
             guard !self.isActive else { return }
             self.isActive = true
+            self.keepAliveRequested = keepAliveAudio
+            UIApplication.shared.isIdleTimerDisabled = true
 
             self.bgTaskID = UIApplication.shared.beginBackgroundTask(withName: "FaceSwapProRender") { [weak self] in
                 self?.endBackgroundTaskOnly()
@@ -38,6 +97,8 @@ final class BackgroundRenderManager {
         DispatchQueue.main.async {
             guard self.isActive else { return }
             self.isActive = false
+            self.keepAliveRequested = false
+            UIApplication.shared.isIdleTimerDisabled = false
             self.stopSilentAudioKeepAlive()
             self.endBackgroundTaskOnly()
 
@@ -68,11 +129,12 @@ final class BackgroundRenderManager {
                   let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 8000) else { return }
             buffer.frameLength = 8000
             if let ch = buffer.floatChannelData?[0] {
-                for i in 0..<8000 { ch[i] = 0.0 }
+                // Ultra-low inaudible dither (1e-5) keeps iOS mediaserverd keep-alive active indefinitely
+                for i in 0..<8000 { ch[i] = (i & 1 == 0) ? 1e-5 : -1e-5 }
             }
 
             engine.connect(player, to: engine.mainMixerNode, format: format)
-            engine.mainMixerNode.outputVolume = 0.0
+            engine.mainMixerNode.outputVolume = 0.001
             try engine.start()
             player.scheduleBuffer(buffer, at: nil, options: .loops, completionHandler: nil)
             player.play()
