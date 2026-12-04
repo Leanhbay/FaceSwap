@@ -701,3 +701,204 @@ enum SourceVideoHarvester {
         return buf
     }
 }
+
+
+// MARK: - [v10.9] AI Auto-Scene Calibrator (Measures real face size, sharpness, lighting, occlusion & dynamics)
+
+struct AutoCalibrationReport {
+    let tunedOptions: SwapOptions
+    let summary: String
+    let recommendedPresetName: String
+}
+
+enum AutoSceneCalibrator {
+    /// Samples up to 8 representative frames from the target video, measures real face size (px),
+    /// Laplacian sharpness, luminance, yaw dynamics, and eyewear/bangs edge density, then automatically
+    /// calibrates `SwapOptions` for maximum photorealism without manual slider guesswork!
+    static func calibrate(url: URL, base: SwapOptions) async -> AutoCalibrationReport {
+        var opts = base
+        let asset = AVURLAsset(url: url)
+        guard let durVal = try? await asset.load(.duration) else {
+            return AutoCalibrationReport(tunedOptions: opts, summary: "AI Auto: Chuẩn siêu thực", recommendedPresetName: "Siêu thực")
+        }
+        let dur = CMTimeGetSeconds(durVal)
+        guard dur.isFinite && dur > 0.1 else {
+            return AutoCalibrationReport(tunedOptions: opts, summary: "AI Auto: Chuẩn siêu thực", recommendedPresetName: "Siêu thực")
+        }
+
+        let gen = AVAssetImageGenerator(asset: asset)
+        gen.appliesPreferredTrackTransform = true
+        gen.maximumSize = CGSize(width: 960, height: 960)
+
+        let detector = FaceDetector()
+        let samples = 8
+        var widths: [CGFloat] = []
+        var sharpVals: [Float] = []
+        var lumaVals: [Float] = []
+        var maxYaw: Double = 0
+        var maxMouth: Float = 0
+        var eyewearSignals = 0
+
+        for i in 0..<samples {
+            let t = dur * (Double(i) + 0.5) / Double(samples)
+            guard let cg = try? gen.copyCGImage(at: CMTime(seconds: t, preferredTimescale: 600), actualTime: nil),
+                  let pb = makeBGRA(from: cg),
+                  let faces = try? detector.detect(in: pb, deepSmallFaceScan: false),
+                  let f = faces.first else { continue }
+
+            widths.append(min(f.box.width, f.box.height))
+            maxYaw = max(maxYaw, abs(f.yawDeg))
+            maxMouth = max(maxMouth, f.expression.mouthOpenRatio)
+
+            CVPixelBufferLockBaseAddress(pb, .readOnly)
+            if let baseAddr = CVPixelBufferGetBaseAddress(pb),
+               let to128 = FaceAlign.similarity(from: f.points, to: FaceAlign.template(size: 128)) {
+                let w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb), bpr = CVPixelBufferGetBytesPerRow(pb)
+                var crop = [Float](repeating: 0, count: 128 * 128 * 3)
+                ImageOps.warpToFace(base: UnsafePointer(baseAddr.bindMemory(to: UInt8.self, capacity: bpr * h)),
+                                    srcWidth: w, srcHeight: h, srcBPR: bpr,
+                                    dstToSrc: to128.inverse(), size: 128, out: &crop)
+                let (sharp, luma, hasRim) = analyzeCrop(crop, size: 128)
+                sharpVals.append(sharp)
+                lumaVals.append(luma)
+                if hasRim { eyewearSignals += 1 }
+            }
+            CVPixelBufferUnlockBaseAddress(pb, .readOnly)
+        }
+
+        guard !widths.isEmpty else {
+            return AutoCalibrationReport(tunedOptions: opts, summary: "AI Auto: Chuẩn siêu thực", recommendedPresetName: "Siêu thực")
+        }
+
+        let avgPx = widths.reduce(0, +) / CGFloat(widths.count)
+        let avgSharp = sharpVals.isEmpty ? Float(0.03) : (sharpVals.reduce(0, +) / Float(sharpVals.count))
+        let avgLuma = lumaVals.isEmpty ? Float(0.50) : (lumaVals.reduce(0, +) / Float(lumaVals.count))
+        let hasEyewear = eyewearSignals >= max(2, widths.count / 3)
+
+        // Core always-on photorealism locks
+        opts.twoPassTracking = true
+        opts.expressionRestorer = true
+        opts.laplacianBlend = true
+        opts.opticalFlowSmooth = true
+        opts.colorMatch = true
+        opts.mklColorTransfer = true
+        opts.physicsRelighting = true
+        opts.spectralReGrain = true
+        opts.defocusMatch = true
+        opts.motionBlurMatch = true
+        opts.autoRotation = true
+        opts.blendStrength = 1.00
+
+        var tags: [String] = []
+        var presetLabel = "Siêu thực"
+
+        // 1. Face Size Calibration (Close-up vs Medium vs Distant)
+        if avgPx >= 230 {
+            opts.detailBoost2x = true
+            opts.sharpenStrength = 0.46
+            opts.textureTransfer = 0.36
+            opts.maskBlur = 0.25
+            opts.enhancerBlend = 0.80
+            tags.append("Cận mặt \(Int(avgPx))px · 512px")
+            presetLabel = "Cận mặt 512"
+        } else if avgPx < 105 {
+            opts.detailBoost2x = false
+            opts.sharpenStrength = 0.35
+            opts.textureTransfer = 0.24
+            opts.maskBlur = 0.32
+            opts.enhancerBlend = 0.68
+            tags.append("Mặt nhỏ \(Int(avgPx))px")
+        } else {
+            opts.detailBoost2x = false
+            opts.sharpenStrength = 0.44
+            opts.textureTransfer = 0.34
+            opts.maskBlur = 0.28
+            opts.enhancerBlend = 0.78
+            tags.append("Cỡ vừa \(Int(avgPx))px")
+        }
+
+        // 2. Footage Sharpness Calibration (match real camera lens crispness)
+        if avgSharp < 0.018 {
+            opts.sharpenStrength = min(opts.sharpenStrength, 0.30)
+            opts.textureTransfer = min(opts.textureTransfer, 0.22)
+            tags.append("Mềm nét")
+        } else if avgSharp > 0.045 {
+            opts.sharpenStrength = min(0.52, opts.sharpenStrength + 0.04)
+            tags.append("Nét cao")
+        }
+
+        // 3. Lighting & Eye Catchlight Calibration
+        if avgLuma < 0.28 {
+            opts.restoreEyesBlend = 0.22
+            opts.maskBlur = max(opts.maskBlur, 0.30)
+            tags.append("Thiếu sáng")
+        } else if avgLuma > 0.72 {
+            opts.restoreEyesBlend = 0.25
+            tags.append("Sáng mạnh")
+        } else {
+            opts.restoreEyesBlend = 0.28
+        }
+
+        // 4. Eyewear / Hair Occlusion Auto-Lock
+        if hasEyewear {
+            opts.glassesReflection = true
+            opts.differencingMask = true
+            opts.maskBlur = min(opts.maskBlur, 0.24)
+            tags.append("Khóa kính/tóc")
+            presetLabel = "Kính / Tóc che"
+        } else {
+            opts.differencingMask = false
+        }
+
+        // 5. Dynamic Expression Calibration
+        opts.expressionFactor = (maxMouth > 0.30 || maxYaw > 25.0) ? 0.88 : 0.82
+
+        return AutoCalibrationReport(
+            tunedOptions: opts,
+            summary: "AI tự chỉnh: " + tags.joined(separator: " · "),
+            recommendedPresetName: presetLabel
+        )
+    }
+
+    private static func analyzeCrop(_ crop: [Float], size: Int) -> (sharp: Float, luma: Float, hasRim: Bool) {
+        let plane = size * size
+        guard crop.count >= plane * 3 else { return (0.03, 0.5, false) }
+        var sumLap: Float = 0, sumL: Float = 0, cnt: Float = 0
+        var rimHits = 0, rimTot = 0
+        let invS = 1.0 / Float(size)
+        for y in stride(from: 10, to: size - 10, by: 2) {
+            let yn = Float(y) * invS
+            let row = y * size
+            for x in stride(from: 10, to: size - 10, by: 2) {
+                let i = row + x
+                let l = 0.299 * crop[i] + 0.587 * crop[plane + i] + 0.114 * crop[2 * plane + i]
+                let g = crop[plane + i]
+                let lap = abs(4 * g - crop[plane + i - 1] - crop[plane + i + 1] - crop[plane + i - size] - crop[plane + i + size])
+                sumLap += lap; sumL += l; cnt += 1
+                let xn = Float(x) * invS
+                if yn > 0.33 && yn < 0.54 && xn > 0.43 && xn < 0.57 {
+                    rimTot += 1
+                    if lap > 0.12 { rimHits += 1 }
+                }
+            }
+        }
+        let hasRim = rimTot > 8 && (Float(rimHits) / Float(rimTot)) > 0.14
+        return (cnt > 0 ? sumLap / cnt : 0.03, cnt > 0 ? sumL / cnt : 0.5, hasRim)
+    }
+
+    private static func makeBGRA(from cg: CGImage) -> CVPixelBuffer? {
+        let w = cg.width, h = cg.height
+        var pb: CVPixelBuffer?
+        guard CVPixelBufferCreate(kCFAllocatorDefault, w, h, kCVPixelFormatType_32BGRA, nil, &pb) == kCVReturnSuccess,
+              let buf = pb else { return nil }
+        CVPixelBufferLockBaseAddress(buf, [])
+        defer { CVPixelBufferUnlockBaseAddress(buf, []) }
+        guard let ctx = CGContext(
+            data: CVPixelBufferGetBaseAddress(buf), width: w, height: h, bitsPerComponent: 8,
+            bytesPerRow: CVPixelBufferGetBytesPerRow(buf), space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+        ) else { return nil }
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+        return buf
+    }
+}
