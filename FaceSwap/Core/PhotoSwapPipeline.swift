@@ -28,6 +28,7 @@ final class PhotoSwapPipeline {
 
         let enhancer: FaceEnhancer? = (options.enhancerBlend > 0.05 && FaceModels.enhancer != nil)
             ? (try? FaceEnhancer(url: FaceModels.enhancer!)) : nil
+        let expressionRestorer: ExpressionRestorer? = options.expressionRestorer ? ExpressionRestorer() : nil
         let masker = FaceFusionMasker()
 
         let w = cg.width, h = cg.height
@@ -63,6 +64,14 @@ final class PhotoSwapPipeline {
                     if let enh = enhancer, let res = try? enh.enhance(face: faceOut, srcSize: 256, weight: options.enhancerBlend), res.size == 256 {
                         faceOut = res.pixels
                     }
+                    if let expRestorer = expressionRestorer {
+                        faceOut = expRestorer.restore(origPlanarRGB: orig256,
+                                                      swappedPlanarRGB: faceOut,
+                                                      size: 256,
+                                                      factor: options.expressionFactor,
+                                                      upperFace: options.expressionUpperFace,
+                                                      lowerFace: options.expressionLowerFace)
+                    }
                     metalProcessor.process(
                         orig: orig256, gen: &faceOut, mask: mask, size: 256,
                         colorMatch: options.colorMatch, sharpenAmount: options.sharpenStrength,
@@ -93,6 +102,11 @@ final class PhotoSwapPipeline {
             if options.faceDebugger {
                 VideoPipeline.drawDebugOverlay(frame: ptr, width: w, height: h, bpr: bpr, box: face.box, points: face.points)
             }
+        }
+
+        if options.frameEnhancer && options.frameEnhancerBlend > 0.01 {
+            let frameEnh = FrameEnhancer()
+            frameEnh.enhanceInPlace(frame: ptr, width: w, height: h, bpr: bpr, blend: options.frameEnhancerBlend)
         }
 
         guard let outUI = FrameImage.uiImage(from: buffer) else { throw ModelError.badIO("render output photo") }

@@ -50,6 +50,12 @@ struct SwapOptions {
     var bisenetRegion: Bool = true       // FaceFusion BiSeNet 19-class region parser
     var preserveInnerMouth: Bool = true  // Keep original teeth/mouth cavity via BiSeNet
     var faceDebugger: Bool = false       // FaceFusion Face Debugger overlay (boxes + landmarks)
+    var expressionRestorer: Bool = false // FaceFusion LivePortrait expression restorer
+    var expressionFactor: Float = 0.80   // FaceFusion default 80%
+    var expressionUpperFace: Bool = true // Restore eyes & brows
+    var expressionLowerFace: Bool = true // Restore mouth & chin
+    var frameEnhancer: Bool = false      // FaceFusion tiled full-frame SR (SPAN x4 / Real-ESRGAN x2)
+    var frameEnhancerBlend: Float = 0.80 // FaceFusion default 80%
     var maskBlur: Float = 0.30           // FaceFusion face_mask_blur (0.0 .. 0.65)
     var sharpenStrength: Float = 0.45
     var enhancerBlend: Float = 0.65      // GPEN-BFR-256 eye/teeth/skin detail blend
@@ -272,6 +278,8 @@ final class VideoPipeline {
 
         // FaceFusion Composable Mask Engine (Box Mask + XSeg Occluder + BiSeNet 19-Class Parser)
         let masker = FaceFusionMasker()
+        let expressionRestorer: ExpressionRestorer? = options.expressionRestorer ? ExpressionRestorer() : nil
+        let frameEnhancer: FrameEnhancer? = (options.frameEnhancer && options.frameEnhancerBlend > 0.01) ? FrameEnhancer() : nil
         let ellipse256 = FaceFusionMasker.createBoxMask(size: 256, blur: options.maskBlur, paddingPct: 2)
         let ellipse512 = FaceFusionMasker.createBoxMask(size: 512, blur: options.maskBlur, paddingPct: 2)
         let ellipse128 = Self.liveFaceCamEllipseMask(size: 128)
@@ -399,6 +407,14 @@ final class VideoPipeline {
                                         if let am = aiMask512 {
                                             for i in 0..<mask.count { mask[i] *= am[i] }
                                         }
+                                        if let expRestorer = expressionRestorer {
+                                            face = expRestorer.restore(origPlanarRGB: orig512,
+                                                                       swappedPlanarRGB: face,
+                                                                       size: 512,
+                                                                       factor: options.expressionFactor,
+                                                                       upperFace: options.expressionUpperFace,
+                                                                       lowerFace: options.expressionLowerFace)
+                                        }
                                         metalProcessor.process(
                                             orig: orig512, gen: &face, mask: mask, size: 512,
                                             colorMatch: options.colorMatch,
@@ -438,6 +454,14 @@ final class VideoPipeline {
                                            res.size == 256 {
                                             face = res.pixels
                                             outSize = res.size
+                                        }
+                                        if let expRestorer = expressionRestorer {
+                                            face = expRestorer.restore(origPlanarRGB: orig256,
+                                                                       swappedPlanarRGB: face,
+                                                                       size: outSize,
+                                                                       factor: options.expressionFactor,
+                                                                       upperFace: options.expressionUpperFace,
+                                                                       lowerFace: options.expressionLowerFace)
                                         }
                                         metalProcessor.process(
                                             orig: orig256, gen: &face, mask: mask, size: outSize,
@@ -479,6 +503,11 @@ final class VideoPipeline {
                                 }
                             }
                         }
+                    }
+                    if let fEnh = frameEnhancer,
+                       let fBase = CVPixelBufferGetBaseAddress(dst) {
+                        let fPtr = fBase.bindMemory(to: UInt8.self, capacity: CVPixelBufferGetBytesPerRow(dst) * outH)
+                        fEnh.enhanceInPlace(frame: fPtr, width: outW, height: outH, bpr: CVPixelBufferGetBytesPerRow(dst), blend: options.frameEnhancerBlend)
                     }
                     CVPixelBufferUnlockBaseAddress(dst, [])
                 }

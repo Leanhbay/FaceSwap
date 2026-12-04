@@ -29,7 +29,15 @@ enum FaceModels {
     static var enhancer: URL? { url("gpen_256") ?? url("gfpgan") }
     static var occluder: URL? { url("xseg_1") }
     static var faceParser: URL? { url("bisenet_18") }
+    static var lpFeature: URL? { url("lp_feature") }
+    static var lpMotion: URL? { url("lp_motion") }
+    static var lpGenerator: URL? { url("lp_generator") }
+    static var frameEnhancerSpan: URL? { url("span_x4") }
+    static var frameEnhancerESRGAN: URL? { url("realesrgan_x2") }
     static var emap: URL? { Bundle.main.url(forResource: "emap", withExtension: "bin") }
+
+    static var hasExpressionRestorer: Bool { lpFeature != nil && lpMotion != nil && lpGenerator != nil }
+    static var hasFrameEnhancer: Bool { frameEnhancerSpan != nil || frameEnhancerESRGAN != nil }
 
     static var hasHyperSwap: Bool { hyperSwapper != nil }
     static var isReady: Bool {
@@ -85,6 +93,21 @@ enum MLUtil {
                         basePtr[yOff + x * s3] = values[srcIdx]
                         srcIdx += 1
                     }
+                }
+            }
+            return
+        }
+
+        if arr.dataType == .float32 && dims.count == 3 {
+            let d1 = dims[1], d2 = dims[2]
+            let s1 = strides[1], s2 = strides[2]
+            var srcIdx = 0
+            for j in 0..<d1 {
+                let jOff = j * s1
+                for k in 0..<d2 {
+                    if srcIdx >= n { return }
+                    basePtr[jOff + k * s2] = values[srcIdx]
+                    srcIdx += 1
                 }
             }
             return
