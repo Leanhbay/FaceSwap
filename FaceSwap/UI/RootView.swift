@@ -706,6 +706,38 @@ struct RootView: View {
                      badge: vm.hasHyperSwap ? "HyperSwap 256" : "InSwapper 128",
                      badgeColor: .cyan) {
             VStack(spacing: 11) {
+                // v10.9: AI Auto-Calibration Bar (automatically measures video face size, sharpness, lighting & eyewear!)
+                HStack(spacing: 8) {
+                    FSIcon(kind: .spark, size: 14, lineWidth: 1.7)
+                        .foregroundStyle(vm.autoAITuning ? .cyan : .white.opacity(0.45))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("AI Tự động chỉnh thông số chuẩn")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.92))
+                        Text(vm.autoTuneSummary)
+                            .font(.system(size: 10))
+                            .foregroundStyle(.cyan.opacity(0.85))
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                    Toggle("", isOn: $vm.autoAITuning)
+                        .labelsHidden()
+                        .tint(.cyan)
+                        .onChange(of: vm.autoAITuning) { on in
+                            if on { vm.runAutoAICalibration() }
+                        }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Color.cyan.opacity(vm.autoAITuning ? 0.10 : 0.04))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .stroke(Color.cyan.opacity(vm.autoAITuning ? 0.28 : 0.10), lineWidth: 1)
+                        )
+                )
+
                 // v10.7: 3 One-Tap Cinema Presets (Siêu thực · Cận mặt 512 · Kính / Tóc che)
                 HStack(spacing: 6) {
                     ForEach(SwapViewModel.CinemaPreset.allCases) { preset in
