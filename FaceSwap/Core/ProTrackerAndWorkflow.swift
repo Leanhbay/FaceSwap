@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 import CoreGraphics
 import CoreVideo
 import CoreImage
