@@ -27,6 +27,8 @@ enum FaceModels {
     static var swapper: URL? { url("inswapper") }
     static var recognizer: URL? { url("w600k_r50") }
     static var enhancer: URL? { url("gpen_256") ?? url("gfpgan") }
+    static var occluder: URL? { url("xseg_1") }
+    static var faceParser: URL? { url("bisenet_18") }
     static var emap: URL? { Bundle.main.url(forResource: "emap", withExtension: "bin") }
 
     static var hasHyperSwap: Bool { hyperSwapper != nil }

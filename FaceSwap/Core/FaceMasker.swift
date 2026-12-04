@@ -1,0 +1,228 @@
+import Foundation
+import CoreML
+
+/// Exact iOS Core ML port of `facefusion/face_masker.py`:
+/// 1) Box Mask (blur + padding)
+/// 2) Neural XSeg Occluder (`xseg_1.mlmodelc` 256x256)
+/// 3) Neural BiSeNet ResNet-18 19-class Face Parser (`bisenet_18.mlmodelc` 512x512)
+final class FaceFusionMasker {
+    private let xsegModel: MLModel?
+    private let xsegInName: String?
+    private let xsegOutName: String?
+    private let xsegNHWC: Bool
+    private var xsegInput: MLMultiArray?
+
+    private let bisenetModel: MLModel?
+    private let bisenetInName: String?
+    private let bisenetOutName: String?
+    private var bisenetInput: MLMultiArray?
+
+    var hasXSeg: Bool { xsegModel != nil }
+    var hasBiSeNet: Bool { bisenetModel != nil }
+
+    init() {
+        let cfg = MLModelConfiguration()
+        cfg.computeUnits = .all
+
+        // Load XSeg Neural Occluder (256x256)
+        if let url = FaceModels.occluder,
+           let m = try? MLModel(contentsOf: url, configuration: cfg),
+           let inp = m.modelDescription.inputDescriptionsByName.first,
+           let out = m.modelDescription.outputDescriptionsByName.first {
+            let s = inp.value.multiArrayConstraint?.shape.map { $0.intValue } ?? [1, 256, 256, 3]
+            let isNHWC = (s.count == 4 && s[3] == 3)
+            self.xsegModel = m
+            self.xsegInName = inp.key
+            self.xsegOutName = out.key
+            self.xsegNHWC = isNHWC
+            self.xsegInput = try? MLUtil.makeInput(shape: isNHWC ? [1, 256, 256, 3] : [1, 3, 256, 256])
+        } else {
+            self.xsegModel = nil; self.xsegInName = nil; self.xsegOutName = nil; self.xsegNHWC = true; self.xsegInput = nil
+        }
+
+        // Load BiSeNet ResNet-18 19-Class Face Parser (512x512)
+        if let url = FaceModels.faceParser,
+           let m = try? MLModel(contentsOf: url, configuration: cfg),
+           let inp = m.modelDescription.inputDescriptionsByName.first,
+           let out = m.modelDescription.outputDescriptionsByName.first {
+            self.bisenetModel = m
+            self.bisenetInName = inp.key
+            self.bisenetOutName = out.key
+            self.bisenetInput = try? MLUtil.makeInput(shape: [1, 3, 512, 512])
+        } else {
+            self.bisenetModel = nil; self.bisenetInName = nil; self.bisenetOutName = nil; self.bisenetInput = nil
+        }
+    }
+
+    /// Exact port of `facefusion.face_masker.create_box_mask`.
+    static func createBoxMask(size: Int, blur: Float = 0.30, paddingPct: Int = 2) -> [Float] {
+        var mask = [Float](repeating: 1.0, count: size * size)
+        let blurAmount = Int(Float(size) * 0.5 * min(max(blur, 0.0), 1.0))
+        let padPx = max(blurAmount / 2, (size * paddingPct) / 100, 1)
+        for y in 0..<size {
+            let row = y * size
+            for x in 0..<size {
+                if y < padPx || y >= size - padPx || x < padPx || x >= size - padPx {
+                    mask[row + x] = 0.0
+                }
+            }
+        }
+        let radius = max(1, blurAmount / 4)
+        return radius > 1 ? boxBlurMask(mask, size: size, radius: radius) : mask
+    }
+
+    /// Exact port of `facefusion.face_masker.create_occlusion_mask` using XSeg 256x256.
+    func createOcclusionMask(origPlanarRGB rgb: [Float], size: Int) -> [Float]? {
+        guard let model = xsegModel, let inName = xsegInName, let outName = xsegOutName, let arr = xsegInput else {
+            return nil
+        }
+        var crop256 = rgb
+        if size != 256 {
+            ImageOps.upscaleBicubic(src: rgb, fromSize: size, toSize: 256, out: &crop256)
+        }
+        let plane = 256 * 256
+        guard crop256.count >= plane * 3 else { return nil }
+
+        // FaceFusion XSeg expects BGR [0..1] in NHWC (or NCHW if converted)
+        if xsegNHWC {
+            var nhwc = [Float](repeating: 0, count: plane * 3)
+            for i in 0..<plane {
+                nhwc[i * 3 + 0] = crop256[plane * 2 + i] // B
+                nhwc[i * 3 + 1] = crop256[plane + i]     // G
+                nhwc[i * 3 + 2] = crop256[i]             // R
+            }
+            MLUtil.fill(arr, with: nhwc)
+        } else {
+            var bgr = [Float](repeating: 0, count: plane * 3)
+            for i in 0..<plane {
+                bgr[i]             = crop256[plane * 2 + i]
+                bgr[plane + i]     = crop256[plane + i]
+                bgr[plane * 2 + i] = crop256[i]
+            }
+            MLUtil.fill(arr, with: bgr)
+        }
+
+        guard let provider = try? MLDictionaryFeatureProvider(dictionary: [inName: MLFeatureValue(multiArray: arr)]),
+              let res = try? model.prediction(from: provider),
+              let outArr = res.featureValue(for: outName)?.multiArrayValue else { return nil }
+
+        let raw = MLUtil.readFloats(outArr)
+        guard raw.count >= plane else { return nil }
+
+        var mask256 = [Float](repeating: 1.0, count: plane)
+        for i in 0..<plane {
+            let v = raw[i]
+            mask256[i] = v.isFinite ? min(max(v, 0.0), 1.0) : 1.0
+        }
+        // FaceFusion post-smoothing: (blur(mask).clip(0.5, 1) - 0.5) * 2
+        let blurred = Self.boxBlurMask(mask256, size: 256, radius: 5)
+        var sharp = [Float](repeating: 0, count: plane)
+        for i in 0..<plane {
+            sharp[i] = max(0.0, min(1.0, (min(max(blurred[i], 0.5), 1.0) - 0.5) * 2.0))
+        }
+        return size == 256 ? sharp : Self.resizeMask(sharp, fromSize: 256, toSize: size)
+    }
+
+    /// Exact port of `facefusion.face_masker.create_region_mask` using BiSeNet ResNet-18 (512x512, 19 classes):
+    /// Keeps skin(1), brows(2,3), eyes(4,5), nose(10), upper-lip(12), lower-lip(13), optionally mouth(11).
+    /// Excludes glasses(6), ears(7,8), neck(14), cloth(16), hair(17), hat(18)!
+    func createRegionMask(origPlanarRGB rgb: [Float], size: Int, preserveInnerMouth: Bool) -> [Float]? {
+        guard let model = bisenetModel, let inName = bisenetInName, let outName = bisenetOutName, let arr = bisenetInput else {
+            return nil
+        }
+        var crop512 = rgb
+        if size != 512 {
+            ImageOps.upscaleBicubic(src: rgb, fromSize: size, toSize: 512, out: &crop512)
+        }
+        let plane = 512 * 512
+        guard crop512.count >= plane * 3 else { return nil }
+
+        // ImageNet RGB normalization
+        var norm = [Float](repeating: 0, count: plane * 3)
+        for i in 0..<plane {
+            norm[i]             = (crop512[i] - 0.485) / 0.229
+            norm[plane + i]     = (crop512[plane + i] - 0.456) / 0.224
+            norm[plane * 2 + i] = (crop512[plane * 2 + i] - 0.406) / 0.225
+        }
+        MLUtil.fill(arr, with: norm)
+
+        guard let provider = try? MLDictionaryFeatureProvider(dictionary: [inName: MLFeatureValue(multiArray: arr)]),
+              let res = try? model.prediction(from: provider),
+              let outArr = res.featureValue(for: outName)?.multiArrayValue else { return nil }
+
+        let logits = MLUtil.readFloats(outArr)
+        let shape = outArr.shape.map { $0.intValue }
+        guard shape.count == 4 else { return nil }
+        let classes = shape[1]
+        let outH = shape[2], outW = shape[3]
+        let outPlane = outH * outW
+        guard classes >= 14, logits.count >= classes * outPlane else { return nil }
+
+        // Allowed semantic face regions: skin(1), l/r brow(2,3), l/r eye(4,5), nose(10), lips(12,13)
+        // Optionally include inner mouth(11) if preserveInnerMouth == false
+        var allowed = Set<Int>([1, 2, 3, 4, 5, 10, 12, 13])
+        if !preserveInnerMouth { allowed.insert(11) }
+
+        var rawMask = [Float](repeating: 0, count: outPlane)
+        for i in 0..<outPlane {
+            var bestC = 0
+            var bestV: Float = -1e9
+            for c in 0..<classes {
+                let v = logits[c * outPlane + i]
+                if v > bestV { bestV = v; bestC = c }
+            }
+            rawMask[i] = allowed.contains(bestC) ? 1.0 : 0.0
+        }
+
+        let resized = (outW == size && outH == size) ? rawMask : Self.resizeMask(rawMask, fromSize: outW, toSize: size)
+        let blurred = Self.boxBlurMask(resized, size: size, radius: max(3, size / 56))
+        var clean = [Float](repeating: 0, count: size * size)
+        for i in 0..<(size * size) {
+            clean[i] = max(0.0, min(1.0, (min(max(blurred[i], 0.5), 1.0) - 0.5) * 2.0))
+        }
+        return clean
+    }
+
+    static func resizeMask(_ src: [Float], fromSize s: Int, toSize d: Int) -> [Float] {
+        if s == d { return src }
+        var out = [Float](repeating: 0, count: d * d)
+        let scale = Float(s - 1) / Float(max(d - 1, 1))
+        for y in 0..<d {
+            let fy = Float(y) * scale
+            let y0 = Int(fy), y1 = min(y0 + 1, s - 1), ay = fy - Float(y0)
+            for x in 0..<d {
+                let fx = Float(x) * scale
+                let x0 = Int(fx), x1 = min(x0 + 1, s - 1), ax = fx - Float(x0)
+                let v00 = src[y0 * s + x0], v10 = src[y0 * s + x1]
+                let v01 = src[y1 * s + x0], v11 = src[y1 * s + x1]
+                out[y * d + x] = (v00 * (1 - ax) + v10 * ax) * (1 - ay) + (v01 * (1 - ax) + v11 * ax) * ay
+            }
+        }
+        return out
+    }
+
+    static func boxBlurMask(_ src: [Float], size: Int, radius: Int) -> [Float] {
+        guard radius > 0 else { return src }
+        let inv = 1.0 / Float(radius * 2 + 1)
+        var tmp = [Float](repeating: 0, count: size * size)
+        var out = [Float](repeating: 0, count: size * size)
+        for y in 0..<size {
+            let row = y * size
+            var sum: Float = 0
+            for dx in -radius...radius { sum += src[row + min(max(dx, 0), size - 1)] }
+            for x in 0..<size {
+                tmp[row + x] = sum * inv
+                sum += src[row + min(x + radius + 1, size - 1)] - src[row + max(x - radius, 0)]
+            }
+        }
+        for x in 0..<size {
+            var sum: Float = 0
+            for dy in -radius...radius { sum += tmp[min(max(dy, 0), size - 1) * size + x] }
+            for y in 0..<size {
+                out[y * size + x] = sum * inv
+                sum += tmp[min(y + radius + 1, size - 1) * size + x] - tmp[max(y - radius, 0) * size + x]
+            }
+        }
+        return out
+    }
+}

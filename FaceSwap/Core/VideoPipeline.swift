@@ -45,7 +45,12 @@ struct PoseReferenceFace {
 struct SwapOptions {
     var colorMatch: Bool = true
     var detailBoost2x: Bool = false      // LiveFaceCam 2x interleaved pixel boost (512x512!)
-    var temporalSmooth: Bool = true      // LiveFaceCam frame smoothing (anti-flicker)
+    var temporalSmooth: Bool = true      // Frame smoothing (anti-flicker)
+    var xsegOcclusion: Bool = true       // FaceFusion XSeg neural occluder
+    var bisenetRegion: Bool = true       // FaceFusion BiSeNet 19-class region parser
+    var preserveInnerMouth: Bool = true  // Keep original teeth/mouth cavity via BiSeNet
+    var faceDebugger: Bool = false       // FaceFusion Face Debugger overlay (boxes + landmarks)
+    var maskBlur: Float = 0.30           // FaceFusion face_mask_blur (0.0 .. 0.65)
     var sharpenStrength: Float = 0.45
     var enhancerBlend: Float = 0.65      // GPEN-BFR-256 eye/teeth/skin detail blend
     var skinSmoothing: Float = 0.0       // 0..1
@@ -265,9 +270,10 @@ final class VideoPipeline {
             )
         }
 
-        // Exact LiveFaceCam fixed elliptical masks (zero landmark jitter wobble!)
-        let ellipse256 = Self.liveFaceCamEllipseMask(size: 256)
-        let ellipse512 = Self.liveFaceCamEllipseMask(size: 512)
+        // FaceFusion Composable Mask Engine (Box Mask + XSeg Occluder + BiSeNet 19-Class Parser)
+        let masker = FaceFusionMasker()
+        let ellipse256 = FaceFusionMasker.createBoxMask(size: 256, blur: options.maskBlur, paddingPct: 2)
+        let ellipse512 = FaceFusionMasker.createBoxMask(size: 512, blur: options.maskBlur, paddingPct: 2)
         let ellipse128 = Self.liveFaceCamEllipseMask(size: 128)
         var orig256 = [Float](repeating: 0, count: 256 * 256 * 3)
         var orig512 = [Float](repeating: 0, count: 512 * 512 * 3)
@@ -419,7 +425,13 @@ final class VideoPipeline {
                                         var outSize = 256
                                         var mask = ellipse256
                                         if let am = aiMask256 {
-                                            for i in 0..<mask.count { mask[i] *= am[i] }
+                                            for i in 0..<mask.count { mask[i] = min(mask[i], am[i]) }
+                                        }
+                                        if options.xsegOcclusion, let xm = masker.createOcclusionMask(origPlanarRGB: orig256, size: 256) {
+                                            for i in 0..<mask.count { mask[i] = min(mask[i], xm[i]) }
+                                        }
+                                        if options.bisenetRegion, let rm = masker.createRegionMask(origPlanarRGB: orig256, size: 256, preserveInnerMouth: options.preserveInnerMouth) {
+                                            for i in 0..<mask.count { mask[i] = min(mask[i], rm[i]) }
                                         }
                                         if let enh = enhancer,
                                            let res = try? enh.enhance(face: face, srcSize: 256, weight: options.enhancerBlend),
@@ -442,6 +454,9 @@ final class VideoPipeline {
                                         ImageOps.pasteBack(frame: ptr, width: outW, height: outH, bpr: bpr,
                                                            faceToFrame: to256.inverse(), face: face, size: outSize,
                                                            mask: mask, strength: options.blendStrength)
+                                        if options.faceDebugger {
+                                            Self.drawDebugOverlay(frame: ptr, width: outW, height: outH, bpr: bpr, box: m.face.box, points: m.smoothPoints)
+                                        }
                                     }
                                 }
                             } else if let cSwap = classicSwapper {
@@ -625,6 +640,28 @@ final class VideoPipeline {
                 if export.status == .completed { cont.resume() }
                 else { cont.resume(throwing: export.error ?? PipelineError.exportFailed) }
             }
+        }
+    }
+
+
+    /// FaceFusion Face Debugger overlay: draws cyan bounding box + bright green 5-point landmarks directly on frame.
+    static func drawDebugOverlay(frame ptr: UnsafeMutablePointer<UInt8>,
+                                 width: Int, height: Int, bpr: Int,
+                                 box: CGRect, points: [CGPoint]) {
+        func putPx(_ x: Int, _ y: Int, _ r: UInt8, _ g: UInt8, _ b: UInt8) {
+            guard x >= 0, y >= 0, x < width, y < height else { return }
+            let p = y * bpr + x * 4
+            ptr[p] = b; ptr[p + 1] = g; ptr[p + 2] = r
+        }
+        let x0 = max(0, Int(box.minX)), y0 = max(0, Int(box.minY))
+        let x1 = min(width - 1, Int(box.maxX)), y1 = min(height - 1, Int(box.maxY))
+        for t in 0..<2 {
+            for x in x0...x1 { putPx(x, y0 + t, 0, 235, 255); putPx(x, y1 - t, 0, 235, 255) }
+            for y in y0...y1 { putPx(x0 + t, y, 0, 235, 255); putPx(x1 - t, y, 0, 235, 255) }
+        }
+        for pt in points {
+            let cx = Int(pt.x.rounded()), cy = Int(pt.y.rounded())
+            for dy in -3...3 { for dx in -3...3 { if dx * dx + dy * dy <= 9 { putPx(cx + dx, cy + dy, 40, 255, 110) } } }
         }
     }
 

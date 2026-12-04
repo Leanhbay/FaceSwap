@@ -1,0 +1,101 @@
+import Foundation
+import UIKit
+import CoreVideo
+import CoreGraphics
+
+/// FaceFusion Image-to-Image Photo Face Swap Pipeline (HyperSwap 256 + XSeg + BiSeNet + GPEN-256 + Face Debugger).
+final class PhotoSwapPipeline {
+    private let detector = FaceDetector()
+    private let metalProcessor = MetalFaceProcessor()
+
+    func swapPhoto(targetImage: UIImage,
+                   sourcePoses: [PoseReferenceFace],
+                   customByFaceIndex: [Int: [PoseReferenceFace]] = [:],
+                   selectedIndices: Set<Int>? = nil,
+                   options: SwapOptions) async throws -> UIImage {
+        guard let cg = SwapViewModel.normalizedUpCGImage(from: targetImage) else {
+            throw ModelError.badIO("target photo")
+        }
+        let buffer = try FaceScanner.pixelBuffer(from: cg)
+        let faces = try detector.detect(in: buffer, deepSmallFaceScan: true)
+        guard !faces.isEmpty else { throw ModelError.badIO("no face in target photo") }
+
+        let hyperSwapper: HyperSwapper? = FaceModels.hyperSwapper.flatMap { try? HyperSwapper(url: $0) }
+        let classicSwapper: FaceSwapper? = (hyperSwapper == nil)
+            ? (try? FaceSwapper(swapperURL: FaceModels.swapper!, emapURL: FaceModels.emap!))
+            : nil
+        guard hyperSwapper != nil || classicSwapper != nil else { throw ModelError.missing("hyperswap_256") }
+
+        let enhancer: FaceEnhancer? = (options.enhancerBlend > 0.05 && FaceModels.enhancer != nil)
+            ? (try? FaceEnhancer(url: FaceModels.enhancer!)) : nil
+        let masker = FaceFusionMasker()
+
+        let w = cg.width, h = cg.height
+        CVPixelBufferLockBaseAddress(buffer, [])
+        defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
+        guard let base = CVPixelBufferGetBaseAddress(buffer) else { throw ModelError.badIO("photo buffer") }
+        let bpr = CVPixelBufferGetBytesPerRow(buffer)
+        let ptr = base.bindMemory(to: UInt8.self, capacity: bpr * h)
+
+        let box256 = FaceFusionMasker.createBoxMask(size: 256, blur: options.maskBlur, paddingPct: 2)
+        var orig256 = [Float](repeating: 0, count: 256 * 256 * 3)
+
+        for (idx, face) in faces.enumerated() {
+            if let sel = selectedIndices, !sel.contains(idx) { continue }
+            let poses = customByFaceIndex[idx] ?? sourcePoses
+            guard let firstEmb = poses.first?.embedding, firstEmb.count == 512 else { continue }
+
+            if let hSwap = hyperSwapper {
+                hSwap.setEmbedding(firstEmb)
+                guard let to256 = FaceAlign.similarity(from: face.points, to: FaceAlign.template(size: 256)) else { continue }
+                ImageOps.warpToFace(base: UnsafePointer(ptr), srcWidth: w, srcHeight: h, srcBPR: bpr,
+                                    dstToSrc: to256.inverse(), size: 256, out: &orig256)
+                if let (swapped, aiMask) = try? hSwap.swap(targetPlanarRGB: orig256) {
+                    var faceOut = swapped
+                    var mask = box256
+                    if let am = aiMask { for i in 0..<mask.count { mask[i] = min(mask[i], am[i]) } }
+                    if options.xsegOcclusion, let xm = masker.createOcclusionMask(origPlanarRGB: orig256, size: 256) {
+                        for i in 0..<mask.count { mask[i] = min(mask[i], xm[i]) }
+                    }
+                    if options.bisenetRegion, let rm = masker.createRegionMask(origPlanarRGB: orig256, size: 256, preserveInnerMouth: options.preserveInnerMouth) {
+                        for i in 0..<mask.count { mask[i] = min(mask[i], rm[i]) }
+                    }
+                    if let enh = enhancer, let res = try? enh.enhance(face: faceOut, srcSize: 256, weight: options.enhancerBlend), res.size == 256 {
+                        faceOut = res.pixels
+                    }
+                    metalProcessor.process(
+                        orig: orig256, gen: &faceOut, mask: mask, size: 256,
+                        colorMatch: options.colorMatch, sharpenAmount: options.sharpenStrength,
+                        skinSmooth: options.skinSmoothing, brightness: options.faceBrightness, warmth: options.faceWarmth
+                    )
+                    ImageOps.pasteBack(frame: ptr, width: w, height: h, bpr: bpr,
+                                       faceToFrame: to256.inverse(), face: faceOut, size: 256,
+                                       mask: mask, strength: options.blendStrength)
+                }
+            } else if let cSwap = classicSwapper {
+                cSwap.setLatent(cSwap.latent(from: firstEmb))
+                guard let to128 = FaceAlign.similarity(from: face.points, to: FaceAlign.template(size: 128)) else { continue }
+                var orig128 = [Float](repeating: 0, count: 128 * 128 * 3)
+                ImageOps.warpToFace(base: UnsafePointer(ptr), srcWidth: w, srcHeight: h, srcBPR: bpr,
+                                    dstToSrc: to128.inverse(), size: 128, out: &orig128)
+                let box128 = FaceFusionMasker.createBoxMask(size: 128, blur: options.maskBlur, paddingPct: 2)
+                if var faceOut = try? cSwap.swap(target: orig128) {
+                    metalProcessor.process(
+                        orig: orig128, gen: &faceOut, mask: box128, size: 128,
+                        colorMatch: options.colorMatch, sharpenAmount: options.sharpenStrength,
+                        skinSmooth: options.skinSmoothing, brightness: options.faceBrightness, warmth: options.faceWarmth
+                    )
+                    ImageOps.pasteBack(frame: ptr, width: w, height: h, bpr: bpr,
+                                       faceToFrame: to128.inverse(), face: faceOut, size: 128,
+                                       mask: box128, strength: options.blendStrength)
+                }
+            }
+            if options.faceDebugger {
+                VideoPipeline.drawDebugOverlay(frame: ptr, width: w, height: h, bpr: bpr, box: face.box, points: face.points)
+            }
+        }
+
+        guard let outUI = FrameImage.uiImage(from: buffer) else { throw ModelError.badIO("render output photo") }
+        return outUI
+    }
+}
