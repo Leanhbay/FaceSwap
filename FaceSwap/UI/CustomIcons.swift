@@ -24,6 +24,7 @@ enum FSIconKind {
     case trash
     case play
     case cube3D
+    case camera
 }
 
 struct FSIcon: View {
@@ -199,6 +200,14 @@ private struct FSIconShape: Shape {
             p.move(to: top); p.addLine(to: rightT); p.addLine(to: rightB); p.addLine(to: bot); p.addLine(to: leftB); p.addLine(to: leftT); p.closeSubpath()
             p.move(to: leftT); p.addLine(to: mid); p.addLine(to: rightT)
             p.move(to: mid); p.addLine(to: bot)
+
+        case .camera:
+            p.addRoundedRect(in: CGRect(x: w * 0.10, y: h * 0.28, width: w * 0.80, height: h * 0.56), cornerSize: CGSize(width: w * 0.14, height: h * 0.14))
+            p.move(to: CGPoint(x: w * 0.34, y: h * 0.28))
+            p.addLine(to: CGPoint(x: w * 0.40, y: h * 0.16))
+            p.addLine(to: CGPoint(x: w * 0.60, y: h * 0.16))
+            p.addLine(to: CGPoint(x: w * 0.66, y: h * 0.28))
+            p.addEllipse(in: CGRect(x: w * 0.34, y: h * 0.40, width: w * 0.32, height: w * 0.32))
 
         case .play:
             p.move(to: CGPoint(x: w * 0.30, y: h * 0.20))

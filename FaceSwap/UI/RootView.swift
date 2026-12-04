@@ -4,14 +4,16 @@ import AVKit
 
 private enum GlassTab: Int, CaseIterable, Identifiable {
     case create = 0
-    case faces  = 1
-    case tune   = 2
-    case vault  = 3
+    case live   = 1
+    case faces  = 2
+    case tune   = 3
+    case vault  = 4
 
     var id: Int { rawValue }
     var title: String {
         switch self {
         case .create: return "Tạo"
+        case .live:   return "Cam"
         case .faces:  return "Mặt"
         case .tune:   return "Chỉnh"
         case .vault:  return "Kho"
@@ -20,6 +22,7 @@ private enum GlassTab: Int, CaseIterable, Identifiable {
     var icon: FSIconKind {
         switch self {
         case .create: return .create
+        case .live:   return .camera
         case .faces:  return .faces
         case .tune:   return .tune
         case .vault:  return .vault
@@ -55,6 +58,8 @@ struct RootView: View {
                             sourceAnglesCard
                             if !vm.savedFaces.isEmpty { quickSavedFacesStrip }
                             videoCard
+                        case .live:
+                            LiveCameraTabView(vm: vm)
                         case .faces:
                             detectedFacesSection
                         case .tune:
@@ -70,7 +75,9 @@ struct RootView: View {
             }
         }
         .safeAreaInset(edge: .bottom) {
-            floatingGlassDock
+            if activeTab != .live {
+                floatingGlassDock
+            }
         }
         .preferredColorScheme(.dark)
         .onChange(of: vm.outputURL) { newURL in
