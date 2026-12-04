@@ -37,6 +37,27 @@ GPEN256_URLS = [
     "https://github.com/harisreedhar/Face-Upscalers-ONNX/releases/download/GPEN-BFR/GPEN-BFR-256.onnx",
 ]
 
+LP_FEATURE_URLS = [
+    "https://huggingface.co/facefusion/models-3.0.0/resolve/main/live_portrait_feature_extractor.onnx",
+]
+
+LP_MOTION_URLS = [
+    "https://huggingface.co/facefusion/models-3.0.0/resolve/main/live_portrait_motion_extractor.onnx",
+]
+
+LP_GENERATOR_URLS = [
+    "https://huggingface.co/facefusion/models-3.0.0/resolve/main/live_portrait_generator.onnx",
+]
+
+SPAN_X4_URLS = [
+    "https://huggingface.co/facefusion/models-3.0.0/resolve/main/span_kendata_x4.onnx",
+]
+
+REALESRGAN_X2_URLS = [
+    "https://huggingface.co/facefusion/models-3.0.0/resolve/main/real_esrgan_x2_fp16.onnx",
+    "https://huggingface.co/facefusion/models-3.0.0/resolve/main/real_esrgan_x2.onnx",
+]
+
 INSWAPPER_FALLBACK_URLS = [
     "https://huggingface.co/datasets/Gourieff/ReActor/resolve/main/models/inswapper_128.onnx",
     "https://huggingface.co/ezioruan/inswapper_128.onnx/resolve/main/inswapper_128.onnx",
@@ -234,6 +255,16 @@ def main():
     # 5. FaceFusion GPEN-BFR-256 Detail Enhancer
     if args.with_enhancer:
         try_optional_model(GPEN256_URLS, work / "GPEN-BFR-256.onnx", out / "gpen_256.mlpackage", size=256, min_bytes=50_000_000)
+
+    # 6. FaceFusion Expression Restorer (LivePortrait 3-model suite)
+    try_optional_model(LP_FEATURE_URLS, work / "live_portrait_feature_extractor.onnx", out / "lp_feature.mlpackage", size=256, min_bytes=1_000_000)
+    try_optional_model(LP_MOTION_URLS, work / "live_portrait_motion_extractor.onnx", out / "lp_motion.mlpackage", size=256, min_bytes=50_000_000)
+    try_optional_model(LP_GENERATOR_URLS, work / "live_portrait_generator.onnx", out / "lp_generator.mlpackage", size=None, min_bytes=100_000_000)
+
+    # 7. FaceFusion Frame Enhancer (SPAN Kendata x4 - default 1.6MB, fallback Real-ESRGAN x2)
+    try_optional_model(SPAN_X4_URLS, work / "span_kendata_x4.onnx", out / "span_x4.mlpackage", size=128, min_bytes=500_000)
+    if not (out / "span_x4.mlpackage").exists():
+        try_optional_model(REALESRGAN_X2_URLS, work / "real_esrgan_x2_fp16.onnx", out / "realesrgan_x2.mlpackage", size=256, min_bytes=20_000_000)
 
     log("--- kết quả model FaceFusion iOS ---")
     for p in sorted(out.iterdir()):
