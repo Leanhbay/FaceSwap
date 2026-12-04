@@ -7,18 +7,57 @@ import CoreML
 /// 3) Neural BiSeNet ResNet-18 19-class Face Parser (`bisenet_18.mlmodelc` 512x512)
 final class FaceFusionMasker {
     private let xsegModel: MLModel?
+    private var xsegCPUModel: MLModel?
     private let xsegInName: String?
     private let xsegOutName: String?
     private let xsegNHWC: Bool
     private var xsegInput: MLMultiArray?
     private let xsegExtraModel: MLModel?
+    private var xsegExtraCPUModel: MLModel?
     private let xsegExtraInName: String?
     private let xsegExtraOutName: String?
 
     private let bisenetModel: MLModel?
+    private var bisenetCPUModel: MLModel?
     private let bisenetInName: String?
     private let bisenetOutName: String?
     private var bisenetInput: MLMultiArray?
+
+    private func activeXSeg() -> MLModel? {
+        guard let m = xsegModel else { return nil }
+        if BackgroundRenderManager.shared.isInBackground {
+            if xsegCPUModel == nil, let url = FaceModels.occluder {
+                let c = MLModelConfiguration(); c.computeUnits = .cpuOnly
+                xsegCPUModel = try? MLModel(contentsOf: url, configuration: c)
+            }
+            return xsegCPUModel ?? m
+        }
+        return m
+    }
+
+    private func activeXSegExtra() -> MLModel? {
+        guard let m = xsegExtraModel else { return nil }
+        if BackgroundRenderManager.shared.isInBackground {
+            if xsegExtraCPUModel == nil, let url = FaceModels.occluderExtra {
+                let c = MLModelConfiguration(); c.computeUnits = .cpuOnly
+                xsegExtraCPUModel = try? MLModel(contentsOf: url, configuration: c)
+            }
+            return xsegExtraCPUModel ?? m
+        }
+        return m
+    }
+
+    private func activeBiSeNet() -> MLModel? {
+        guard let m = bisenetModel else { return nil }
+        if BackgroundRenderManager.shared.isInBackground {
+            if bisenetCPUModel == nil, let url = FaceModels.faceParser {
+                let c = MLModelConfiguration(); c.computeUnits = .cpuOnly
+                bisenetCPUModel = try? MLModel(contentsOf: url, configuration: c)
+            }
+            return bisenetCPUModel ?? m
+        }
+        return m
+    }
 
     var hasXSeg: Bool { xsegModel != nil }
     var hasBiSeNet: Bool { bisenetModel != nil }
@@ -89,7 +128,7 @@ final class FaceFusionMasker {
 
     /// Exact port of `facefusion.face_masker.create_occlusion_mask` using XSeg 256x256.
     func createOcclusionMask(origPlanarRGB rgb: [Float], size: Int) -> [Float]? {
-        guard let model = xsegModel, let inName = xsegInName, let outName = xsegOutName, let arr = xsegInput else {
+        guard let model = activeXSeg(), let inName = xsegInName, let outName = xsegOutName, let arr = xsegInput else {
             return nil
         }
         var crop256 = rgb
@@ -146,7 +185,7 @@ final class FaceFusionMasker {
             sumM += p
         }
         // Dual-XSeg Ensemble: intersect with XSeg-3 when bundled for ultra-clean hands/glasses/tongue separation
-        if let m3 = xsegExtraModel, let in3 = xsegExtraInName, let out3 = xsegExtraOutName,
+        if let m3 = activeXSegExtra(), let in3 = xsegExtraInName, let out3 = xsegExtraOutName,
            let prov3 = try? MLDictionaryFeatureProvider(dictionary: [in3: MLFeatureValue(multiArray: arr)]),
            let res3 = try? m3.prediction(from: prov3),
            let arr3 = res3.featureValue(for: out3)?.multiArrayValue {
@@ -187,7 +226,7 @@ final class FaceFusionMasker {
     /// Keeps skin(1), brows(2,3), eyes(4,5), nose(10), upper-lip(12), lower-lip(13), optionally mouth(11).
     /// Excludes glasses(6), ears(7,8), neck(14), cloth(16), hair(17), hat(18)!
     func createRegionMask(origPlanarRGB rgb: [Float], size: Int, preserveInnerMouth: Bool) -> [Float]? {
-        guard let model = bisenetModel, let inName = bisenetInName, let outName = bisenetOutName, let arr = bisenetInput else {
+        guard let model = activeBiSeNet(), let inName = bisenetInName, let outName = bisenetOutName, let arr = bisenetInput else {
             return nil
         }
         var crop512 = rgb
@@ -253,7 +292,7 @@ final class FaceFusionMasker {
     /// Extracts a soft-feathered inner-mouth mask (BiSeNet class 11 = teeth, tongue & mouth cavity)
     /// for VisoMaster-Fusion style end-of-pipeline mouth/teeth/tongue restoration.
     func createInnerMouthMask(origPlanarRGB rgb: [Float], size: Int) -> [Float]? {
-        guard let model = bisenetModel, let inName = bisenetInName, let outName = bisenetOutName, let arr = bisenetInput else {
+        guard let model = activeBiSeNet(), let inName = bisenetInName, let outName = bisenetOutName, let arr = bisenetInput else {
             return nil
         }
         var crop512 = rgb

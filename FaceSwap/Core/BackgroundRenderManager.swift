@@ -23,10 +23,12 @@ final class BackgroundRenderManager {
     }
 
     private var bgTaskID: UIBackgroundTaskIdentifier = .invalid
+    private var bgRenewTimer: Timer?
     private var audioEngine: AVAudioEngine?
     private var playerNode: AVAudioPlayerNode?
     private var isActive = false
-    private var keepAliveRequested = false
+    private var persistentAlwaysOn = false
+    private var keepAliveRequested = true
     private var lastNotifiedBucket: Int = -1
     private var lastFraction: Double = 0
     private var lastCurrentFrame: Int = 0
@@ -36,6 +38,10 @@ final class BackgroundRenderManager {
 
     private init() {
         NotificationCenter.default.addObserver(
+            self, selector: #selector(handleWillResignActive),
+            name: UIApplication.willResignActiveNotification, object: nil
+        )
+        NotificationCenter.default.addObserver(
             self, selector: #selector(handleDidEnterBackground),
             name: UIApplication.didEnterBackgroundNotification, object: nil
         )
@@ -44,38 +50,109 @@ final class BackgroundRenderManager {
             name: UIApplication.willEnterForegroundNotification, object: nil
         )
         NotificationCenter.default.addObserver(
+            self, selector: #selector(handleDidBecomeActive),
+            name: UIApplication.didBecomeActiveNotification, object: nil
+        )
+        NotificationCenter.default.addObserver(
             self, selector: #selector(handleAudioInterruption(_:)),
             name: AVAudioSession.interruptionNotification, object: nil
         )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(handleAudioRouteOrConfigChange),
+            name: AVAudioSession.routeChangeNotification, object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(handleAudioRouteOrConfigChange),
+            name: .AVAudioEngineConfigurationChange, object: nil
+        )
+    }
+
+    /// Keeps FaceSwap Pro permanently alive in background (safe CPU mode + silent audio + auto-renewing BGTask).
+    func enablePersistentBackgroundKeepAlive() {
+        DispatchQueue.main.async {
+            self.persistentAlwaysOn = true
+            self.keepAliveRequested = true
+            self.startSilentAudioKeepAlive()
+            self.startBackgroundTaskRenewal()
+        }
+    }
+
+    @objc private func handleWillResignActive() {
+        // Flip GPU -> CPU immediately when swiping to App Switcher / Lock Screen so iOS NEVER kills Metal!
+        stateLock.lock()
+        _isInBackground = true
+        stateLock.unlock()
+        if persistentAlwaysOn || isActive {
+            if audioEngine?.isRunning != true { startSilentAudioKeepAlive() }
+            renewBackgroundTask()
+        }
     }
 
     @objc private func handleDidEnterBackground() {
         stateLock.lock()
         _isInBackground = true
         stateLock.unlock()
-        if isActive {
-            if keepAliveRequested && audioEngine?.isRunning != true {
+        if persistentAlwaysOn || isActive {
+            if audioEngine?.isRunning != true {
                 startSilentAudioKeepAlive()
             }
+            renewBackgroundTask()
+        }
+        if isActive {
             updateNowPlayingBar(fraction: lastFraction, current: lastCurrentFrame, total: lastTotalFrames, eta: lastETA)
             postOrUpdatePinnedBanner(fraction: lastFraction, current: lastCurrentFrame, total: lastTotalFrames, eta: lastETA, force: true)
         }
     }
 
     @objc private func handleWillEnterForeground() {
-        stateLock.lock()
-        _isInBackground = false
-        stateLock.unlock()
         UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [progressNotifID])
     }
 
+    @objc private func handleDidBecomeActive() {
+        stateLock.lock()
+        _isInBackground = false
+        stateLock.unlock()
+        if persistentAlwaysOn && audioEngine?.isRunning != true {
+            startSilentAudioKeepAlive()
+        }
+    }
+
     @objc private func handleAudioInterruption(_ notification: Notification) {
-        guard isActive && keepAliveRequested,
+        guard (persistentAlwaysOn || isActive),
               let info = notification.userInfo,
               let typeVal = info[AVAudioSessionInterruptionTypeKey] as? UInt,
               let type = AVAudioSession.InterruptionType(rawValue: typeVal) else { return }
         if type == .ended {
             startSilentAudioKeepAlive()
+        }
+    }
+
+    @objc private func handleAudioRouteOrConfigChange() {
+        guard persistentAlwaysOn || isActive else { return }
+        if audioEngine?.isRunning != true {
+            startSilentAudioKeepAlive()
+        }
+    }
+
+    private func startBackgroundTaskRenewal() {
+        bgRenewTimer?.invalidate()
+        renewBackgroundTask()
+        bgRenewTimer = Timer.scheduledTimer(withTimeInterval: 20.0, repeats: true) { [weak self] _ in
+            guard let self, (self.persistentAlwaysOn || self.isActive) else { return }
+            self.renewBackgroundTask()
+            if self.audioEngine?.isRunning != true {
+                self.startSilentAudioKeepAlive()
+            }
+        }
+    }
+
+    private func renewBackgroundTask() {
+        let oldID = bgTaskID
+        bgTaskID = UIApplication.shared.beginBackgroundTask(withName: "FaceSwapProKeepAlive") { [weak self] in
+            self?.endBackgroundTaskOnly()
+        }
+        if oldID != .invalid {
+            UIApplication.shared.endBackgroundTask(oldID)
         }
     }
 
@@ -133,11 +210,15 @@ final class BackgroundRenderManager {
         DispatchQueue.main.async {
             guard self.isActive else { return }
             self.isActive = false
-            self.keepAliveRequested = false
             UIApplication.shared.isIdleTimerDisabled = false
-            self.stopSilentAudioKeepAlive()
             self.clearNowPlayingBar()
-            self.endBackgroundTaskOnly()
+            if !self.persistentAlwaysOn {
+                self.keepAliveRequested = false
+                self.stopSilentAudioKeepAlive()
+                self.bgRenewTimer?.invalidate()
+                self.bgRenewTimer = nil
+                self.endBackgroundTaskOnly()
+            }
             UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [self.progressNotifID])
 
             if notifySuccess && UIApplication.shared.applicationState != .active {

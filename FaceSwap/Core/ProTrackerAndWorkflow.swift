@@ -241,8 +241,9 @@ extension FaceDetector {
     func detectWithAutoRotation(in pixelBuffer: CVPixelBuffer,
                                 tracked: Bool,
                                 allowRotation: Bool,
-                                hintBoxes: [CGRect] = []) throws -> [DetectedFace] {
-        let upright = tracked ? (try detectTracked(in: pixelBuffer, hintBoxes: hintBoxes)) : (try detect(in: pixelBuffer, deepSmallFaceScan: true))
+                                hintBoxes: [CGRect] = [],
+                                expectedCount: Int = 1) throws -> [DetectedFace] {
+        let upright = tracked ? (try detectTracked(in: pixelBuffer, hintBoxes: hintBoxes, expectedCount: expectedCount)) : (try detect(in: pixelBuffer, deepSmallFaceScan: true))
         if !upright.isEmpty || !allowRotation { return upright }
 
         let w = CVPixelBufferGetWidth(pixelBuffer)
@@ -425,6 +426,32 @@ enum TwoPassBidirectionalSmoother {
                     }
                 } else {
                     f += 1
+                }
+            }
+
+            // Step 1b (v9.8): Auto Scene-Chunk Edge Hold (bridges blurred first/last 10 frames of each scene chunk!)
+            var firstReal = -1
+            for i in 0..<n {
+                if track[i]?.isRealDetection == true { firstReal = i; break }
+            }
+            if firstReal > 0 && firstReal <= 10, let anchor = track[firstReal] {
+                for k in 0..<firstReal where track[k] == nil {
+                    track[k] = PreScannedTargetMatch(
+                        targetIndex: t, face: anchor.face, smoothPoints: anchor.smoothPoints,
+                        coastFade: 1.0, isRealDetection: false, sceneId: anchor.sceneId, vx: 0, vy: 0
+                    )
+                }
+            }
+            var lastReal = -1
+            for i in stride(from: n - 1, through: 0, by: -1) {
+                if track[i]?.isRealDetection == true { lastReal = i; break }
+            }
+            if lastReal >= 0 && (n - 1 - lastReal) > 0 && (n - 1 - lastReal) <= 10, let anchor = track[lastReal] {
+                for k in (lastReal + 1)..<n where track[k] == nil {
+                    track[k] = PreScannedTargetMatch(
+                        targetIndex: t, face: anchor.face, smoothPoints: anchor.smoothPoints,
+                        coastFade: 1.0, isRealDetection: false, sceneId: anchor.sceneId, vx: 0, vy: 0
+                    )
                 }
             }
 

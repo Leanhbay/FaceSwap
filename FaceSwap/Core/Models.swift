@@ -4,6 +4,8 @@ import CoreML
 /// ArcFace (w600k_r50) -> 512-d L2-normalized identity embedding.
 final class ArcFace {
     private let model: MLModel
+    private let modelURL: URL
+    private var cpuModel: MLModel?
     private let inputName: String
     private let outputName: String
     private var inputArray: MLMultiArray
@@ -12,8 +14,9 @@ final class ArcFace {
     static let inputSize = 112
 
     init(url: URL) throws {
+        self.modelURL = url
         let cfg = MLModelConfiguration()
-        cfg.computeUnits = .all
+        cfg.computeUnits = .cpuAndGPU
         do {
             model = try MLModel(contentsOf: url, configuration: cfg)
         } catch {
@@ -60,7 +63,17 @@ final class ArcFace {
 
         MLUtil.fill(inputArray, with: buf)
         let provider = try MLDictionaryFeatureProvider(dictionary: [inputName: MLFeatureValue(multiArray: inputArray)])
-        let result = try model.prediction(from: provider)
+        let activeModel: MLModel
+        if BackgroundRenderManager.shared.isInBackground {
+            if cpuModel == nil {
+                let cpuCfg = MLModelConfiguration(); cpuCfg.computeUnits = .cpuOnly
+                cpuModel = try? MLModel(contentsOf: modelURL, configuration: cpuCfg)
+            }
+            activeModel = cpuModel ?? model
+        } else {
+            activeModel = model
+        }
+        let result = try activeModel.prediction(from: provider)
         guard let arr = result.featureValue(for: outputName)?.multiArrayValue else {
             throw ModelError.badIO("arcface output")
         }

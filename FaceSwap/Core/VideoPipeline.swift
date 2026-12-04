@@ -586,12 +586,13 @@ final class VideoPipeline {
                 let extent = ci.extent
                 let shifted = ci.transformed(by: CGAffineTransform(translationX: -extent.origin.x, y: -extent.origin.y))
                 let scaled = shifted.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-                ciContext.render(scaled, to: dst, bounds: bounds, colorSpace: CGColorSpaceCreateDeviceRGB())
+                let activeCI = BackgroundRenderManager.shared.isInBackground ? cpuCIContext : ciContext
+                activeCI.render(scaled, to: dst, bounds: bounds, colorSpace: CGColorSpaceCreateDeviceRGB())
 
                 let preMatches: [PreScannedTargetMatch]? = (preScannedFrames != nil && frameIndex < preScannedFrames!.count)
                     ? preScannedFrames![frameIndex] : nil
                 let faces: [DetectedFace] = (preMatches != nil) ? [] : ((try? detector.detectWithAutoRotation(
-                    in: dst, tracked: true, allowRotation: options.autoRotation, hintBoxes: tracker.predictedBoxes
+                    in: dst, tracked: true, allowRotation: options.autoRotation, hintBoxes: tracker.predictedBoxes, expectedCount: max(1, targets.count)
                 )) ?? [])
                 let hasWork = (preMatches != nil && !preMatches!.isEmpty) || !faces.isEmpty || tracker.hasCoastableTargets
                 if hasWork {
@@ -1162,10 +1163,11 @@ final class VideoPipeline {
                 let extent = ci.extent
                 let shifted = ci.transformed(by: CGAffineTransform(translationX: -extent.origin.x, y: -extent.origin.y))
                 let scaled = shifted.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-                ciContext.render(scaled, to: workBuf, bounds: bounds, colorSpace: CGColorSpaceCreateDeviceRGB())
+                let activeCI1 = BackgroundRenderManager.shared.isInBackground ? cpuCIContext : ciContext
+                activeCI1.render(scaled, to: workBuf, bounds: bounds, colorSpace: CGColorSpaceCreateDeviceRGB())
 
                 let faces = (try? scanDetector.detectWithAutoRotation(
-                    in: workBuf, tracked: true, allowRotation: options.autoRotation, hintBoxes: scanTracker.predictedBoxes
+                    in: workBuf, tracked: true, allowRotation: options.autoRotation, hintBoxes: scanTracker.predictedBoxes, expectedCount: max(1, targets.count)
                 )) ?? []
 
                 CVPixelBufferLockBaseAddress(workBuf, .readOnly)

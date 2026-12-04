@@ -58,6 +58,7 @@ final class FaceDetector {
     private let rectRequest = VNDetectFaceRectanglesRequest()
     private let sequenceHandler = VNSequenceRequestHandler()
     private let roiContext = CIContext(options: [.useSoftwareRenderer: false, .cacheIntermediates: false])
+    private let cpuROIContext = CIContext(options: [.useSoftwareRenderer: true, .cacheIntermediates: false])
 
     init() {
         landmarksRequest.revision = VNDetectFaceLandmarksRequestRevision3
@@ -78,7 +79,7 @@ final class FaceDetector {
     }
 
     /// Detect on consecutive frames reusing the previous frame as a hint + Kalman ROI rescue + small-face refinement.
-    func detectTracked(in pixelBuffer: CVPixelBuffer, hintBoxes: [CGRect] = []) throws -> [DetectedFace] {
+    func detectTracked(in pixelBuffer: CVPixelBuffer, hintBoxes: [CGRect] = [], expectedCount: Int = 1) throws -> [DetectedFace] {
         let w = CVPixelBufferGetWidth(pixelBuffer)
         let h = CVPixelBufferGetHeight(pixelBuffer)
         try sequenceHandler.perform([landmarksRequest], on: pixelBuffer, orientation: .up)
@@ -98,10 +99,11 @@ final class FaceDetector {
             }
         }
 
-        // If full-frame missed small faces or detected small faces (<105px), run fast coarse-to-fine ROI rescue
-        let needsRescue = faces.isEmpty || faces.contains(where: { min($0.box.width, $0.box.height) < 105 })
+        // v9.8: Adaptive 2x2 Spatial Tiling whenever detected faces < expectedCount (catches small distant faces alongside close-up faces!)
+        let missingTargets = faces.count < max(1, expectedCount)
+        let needsRescue = missingTargets || faces.contains(where: { min($0.box.width, $0.box.height) < 115 })
         if needsRescue {
-            faces = rescueAndRefineSmallFaces(pixelBuffer: pixelBuffer, existing: faces, width: w, height: h, allowTiledSearch: faces.isEmpty)
+            faces = rescueAndRefineSmallFaces(pixelBuffer: pixelBuffer, existing: faces, width: w, height: h, allowTiledSearch: missingTargets, expectedCount: max(1, expectedCount))
         }
 
         // v9.5 Disney EGSR 2020 Multi-Shift Landmark Ensemble for high-res close-ups (>= 200px):
@@ -124,7 +126,8 @@ final class FaceDetector {
                                            existing: [DetectedFace],
                                            width: Int,
                                            height: Int,
-                                           allowTiledSearch: Bool) -> [DetectedFace] {
+                                           allowTiledSearch: Bool,
+                                           expectedCount: Int = 1) -> [DetectedFace] {
         var result: [DetectedFace] = []
         result.reserveCapacity(max(existing.count, 4))
 
@@ -161,8 +164,8 @@ final class FaceDetector {
             }
         }
 
-        // 3. If still zero faces on wide/distant shots, scan 4 overlapping high-res tiles (2x effective resolution!)
-        if result.isEmpty && allowTiledSearch {
+        // 3. v9.8: Scan 4 overlapping 2x2 high-res tiles (30% overlap + NMS) whenever fewer faces than expectedCount are found!
+        if result.count < expectedCount && allowTiledSearch {
             let tw = CGFloat(width) * 0.58
             let th = CGFloat(height) * 0.58
             let tiles: [CGRect] = [
@@ -258,7 +261,8 @@ final class FaceDetector {
         let upscaled = shifted.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
         let outW = max(16, Int((cropTopLeft.width * scale).rounded()))
         let outH = max(16, Int((cropTopLeft.height * scale).rounded()))
-        guard let cg = roiContext.createCGImage(upscaled, from: CGRect(x: 0, y: 0, width: outW, height: outH)) else {
+        let activeCtx = BackgroundRenderManager.shared.isInBackground ? cpuROIContext : roiContext
+        guard let cg = activeCtx.createCGImage(upscaled, from: CGRect(x: 0, y: 0, width: outW, height: outH)) else {
             return []
         }
 
