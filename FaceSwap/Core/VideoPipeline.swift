@@ -52,7 +52,7 @@ struct SwapOptions {
     var restoreEyes: Bool = true         // VisoMaster-style Restore Eyes (gaze & catchlights)
     var restoreEyesBlend: Float = 0.35   // 0..1 natural eye sparkle blend
     var contourMask: Bool = true         // Vision 76-point jawline/cheek/chin polygon mask
-    var textureTransfer: Float = 0.26    // VisoMaster-style high-freq skin pore texture transfer
+    var textureTransfer: Float = 0.30    // VisoMaster-style high-freq skin pore texture transfer
     var faceDebugger: Bool = false       // FaceFusion Face Debugger overlay (boxes + landmarks)
     var expressionRestorer: Bool = false // FaceFusion LivePortrait expression restorer
     var expressionFactor: Float = 0.80   // FaceFusion default 80%
@@ -61,8 +61,8 @@ struct SwapOptions {
     var frameEnhancer: Bool = false      // FaceFusion tiled full-frame SR (SPAN x4 / Real-ESRGAN x2)
     var frameEnhancerBlend: Float = 0.80 // FaceFusion default 80%
     var maskBlur: Float = 0.35           // FaceFusion face_mask_blur (0.0 .. 0.65)
-    var sharpenStrength: Float = 0.28
-    var enhancerBlend: Float = 0.65      // GPEN-BFR-256 eye/teeth/skin detail blend
+    var sharpenStrength: Float = 0.32
+    var enhancerBlend: Float = 0.72      // GPEN-BFR-256 eye/teeth/skin detail blend
     var skinSmoothing: Float = 0.0       // 0..1
     var faceBrightness: Float = 0.0      // -0.5..+0.5
     var faceWarmth: Float = 0.0          // -0.5..+0.5
@@ -119,7 +119,7 @@ final class TargetTracker {
         guard !faces.isEmpty else {
             for t in 0..<boxes.count {
                 misses[t] += 1
-                if misses[t] > 8 { boxes[t] = nil; euroFilters[t].reset() }
+                if misses[t] > 14 { boxes[t] = nil; euroFilters[t].reset() }
             }
             return []
         }
@@ -167,7 +167,7 @@ final class TargetTracker {
             }
 
             if best < 0, !embeddings[t].isEmpty {
-                var bestCos: Float = 0.28
+                var bestCos: Float = 0.20
                 for i in 0..<faces.count where !used.contains(i) {
                     if let emb = embeddingForFace(i) {
                         let sim = MLUtil.cosine(embeddings[t], emb)
@@ -179,7 +179,7 @@ final class TargetTracker {
             if best >= 0 {
                 used.insert(best)
                 let f = faces[best]
-                if let prevBox = boxes[t], TargetTracker.iou(prevBox, f.box) < 0.15 {
+                if let prevBox = boxes[t], TargetTracker.iou(prevBox, f.box) < 0.10 {
                     euroFilters[t].reset()
                     lastEyeDist[t] = nil
                 }
@@ -221,9 +221,9 @@ final class TargetTracker {
             } else {
                 misses[t] += 1
                 // 3-frame coasting prevents single-frame face dropout flashing ("giật lag") during fast motion
-                if misses[t] <= 3, let lf = lastFaces[t], let lp = lastSmoothPoints[t] {
+                if misses[t] <= 10, let lf = lastFaces[t], let lp = lastSmoothPoints[t] {
                     result.append((targetIndex: t, face: lf, smoothPoints: lp))
-                } else if misses[t] > 8 {
+                } else if misses[t] > 14 {
                     boxes[t] = nil; lastFaces[t] = nil; lastSmoothPoints[t] = nil; lastEyeDist[t] = nil
                     euroFilters[t].reset()
                 }
@@ -515,7 +515,7 @@ final class VideoPipeline {
                                         // Check occlusion ratio: skip GPEN when heavy accessories/hands cover >28% of face
                                         // so GPEN never hallucinates blurry/noisy texture over glasses frames or fingers!
                                         let preVis = mask.reduce(Float(0), +) / Float(max(1, mask.count))
-                                        let effectiveGpenWeight: Float = preVis < 0.35 ? 0.0 : (preVis < 0.55 ? options.enhancerBlend * 0.5 : options.enhancerBlend)
+                                        let effectiveGpenWeight: Float = preVis < 0.18 ? 0.0 : options.enhancerBlend
                                         if let enh = enhancer, effectiveGpenWeight > 0.05,
                                            let res = try? enh.enhance(face: face, srcSize: 256, weight: effectiveGpenWeight),
                                            res.size == 256 {
@@ -554,13 +554,12 @@ final class VideoPipeline {
                                             ImageOps.temporalStabilize(current: &face, previous: prev, alpha: 0.72)
                                         }
                                         prevFaceCache[m.targetIndex] = face
-                                        // Heavy-occlusion stability guard: smoothly attenuate if >55% face is covered by hand/object
+                                        // Only skip if mask is genuinely almost empty (< 5% visible); never fade out due to bangs!
                                         let visRatio = mask.reduce(Float(0), +) / Float(max(1, mask.count))
-                                        let occGain: Double = visRatio < 0.28 ? Double(max(0, visRatio / 0.28)) : 1.0
-                                        if occGain > 0.05 {
+                                        if visRatio > 0.05 {
                                             ImageOps.pasteBack(frame: ptr, width: outW, height: outH, bpr: bpr,
                                                                faceToFrame: to256.inverse(), face: face, size: outSize,
-                                                               mask: mask, strength: options.blendStrength * occGain)
+                                                               mask: mask, strength: options.blendStrength)
                                         }
                                         if options.faceDebugger {
                                             Self.drawDebugOverlay(frame: ptr, width: outW, height: outH, bpr: bpr, box: m.face.box, points: m.smoothPoints)

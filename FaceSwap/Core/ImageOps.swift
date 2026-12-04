@@ -496,53 +496,26 @@ enum ImageOps {
         let plane = size * size
         guard orig.count == plane * 3, gen.count == plane * 3 else { return }
 
-        // Helper: restore ONLY real teeth & warm pink/red tongue/lip micro-detail, NEVER pure black shadows!
-        // Also gently lifts crushed dead-black inside mouth cavity to warm natural oral shadow.
-        @inline(__always)
-        func blendMouthPixel(idx i: Int, maskWeight mw: Float) {
-            let r = orig[i], g = orig[plane + i], b = orig[2 * plane + i]
-            let luma = 0.299 * r + 0.587 * g + 0.114 * b
-            let maxC = max(r, max(g, b))
-            let minC = min(r, min(g, b))
-            let sat = maxC > 1e-4 ? (maxC - minC) / maxC : 0
-
-            // 1. Real teeth (bright ivory/white, low saturation)
-            let teethW: Float = (luma > 0.38 && sat < 0.28) ? min(1.0, (luma - 0.38) / 0.24) : 0.0
-            // 2. Real tongue / inner wet lip detail (warm pinkish-red, NOT black shadow)
-            let tongueW: Float = (r > g * 1.15 && r > b * 1.12 && luma > 0.16 && luma < 0.68) ? 0.78 : 0.0
-            // 3. Soft natural oral depth (never copy pure black luma < 0.12 over swapped lips!)
-            let softInnerW: Float = (luma >= 0.12 && luma <= 0.38) ? 0.35 : 0.0
-
-            let detailW = min(0.92, max(teethW, max(tongueW, softInnerW)) * mw)
-            if detailW > 0.01 {
-                gen[i]             = gen[i]             * (1.0 - detailW) + r * detailW
-                gen[plane + i]     = gen[plane + i]     * (1.0 - detailW) + g * detailW
-                gen[2 * plane + i] = gen[2 * plane + i] * (1.0 - detailW) + b * detailW
-            }
-
-            // Anti-black-mouth lift: prevent crushed dead-black RGB(0,0,0) inside open mouth
-            let gr = gen[i], gg = gen[plane + i], gb = gen[2 * plane + i]
-            let gLuma = 0.299 * gr + 0.587 * gg + 0.114 * gb
-            if gLuma < 0.075 && mw > 0.25 {
-                let lift = (0.075 - gLuma) * mw * 0.85
-                gen[i]             = min(1.0, gr + lift * 1.35) // warm reddish oral shadow
-                gen[plane + i]     = min(1.0, gg + lift * 0.78)
-                gen[2 * plane + i] = min(1.0, gb + lift * 0.75)
-            }
-        }
+        // Build a CONTINUOUS, Gaussian-feathered tongue/teeth/inner-mouth mask so there are
+        // ZERO jagged pixels, ZERO dark blotches on the tongue, and silky transitions at every angle!
+        var rawMask = [Float](repeating: 0.0, count: plane)
 
         if let m = innerMouthMask, m.count == plane {
             for i in 0..<plane {
                 let w = min(max(m[i], 0.0), 1.0)
-                if w <= 0.008 { continue }
-                let sw = w * w * (3.0 - 2.0 * w)
-                blendMouthPixel(idx: i, maskWeight: sw)
+                if w <= 0.01 { continue }
+                let r = orig[i], g = orig[plane + i], b = orig[2 * plane + i]
+                let luma = 0.299 * r + 0.587 * g + 0.114 * b
+                let maxC = max(r, max(g, b)), minC = min(r, min(g, b))
+                let sat = maxC > 1e-4 ? (maxC - minC) / maxC : 0
+                let teethW: Float = (luma > 0.36 && sat < 0.30) ? min(1.0, (luma - 0.36) / 0.22) : 0.0
+                let tongueW: Float = (r > g * 1.12 && r > b * 1.10 && luma > 0.14) ? 0.90 : 0.0
+                let softW: Float = luma > 0.12 ? 0.42 : 0.0
+                rawMask[i] = max(rawMask[i], max(teethW, max(tongueW, softW)) * w)
             }
-            return
         }
 
-        // Full-angle Mouth + Protruding Tongue + Teeth Restoration Zone (x: 0.24..0.76, y: 0.60..0.94)
-        // Handles tongue sticking out downwards, sideways, or wide-open laugh at ANY head angle!
+        // Full-angle protruding tongue + teeth detector (x: 0.24..0.76, y: 0.60..0.94)
         let invS = 1.0 / Float(size)
         let yStart = Int(Float(size) * 0.60)
         let yEnd = min(size, Int(Float(size) * 0.94))
@@ -551,40 +524,65 @@ enum ImageOps {
 
         for y in yStart..<yEnd {
             let yn = Float(y) * invS
-            let dyMouth = (yn - 0.745) / 0.115
-            let dyTongue = (yn - 0.815) / 0.125
+            let dyT = (yn - 0.805) / 0.135
+            let dyM = (yn - 0.745) / 0.105
+            let row = y * size
             for x in xStart..<xEnd {
                 let xn = Float(x) * invS
-                let dxMouth = (xn - 0.50) / 0.215
-                let dxTongue = (xn - 0.50) / 0.240
-                let i = y * size + x
-
+                let dxT = (xn - 0.50) / 0.240
+                let dxM = (xn - 0.50) / 0.210
+                let i = row + x
                 let r = orig[i], g = orig[plane + i], b = orig[2 * plane + i]
                 let gr = gen[i], gg = gen[plane + i], gb = gen[2 * plane + i]
                 let luma = 0.299 * r + 0.587 * g + 0.114 * b
 
-                // (A) Protruding tongue at ANY angle (even past lower lip onto chin):
-                // Detect warm pink/red/coral tongue pixels in `orig` that `gen` tried to erase/paint over
-                let r2T = dxTongue * dxTongue + dyTongue * dyTongue
+                // Continuous pink/coral tongue score (soft ramp, NO hard binary cutoff!)
+                let r2T = dxT * dxT + dyT * dyT
                 if r2T < 1.0 {
+                    let redDomG = min(1.0, max(0.0, ((r / max(g, 0.02)) - 1.10) / 0.22))
+                    let redDomB = min(1.0, max(0.0, ((r / max(b, 0.02)) - 1.08) / 0.22))
+                    let lumaOk = min(1.0, max(0.0, (luma - 0.14) / 0.14)) * min(1.0, max(0.0, (0.86 - luma) / 0.14))
                     let diffRG = abs(r - gr) + abs(g - gg) + abs(b - gb)
-                    let isPinkTongue = (r > g * 1.16) && (r > b * 1.14) && (r > 0.24) && (luma > 0.16) && (luma < 0.80)
-                    if isPinkTongue && diffRG > 0.10 {
-                        let spatialT = pow(1.0 - r2T, 1.1)
-                        let diffBoost = min(1.0, (diffRG - 0.08) / 0.22)
-                        let tw = min(0.96, spatialT * (0.55 + 0.45 * diffBoost))
-                        gen[i]             = gr * (1.0 - tw) + r * tw
-                        gen[plane + i]     = gg * (1.0 - tw) + g * tw
-                        gen[2 * plane + i] = gb * (1.0 - tw) + b * tw
-                        continue
-                    }
+                    let diffW = min(1.0, max(0.0, (diffRG - 0.06) / 0.18))
+                    let tongueScore = redDomG * redDomB * lumaOk * (0.45 + 0.55 * diffW) * pow(1.0 - r2T, 1.1)
+                    if tongueScore > rawMask[i] { rawMask[i] = tongueScore }
                 }
 
-                // (B) Inner mouth teeth + soft oral depth + anti-black-mouth lift
-                let r2M = dxMouth * dxMouth + dyMouth * dyMouth
+                // Continuous bright teeth score
+                let r2M = dxM * dxM + dyM * dyM
                 if r2M < 1.0 {
-                    let spatialM = pow(1.0 - r2M, 1.35)
-                    blendMouthPixel(idx: i, maskWeight: spatialM)
+                    let maxC = max(r, max(g, b)), minC = min(r, min(g, b))
+                    let sat = maxC > 1e-4 ? (maxC - minC) / maxC : 0
+                    let teethW = min(1.0, max(0.0, (luma - 0.40) / 0.22)) * min(1.0, max(0.0, (0.30 - sat) / 0.14)) * pow(1.0 - r2M, 1.3)
+                    if teethW > rawMask[i] { rawMask[i] = teethW }
+                }
+            }
+        }
+
+        // Smooth Gaussian-like box blur across the mouth/tongue mask -> fills micro-creases on the tongue
+        // so the entire tongue + teeth restore as ONE silky cohesive region with ZERO dark blotches!
+        let blurRad = max(2, size / 72)
+        let smoothMask = FaceFusionMasker.boxBlurMask(rawMask, size: size, radius: blurRad)
+
+        for y in yStart..<yEnd {
+            let row = y * size
+            for x in xStart..<xEnd {
+                let i = row + x
+                let rawW = min(max(smoothMask[i] * 1.25, 0.0), 1.0)
+                if rawW > 0.015 {
+                    let w = rawW * rawW * (3.0 - 2.0 * rawW)
+                    gen[i]             = gen[i]             * (1.0 - w) + orig[i]             * w
+                    gen[plane + i]     = gen[plane + i]     * (1.0 - w) + orig[plane + i]     * w
+                    gen[2 * plane + i] = gen[2 * plane + i] * (1.0 - w) + orig[2 * plane + i] * w
+                }
+                // Gentle anti-black-mouth lift inside mouth cavity
+                let gr = gen[i], gg = gen[plane + i], gb = gen[2 * plane + i]
+                let gLuma = 0.299 * gr + 0.587 * gg + 0.114 * gb
+                if gLuma < 0.065 && rawW > 0.15 {
+                    let lift = (0.065 - gLuma) * rawW * 0.75
+                    gen[i]             = min(1.0, gr + lift * 1.35)
+                    gen[plane + i]     = min(1.0, gg + lift * 0.78)
+                    gen[2 * plane + i] = min(1.0, gb + lift * 0.75)
                 }
             }
         }
@@ -653,7 +651,8 @@ enum ImageOps {
                           face: [Float],
                           size: Int,
                           mask: [Float],
-                          strength: Double = 1.0) {
+                          strength: Double = 1.0,
+                          fastLiveMode: Bool = false) {
         guard face.count == size * size * 3 else { return }
         let plane = size * size
         let inv = m.inverse()
@@ -739,7 +738,7 @@ enum ImageOps {
                 let p = rowBase + fx * 4
 
                 // Catmull-Rom Bicubic sampling of face RGB (crystal-sharp on 1080p/4K close-ups, zero pixelation!)
-                let useBicubic = (gx0 >= 1 && gy0 >= 1 && gx0 + 2 < size && gy0 + 2 < size)
+                let useBicubic = !fastLiveMode && (gx0 >= 1 && gy0 >= 1 && gx0 + 2 < size && gy0 + 2 < size)
                 let fax = Float(ax), fay = Float(ay)
                 let wx0 = useBicubic ? cubicWeight(fax + 1) : 0
                 let wx1 = useBicubic ? cubicWeight(fax)     : 0

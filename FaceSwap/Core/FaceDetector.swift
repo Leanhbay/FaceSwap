@@ -469,13 +469,30 @@ final class FaceDetector {
             nose = noseCenter
         }
 
-        guard let lips = lm.outerLips, lips.pointCount > 3 else { return nil }
-        var leftCorner = px(lips.normalizedPoints[0])
-        var rightCorner = leftCorner
-        for p in lips.normalizedPoints {
-            let q = px(p)
-            if q.x < leftCorner.x { leftCorner = q }
-            if q.x > rightCorner.x { rightCorner = q }
+        let (e1Pre, e2Pre) = eyeL.x <= eyeR.x ? (eyeL, eyeR) : (eyeR, eyeL)
+        var leftCorner: CGPoint
+        var rightCorner: CGPoint
+        if let lips = lm.outerLips, lips.pointCount > 2 {
+            leftCorner = px(lips.normalizedPoints[0])
+            rightCorner = leftCorner
+            for p in lips.normalizedPoints {
+                let q = px(p)
+                if q.x < leftCorner.x { leftCorner = q }
+                if q.x > rightCorner.x { rightCorner = q }
+            }
+        } else {
+            // Tongue-out / wide-mouth rescue: synthesize mouth corners from eye-line + nose geometry
+            // so FaceDetector NEVER drops the face during tongue-out or extreme expressions!
+            let dx = e2Pre.x - e1Pre.x
+            let dy = e2Pre.y - e1Pre.y
+            let eyeMidX = (e1Pre.x + e2Pre.x) * 0.5
+            let eyeMidY = (e1Pre.y + e2Pre.y) * 0.5
+            let downX = nose.x - eyeMidX
+            let downY = nose.y - eyeMidY
+            let mouthMidX = eyeMidX + downX * 1.95
+            let mouthMidY = eyeMidY + downY * 1.95
+            leftCorner = CGPoint(x: mouthMidX - dx * 0.42, y: mouthMidY - dy * 0.42)
+            rightCorner = CGPoint(x: mouthMidX + dx * 0.42, y: mouthMidY + dy * 0.42)
         }
 
         let (e1, e2) = eyeL.x <= eyeR.x ? (eyeL, eyeR) : (eyeR, eyeL)
