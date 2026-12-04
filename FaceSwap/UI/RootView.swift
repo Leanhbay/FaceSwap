@@ -731,11 +731,22 @@ struct RootView: View {
                     Slider(value: $vm.options.maskBlur, in: 0.05...0.65).tint(.cyan)
                 }
 
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack {
+                        Text("Vân da thật").font(.caption2).foregroundStyle(.white.opacity(0.7))
+                        Spacer()
+                        Text("\(Int(vm.options.textureTransfer * 100))%").font(.caption2.monospacedDigit()).foregroundStyle(.cyan)
+                    }
+                    Slider(value: $vm.options.textureTransfer, in: 0.0...0.85).tint(.cyan)
+                }
+
                 let cols = [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)]
                 LazyVGrid(columns: cols, spacing: 8) {
                     glassToggle("XSeg Vật cản", icon: .shield, isOn: $vm.options.xsegOcclusion)
                     glassToggle("BiSeNet Vùng", icon: .faces, isOn: $vm.options.bisenetRegion)
                     glassToggle("Giữ răng/miệng", icon: .smile, isOn: $vm.options.preserveInnerMouth)
+                    glassToggle("Giữ ánh mắt", icon: .faces, isOn: $vm.options.restoreEyes)
+                    glassToggle("Viền hàm 76 điểm", icon: .shield, isOn: $vm.options.contourMask)
                     glassToggle("Màu da", icon: .color, isOn: $vm.options.colorMatch)
                     glassToggle("Nét 2x (512)", icon: .spark, isOn: $vm.options.detailBoost2x)
                     glassToggle("Chống rung", icon: .tune, isOn: $vm.options.temporalSmooth)
@@ -743,6 +754,17 @@ struct RootView: View {
                     glassToggle("Nét toàn khung", icon: .spark, isOn: $vm.options.frameEnhancer)
                     glassToggle("Khung Debug", icon: .create, isOn: $vm.options.faceDebugger)
                     glassToggle("Chạy nền", icon: .background, isOn: $vm.backgroundEnabled)
+                }
+
+                if vm.options.restoreEyes {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack {
+                            Text("Độ giữ ánh mắt gốc").font(.caption2).foregroundStyle(.white.opacity(0.75))
+                            Spacer()
+                            Text("\(Int(vm.options.restoreEyesBlend * 100))%").font(.caption2.monospacedDigit()).foregroundStyle(.cyan)
+                        }
+                        Slider(value: $vm.options.restoreEyesBlend, in: 0.0...0.80).tint(.cyan)
+                    }
                 }
 
                 if vm.options.expressionRestorer {
