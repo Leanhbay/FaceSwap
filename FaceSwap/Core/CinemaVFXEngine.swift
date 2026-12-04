@@ -412,6 +412,77 @@ enum CinemaVFXEngine {
         }
     }
 
+
+    // MARK: - [v9.2] Thin-Frame Eyewear Edge Lock (Prevents thin metal glasses rims & nose bridge from fading!)
+
+    /// Detects thin dark or metallic wire eyeglass rims and nose-bridge pads inside the eye/bridge band
+    /// (excluding the eye pupils themselves) and locks `mask` down along the wire so glasses NEVER fade or break!
+    static func applyThinEyewearEdgeLock(orig: [Float], gen: [Float], mask: inout [Float], size: Int) {
+        let plane = size * size
+        guard orig.count == plane * 3, gen.count == plane * 3, mask.count == plane else { return }
+
+        var oLuma = [Float](repeating: 0, count: plane)
+        for i in 0..<plane {
+            oLuma[i] = 0.299 * orig[i] + 0.587 * orig[plane + i] + 0.114 * orig[2 * plane + i]
+        }
+
+        // Local 5x5 average to isolate thin 1-3px wire rims & metallic highlights
+        let rad = max(2, size / 85)
+        let localBg = FaceFusionMasker.boxBlurMask(oLuma, size: size, radius: rad)
+
+        var wireMask = [Float](repeating: 0.0, count: plane)
+        let invS = 1.0 / Float(size)
+        let y0 = Int(Float(size) * 0.20), y1 = min(size - 1, Int(Float(size) * 0.62))
+        let x0 = Int(Float(size) * 0.06), x1 = min(size - 1, Int(Float(size) * 0.94))
+
+        for y in y0..<y1 {
+            let yn = Float(y) * invS
+            let row = y * size
+            for x in x0..<x1 {
+                let xn = Float(x) * invS
+                // Exclude inner iris/eyelash zones so we don't punch holes in actual eyelashes
+                let dLE = hypot((xn - 0.34) / 0.085, (yn - 0.40) / 0.048)
+                let dRE = hypot((xn - 0.66) / 0.085, (yn - 0.40) / 0.048)
+                if dLE < 1.0 || dRE < 1.0 { continue }
+
+                let i = row + x
+                let ridge = abs(oLuma[i] - localBg[i])
+                let diffOG = (abs(orig[i] - gen[i]) + abs(orig[plane + i] - gen[plane + i]) + abs(orig[2 * plane + i] - gen[2 * plane + i])) / 3.0
+
+                // A thin glasses wire has a sharp local ridge (> 0.055) AND differs from the swapped skin (> 0.05)
+                if ridge > 0.055 && diffOG > 0.050 {
+                    let rW = min(1.0, (ridge - 0.050) / 0.075)
+                    let dW = min(1.0, (diffOG - 0.045) / 0.090)
+                    wireMask[i] = min(1.0, rW * 0.65 + dW * 0.55)
+                }
+            }
+        }
+
+        // Light 1px dilation + smooth so thin 2px metal wires stay continuous across frames
+        let smoothWire = FaceFusionMasker.boxBlurMask(wireMask, size: size, radius: 1)
+        for y in y0..<y1 {
+            let row = y * size
+            for x in x0..<x1 {
+                let i = row + x
+                let w = min(1.0, smoothWire[i] * 1.45)
+                if w > 0.05 {
+                    mask[i] *= (1.0 - w * 0.92)
+                }
+            }
+        }
+    }
+
+    // MARK: - [v9.2] Multi-Scale Tiny / Blurry Face Pre-Enhancement (Meet-in-the-Middle Super-Res Prep)
+
+    /// When a face in the video is small (< 115 px) or soft/blurry, gently lifts micro-contrast & edges
+    /// BEFORE feeding the crop into HyperSwap 256 so the AI receives crisp facial geometry instead of mushy blur!
+    static func preEnhanceTinyBlurryCrop(_ crop: inout [Float], size: Int, faceBoxWidth: CGFloat) {
+        guard faceBoxWidth < 120.0, crop.count == size * size * 3 else { return }
+        let smallFactor = Float(min(1.0, max(0.0, (120.0 - Double(faceBoxWidth)) / 80.0)))
+        let amount = 0.22 + smallFactor * 0.30
+        ImageOps.sharpenFace(&crop, size: size, amount: amount)
+    }
+
     // MARK: - Linear Algebra Helpers (3x3 Symmetric Jacobi Eigensolver for MKL)
 
     private static func mul3x3(_ a: [[Double]], _ b: [[Double]]) -> [[Double]] {

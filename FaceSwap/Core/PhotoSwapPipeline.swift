@@ -48,10 +48,12 @@ final class PhotoSwapPipeline {
 
             if let hSwap = hyperSwapper {
                 hSwap.setEmbedding(firstEmb)
-                guard let to256 = FaceAlign.similarity(from: face.points, to: FaceAlign.template(size: 256)) else { continue }
+                guard let to256 = FaceAlign.weightedSimilarity(from: face.points, to: FaceAlign.template(size: 256)) else { continue }
                 ImageOps.warpToFace(base: UnsafePointer(ptr), srcWidth: w, srcHeight: h, srcBPR: bpr,
                                     dstToSrc: to256.inverse(), size: 256, out: &orig256)
-                if let (swapped, aiMask) = try? hSwap.swap(targetPlanarRGB: orig256) {
+                var swapInput256 = orig256
+                CinemaVFXEngine.preEnhanceTinyBlurryCrop(&swapInput256, size: 256, faceBoxWidth: face.box.width)
+                if let (swapped, aiMask) = try? hSwap.swap(targetPlanarRGB: swapInput256) {
                     var faceOut = swapped
                     var mask = box256
                     if let am = aiMask { for i in 0..<mask.count { mask[i] = min(mask[i], am[i]) } }
@@ -109,6 +111,9 @@ final class PhotoSwapPipeline {
                     }
                     if options.differencingMask {
                         CinemaVFXEngine.applyDifferencingMask(orig: orig256, gen: faceOut, mask: &mask, size: 256, threshold: 0.42)
+                    }
+                    if options.glassesReflection || options.differencingMask {
+                        CinemaVFXEngine.applyThinEyewearEdgeLock(orig: orig256, gen: faceOut, mask: &mask, size: 256)
                     }
                     if options.defocusMatch {
                         CinemaVFXEngine.applyDefocusMatch(orig: orig256, gen: &faceOut, mask: mask, size: 256)

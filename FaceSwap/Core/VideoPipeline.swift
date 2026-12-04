@@ -420,6 +420,9 @@ final class VideoPipeline {
         let tracker = TargetTracker(targets: targets)
         var prevFaceCache: [Int: [Float]] = [:]
         var prevOrigCache: [Int: [Float]] = [:]
+        var prevMaskCache: [Int: [Float]] = [:]
+        var prevFrameLumaSample: [Float] = []
+        metalProcessor.resetColorTemporalState()
         let totalFrames = max(1, Int((clipDuration * Double(nominalFPS)).rounded()))
         let nominalDt = 1.0 / Double(nominalFPS)
         var frameIndex = 0
@@ -461,6 +464,32 @@ final class VideoPipeline {
                         let bpr = CVPixelBufferGetBytesPerRow(dst)
                         let ptr = base.bindMemory(to: UInt8.self, capacity: bpr * outH)
 
+                        // v9.2: Scene-Cut Auto-Reset (16x16 luma MAD > 0.22 resets all temporal caches cleanly)
+                        var curLuma = [Float]()
+                        curLuma.reserveCapacity(256)
+                        let stepX = max(1, outW / 16)
+                        let stepY = max(1, outH / 16)
+                        for sy in 0..<16 {
+                            let py = min(outH - 1, sy * stepY)
+                            let row = py * bpr
+                            for sx in 0..<16 {
+                                let px = min(outW - 1, sx * stepX) * 4
+                                let l = (0.114 * Float(ptr[row + px]) + 0.587 * Float(ptr[row + px + 1]) + 0.299 * Float(ptr[row + px + 2])) / 255.0
+                                curLuma.append(l)
+                            }
+                        }
+                        if prevFrameLumaSample.count == curLuma.count {
+                            var mad: Float = 0
+                            for i in 0..<curLuma.count { mad += abs(curLuma[i] - prevFrameLumaSample[i]) }
+                            if (mad / Float(curLuma.count)) > 0.22 {
+                                prevFaceCache.removeAll()
+                                prevOrigCache.removeAll()
+                                prevMaskCache.removeAll()
+                                metalProcessor.resetColorTemporalState()
+                            }
+                        }
+                        prevFrameLumaSample = curLuma
+
                         let matches = tracker.update(
                             faces: faces, dt: nominalDt,
                             frameWidth: outW, frameHeight: outH,
@@ -483,12 +512,20 @@ final class VideoPipeline {
                             if let hSwap = hyperSwapper {
                                 hSwap.setEmbedding(activeEmb)
 
+                                // Estimate mouth-open proxy from 5-pt landmarks for rigid upper-face alignment
+                                let eyeDist5 = m.smoothPoints.count >= 5 ? hypot(m.smoothPoints[1].x - m.smoothPoints[0].x, m.smoothPoints[1].y - m.smoothPoints[0].y) : 1.0
+                                let mouthMidY5 = m.smoothPoints.count >= 5 ? (m.smoothPoints[3].y + m.smoothPoints[4].y) * 0.5 : 0.0
+                                let noseToMouth5 = m.smoothPoints.count >= 5 ? max(0.0, mouthMidY5 - m.smoothPoints[2].y) : 0.0
+                                let mouthOpenRatio5 = Float(max(0.0, min(1.0, (noseToMouth5 / max(1.0, eyeDist5) - 0.52) * 3.0)))
+
                                 if options.detailBoost2x {
                                     // Exact LiveFaceCam 2x Pixel Boost (512x512 interleaved 4-tile weave!)
-                                    guard let to512 = FaceAlign.similarity(from: m.smoothPoints, to: FaceAlign.template(size: 512)) else { continue }
+                                    guard let to512 = FaceAlign.weightedSimilarity(from: m.smoothPoints, to: FaceAlign.template(size: 512), mouthOpenRatio: mouthOpenRatio5) else { continue }
                                     ImageOps.warpToFace(base: UnsafePointer(ptr), srcWidth: outW, srcHeight: outH, srcBPR: bpr,
                                                         dstToSrc: to512.inverse(), size: 512, out: &orig512)
-                                    if let (swapped512, aiMask512) = Self.swapPixelBoost2x(swapper: hSwap, orig512: orig512) {
+                                    var swapInput512 = orig512
+                                    CinemaVFXEngine.preEnhanceTinyBlurryCrop(&swapInput512, size: 512, faceBoxWidth: m.face.box.width)
+                                    if let (swapped512, aiMask512) = Self.swapPixelBoost2x(swapper: hSwap, orig512: swapInput512) {
                                         var face = swapped512
                                         var mask = ellipse512
                                         if let am = aiMask512 {
@@ -522,8 +559,19 @@ final class VideoPipeline {
                                             let mouthMask = options.bisenetRegion ? masker.createInnerMouthMask(origPlanarRGB: orig512, size: 512) : nil
                                             ImageOps.restoreNaturalMouthInterior(orig: orig512, gen: &face, innerMouthMask: mouthMask, size: 512)
                                         }
+                                        if options.glassesReflection || options.differencingMask {
+                                            CinemaVFXEngine.applyThinEyewearEdgeLock(orig: orig512, gen: face, mask: &mask, size: 512)
+                                        }
+                                        if options.temporalSmooth, let prevM = prevMaskCache[m.targetIndex], prevM.count == mask.count {
+                                            for i in 0..<mask.count {
+                                                let cur = mask[i]
+                                                let ema = 0.65 * cur + 0.35 * prevM[i]
+                                                mask[i] = cur < 0.25 ? min(cur, ema) : ema
+                                            }
+                                        }
+                                        prevMaskCache[m.targetIndex] = mask
                                         if options.temporalSmooth, let prev = prevFaceCache[m.targetIndex], prev.count == face.count {
-                                            ImageOps.temporalStabilize(current: &face, previous: prev, alpha: 0.72)
+                                            ImageOps.perPartTemporalStabilize(current: &face, previous: prev, size: 512)
                                         }
                                         prevFaceCache[m.targetIndex] = face
                                         ImageOps.pasteBack(frame: ptr, width: outW, height: outH, bpr: bpr,
@@ -532,10 +580,12 @@ final class VideoPipeline {
                                     }
                                 } else {
                                     // Native LiveFaceCam HyperSwap 1B 256x256 + AI Occlusion Mask + Optional GPEN-BFR-256
-                                    guard let to256 = FaceAlign.similarity(from: m.smoothPoints, to: FaceAlign.template(size: 256)) else { continue }
+                                    guard let to256 = FaceAlign.weightedSimilarity(from: m.smoothPoints, to: FaceAlign.template(size: 256), mouthOpenRatio: mouthOpenRatio5) else { continue }
                                     ImageOps.warpToFace(base: UnsafePointer(ptr), srcWidth: outW, srcHeight: outH, srcBPR: bpr,
                                                         dstToSrc: to256.inverse(), size: 256, out: &orig256)
-                                    if let (swapped256, aiMask256) = try? hSwap.swap(targetPlanarRGB: orig256) {
+                                    var swapInput256 = orig256
+                                    CinemaVFXEngine.preEnhanceTinyBlurryCrop(&swapInput256, size: 256, faceBoxWidth: m.face.box.width)
+                                    if let (swapped256, aiMask256) = try? hSwap.swap(targetPlanarRGB: swapInput256) {
                                         var face = swapped256
                                         var outSize = 256
                                         var mask = ellipse256
@@ -572,7 +622,7 @@ final class VideoPipeline {
                                             if outSize == 512 {
                                                 ImageOps.upscaleBicubic(src: orig256, fromSize: 256, toSize: 512, out: &activeOrig)
                                                 activeMask = FaceFusionMasker.resizeMask(mask, fromSize: 256, toSize: 512)
-                                                activeToFace = FaceAlign.similarity(from: m.smoothPoints, to: FaceAlign.template(size: 512)) ?? to256
+                                                activeToFace = FaceAlign.weightedSimilarity(from: m.smoothPoints, to: FaceAlign.template(size: 512), mouthOpenRatio: mouthOpenRatio5) ?? to256
                                             }
                                         } else if let enh = enhancer, effectiveGpenWeight > 0.05,
                                            let res = try? enh.enhance(face: face, srcSize: 256, weight: effectiveGpenWeight),
@@ -582,7 +632,7 @@ final class VideoPipeline {
                                             if outSize == 512 {
                                                 ImageOps.upscaleBicubic(src: orig256, fromSize: 256, toSize: 512, out: &activeOrig)
                                                 activeMask = FaceFusionMasker.resizeMask(mask, fromSize: 256, toSize: 512)
-                                                activeToFace = FaceAlign.similarity(from: m.smoothPoints, to: FaceAlign.template(size: 512)) ?? to256
+                                                activeToFace = FaceAlign.weightedSimilarity(from: m.smoothPoints, to: FaceAlign.template(size: 512), mouthOpenRatio: mouthOpenRatio5) ?? to256
                                             }
                                         }
                                         if let expRestorer = expressionRestorer {
@@ -655,6 +705,19 @@ final class VideoPipeline {
                                         if options.differencingMask {
                                             CinemaVFXEngine.applyDifferencingMask(orig: activeOrig, gen: face, mask: &activeMask, size: outSize, threshold: 0.42)
                                         }
+                                        // v9.2: Thin-Frame Eyewear Edge Lock (protects thin metal rims & nose bridge from fading)
+                                        if options.glassesReflection || options.differencingMask {
+                                            CinemaVFXEngine.applyThinEyewearEdgeLock(orig: activeOrig, gen: face, mask: &activeMask, size: outSize)
+                                        }
+                                        // v9.2: Temporal Mask EMA (eliminates frame-by-frame mask flicker on glasses/bangs)
+                                        if options.temporalSmooth, let prevM = prevMaskCache[m.targetIndex], prevM.count == activeMask.count {
+                                            for i in 0..<activeMask.count {
+                                                let cur = activeMask[i]
+                                                let ema = 0.65 * cur + 0.35 * prevM[i]
+                                                activeMask[i] = cur < 0.25 ? min(cur, ema) : ema
+                                            }
+                                        }
+                                        prevMaskCache[m.targetIndex] = activeMask
                                         // [02] Lens Defocus / Depth-of-Field Sharpness Match
                                         if options.defocusMatch {
                                             CinemaVFXEngine.applyDefocusMatch(orig: activeOrig, gen: &face, mask: activeMask, size: outSize)
@@ -672,8 +735,9 @@ final class VideoPipeline {
                                         if options.temporalSmooth, let prev = prevFaceCache[m.targetIndex], prev.count == face.count {
                                             if options.opticalFlowSmooth, let prevO = prevOrigCache[m.targetIndex], prevO.count == activeOrig.count {
                                                 ImageOps.opticalFlowTemporalStabilize(current: &face, previous: prev, currOrig: activeOrig, prevOrig: prevO, size: outSize, alpha: 0.72)
+                                                ImageOps.perPartTemporalStabilize(current: &face, previous: prev, size: outSize)
                                             } else {
-                                                ImageOps.temporalStabilize(current: &face, previous: prev, alpha: 0.72)
+                                                ImageOps.perPartTemporalStabilize(current: &face, previous: prev, size: outSize)
                                             }
                                         }
                                         prevFaceCache[m.targetIndex] = face

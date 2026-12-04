@@ -25,6 +25,14 @@ final class MetalFaceProcessor {
     private let device: MTLDevice?
     private let queue: MTLCommandQueue?
     private let postPSO: MTLComputePipelineState?
+    private var emaOrigMean: SIMD3<Float>?
+    private var emaOrigStd: SIMD3<Float>?
+    private var emaGenMean: SIMD3<Float>?
+    private var emaGenStd: SIMD3<Float>?
+
+    func resetColorTemporalState() {
+        emaOrigMean = nil; emaOrigStd = nil; emaGenMean = nil; emaGenStd = nil
+    }
 
     init() {
         guard let dev = MTLCreateSystemDefaultDevice(),
@@ -60,7 +68,23 @@ final class MetalFaceProcessor {
         }
         guard let dev = device, let q = queue, let pso = postPSO else { return }
 
-        let (oMean, oStd, gMean, gStd) = Self.computeSkinLabStats(orig: orig, gen: gen, mask: mask, size: size)
+        let (rawOM, rawOS, rawGM, rawGS) = Self.computeSkinLabStats(orig: orig, gen: gen, mask: mask, size: size)
+        // [v9.2] Temporal Color/LAB EMA (5-frame smoothing prevents skin brightness pulsing when hands/glare cross!)
+        let oMean: SIMD3<Float>
+        let oStd: SIMD3<Float>
+        let gMean: SIMD3<Float>
+        let gStd: SIMD3<Float>
+        if let pm = emaOrigMean, let ps = emaOrigStd, let pgm = emaGenMean, let pgs = emaGenStd,
+           abs(rawOM.x - pm.x) < 18.0 {
+            let a: Float = 0.35
+            oMean = pm * (1 - a) + rawOM * a
+            oStd  = ps * (1 - a) + rawOS * a
+            gMean = pgm * (1 - a) + rawGM * a
+            gStd  = pgs * (1 - a) + rawGS * a
+        } else {
+            oMean = rawOM; oStd = rawOS; gMean = rawGM; gStd = rawGS
+        }
+        emaOrigMean = oMean; emaOrigStd = oStd; emaGenMean = gMean; emaGenStd = gStd
         let illumDelta = colorMatch
             ? Self.computeLowFreqIllumDelta(orig: orig, gen: gen, mask: mask, oMean: oMean, gMean: gMean, size: size)
             : [Float](repeating: 0, count: plane * 3)

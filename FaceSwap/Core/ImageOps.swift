@@ -796,6 +796,47 @@ enum ImageOps {
     /// Motion-Compensated Optical-Flow Temporal Stabilizer:
     /// Estimates 2D block motion between `prevOrig` and `currOrig` on a 16x16 grid, warps `prevFace`
     /// along the motion field, and blends adaptively -> ZERO skin flicker AND ZERO fast-motion ghosting!
+
+    /// [v9.2] Per-Part Temporal Alpha Stabilizer:
+    /// Forehead, cheeks, and nose bridge use strong smoothing (alpha = 0.60 -> zero skin flicker),
+    /// while eyes and mouth/tongue use fast responsive alpha = 0.88 -> razor-sharp blinks & tongue-out!
+    static func perPartTemporalStabilize(current: inout [Float], previous: [Float], size: Int) {
+        let plane = size * size
+        guard current.count == plane * 3, previous.count == plane * 3 else {
+            temporalStabilize(current: &current, previous: previous, alpha: 0.72)
+            return
+        }
+        let invS = 1.0 / Float(size)
+        for y in 0..<size {
+            let yn = Float(y) * invS
+            let row = y * size
+            for x in 0..<size {
+                let xn = Float(x) * invS
+                let dLE = hypot((xn - 0.34) / 0.11, (yn - 0.40) / 0.07)
+                let dRE = hypot((xn - 0.66) / 0.11, (yn - 0.40) / 0.07)
+                let dMO = hypot((xn - 0.50) / 0.22, (yn - 0.76) / 0.14)
+                let minD = min(min(dLE, dRE), dMO)
+                // Smooth transition: 0.88 inside dynamic eyes/mouth, 0.60 on static skin
+                let skinFactor = min(1.0, max(0.0, (minD - 0.75) / 0.55))
+                let localAlpha: Float = 0.88 - 0.28 * skinFactor
+                let invA = 1.0 - localAlpha
+                let i = row + x
+                for c in 0..<3 {
+                    let off = c * plane
+                    let cv = current[off + i], pv = previous[off + i]
+                    if !cv.isFinite || !pv.isFinite { continue }
+                    let diff = abs(cv - pv)
+                    if diff < 0.09 {
+                        let t = 1.0 - (diff / 0.09)
+                        let st = t * t * (3.0 - 2.0 * t)
+                        let blend = 1.0 - invA * st
+                        current[off + i] = cv * blend + pv * (1.0 - blend)
+                    }
+                }
+            }
+        }
+    }
+
     static func opticalFlowTemporalStabilize(current: inout [Float],
                                              previous: [Float],
                                              currOrig: [Float],
