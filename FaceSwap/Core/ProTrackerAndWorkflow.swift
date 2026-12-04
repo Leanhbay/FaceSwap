@@ -866,8 +866,14 @@ enum AutoSceneCalibrator {
         let avgLuma = lumaVals.isEmpty ? Float(0.50) : (lumaVals.reduce(0, +) / Float(lumaVals.count))
         let hasEyewear = eyewearSignals >= max(2, widths.count / 3)
 
-        // Core always-on photorealism locks
+        // Core always-on Full AI Max photorealism locks (v12.1)
         opts.twoPassTracking = true
+        opts.dense68Landmarks = true
+        opts.xsegOcclusion = true
+        opts.bisenetRegion = true
+        opts.useCodeFormer = true
+        opts.codeFormerFidelity = 0.68
+        opts.identityAnchor = true
         opts.expressionRestorer = true
         opts.laplacianBlend = true
         opts.opticalFlowSmooth = true
@@ -883,15 +889,17 @@ enum AutoSceneCalibrator {
         var tags: [String] = []
         var presetLabel = "Siêu thực"
 
-        // 1. Face Size Calibration (Close-up vs Medium vs Distant)
-        if avgPx >= 230 {
+        // 1. Face Size Calibration (v12.1: Aggressive 512px Full AI Max for any medium/close face >= 140px)
+        if avgPx >= 140 {
             opts.detailBoost2x = true
-            opts.sharpenStrength = 0.46
-            opts.textureTransfer = 0.36
+            opts.sharpenStrength = 0.48
+            opts.textureTransfer = 0.38
             opts.maskBlur = 0.25
-            opts.enhancerBlend = 0.80
-            tags.append("Cận mặt \(Int(avgPx))px · 512px")
-            presetLabel = "Cận mặt 512"
+            opts.enhancerBlend = 0.84
+            opts.frameEnhancer = (avgSharp < 0.032)
+            opts.frameEnhancerBlend = (avgSharp < 0.022) ? 0.48 : 0.36
+            tags.append("Full AI Max \(Int(avgPx))px · 512px")
+            presetLabel = "AI Tối Đa"
         } else if avgPx < 105 {
             opts.detailBoost2x = false
             opts.sharpenStrength = 0.35

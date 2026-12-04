@@ -44,7 +44,7 @@ struct PoseReferenceFace {
 /// Clean LiveFaceCam-parity options (NO auto-proportion warping!).
 struct SwapOptions {
     var colorMatch: Bool = true
-    var detailBoost2x: Bool = false      // LiveFaceCam 2x interleaved pixel boost (512x512!)
+    var detailBoost2x: Bool = true       // v12.1 Full AI Max: 512x512 high-res detail boost ON by default
     var temporalSmooth: Bool = true      // Frame smoothing (anti-flicker)
     var xsegOcclusion: Bool = true       // FaceFusion XSeg neural occluder
     var bisenetRegion: Bool = true       // FaceFusion BiSeNet 19-class region parser
@@ -52,7 +52,7 @@ struct SwapOptions {
     var restoreEyes: Bool = true         // VisoMaster-style Restore Eyes (gaze & catchlights)
     var restoreEyesBlend: Float = 0.28   // 0..1 natural eye sparkle blend
     var contourMask: Bool = true         // Vision 76-point jawline/cheek/chin polygon mask
-    var textureTransfer: Float = 0.34    // VisoMaster-style high-freq skin pore texture transfer
+    var textureTransfer: Float = 0.38    // v12.1 Full AI Max: high-freq skin pore texture transfer
     var laplacianBlend: Bool = true      // True 3-Level Laplacian Pyramid Multi-Band Blending
     var opticalFlowSmooth: Bool = true   // Motion-compensated optical-flow temporal consistency
     var twoPassTracking: Bool = true     // [v9.4] Two-Pass Bidirectional Zero-Phase Tracking & Gap Bridging
@@ -70,21 +70,21 @@ struct SwapOptions {
     var gazeAlignment: Bool = true       // [10] 3D-aware eye pupil gaze alignment
     var differencingMask: Bool = false   // [11] VisoMaster differencing mask for fine accessories
     var autoRotation: Bool = true        // [12] Auto-rotate 90/180/270 deg for lying/tilted faces
-    var useCodeFormer: Bool = false      // [13] CodeFormer Transformer restorer (when bundled)
-    var codeFormerFidelity: Float = 0.65 // [13] CodeFormer fidelity weight w (0..1)
+    var useCodeFormer: Bool = true       // v12.1 Full AI Max: CodeFormer Transformer 512x512 ON by default
+    var codeFormerFidelity: Float = 0.68 // [13] CodeFormer fidelity weight w (0..1)
     var identityAnchor: Bool = true      // [14] Closed-loop ArcFace identity drift guard
     var sceneMarkers: [SceneMarker] = [] // [18] Per-scene keyframe markers
     var faceEditor = FaceEditorParams()  // [20] Manual LivePortrait Face Editor controls
     var faceDebugger: Bool = false       // FaceFusion Face Debugger overlay (boxes + landmarks)
     var expressionRestorer: Bool = true  // LivePortrait / 4-Zone Micro-Expression Restorer (ON by default!)
-    var expressionFactor: Float = 0.85   // FaceFusion default 80%
+    var expressionFactor: Float = 0.88   // v12.1 Full AI Max: LivePortrait 6-model expression transfer
     var expressionUpperFace: Bool = true // Restore eyes & brows
     var expressionLowerFace: Bool = true // Restore mouth & chin
-    var frameEnhancer: Bool = false      // FaceFusion tiled full-frame SR (SPAN x4 / Real-ESRGAN x2)
-    var frameEnhancerBlend: Float = 0.80 // FaceFusion default 80%
-    var maskBlur: Float = 0.28           // FaceFusion face_mask_blur (0.0 .. 0.65)
-    var sharpenStrength: Float = 0.44
-    var enhancerBlend: Float = 0.78      // GPEN-BFR-256 eye/teeth/skin detail blend
+    var frameEnhancer: Bool = true       // v12.1 Full AI Max: SPAN x4 tiled super-resolution ON by default
+    var frameEnhancerBlend: Float = 0.38 // Balanced 38% SPAN x4 crispness without over-sharpening
+    var maskBlur: Float = 0.25           // Tight cinematic jaw/cheek feathering
+    var sharpenStrength: Float = 0.46
+    var enhancerBlend: Float = 0.82      // GPEN-BFR-512/256 eye/teeth/skin micro-detail blend
     var skinSmoothing: Float = 0.0       // 0..1
     var faceBrightness: Float = 0.0      // -0.5..+0.5
     var faceWarmth: Float = 0.0          // -0.5..+0.5
