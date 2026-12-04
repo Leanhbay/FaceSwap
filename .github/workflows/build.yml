@@ -1,0 +1,164 @@
+name: Build FaceSwap Pro Unsigned IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      include_enhancer:
+        description: "Tích hợp trọn bộ siêu nét GPEN-BFR-512/256 + CodeFormer + LivePortrait + SCRFD-10GF + XSeg + 2DFAN4 + SPAN"
+        required: false
+        default: true
+        type: boolean
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-26-intel
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Clean stray placeholder files (H, F, G) before XcodeGen
+        run: |
+          set -euo pipefail
+          find FaceSwap -type f \( -name "H" -o -name "F" -o -name "G" \) -size -10c -print -delete
+          rm -rf tools/__pycache__ FaceSwap/UI/Face3DPreviewView.swift
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Cache Core ML models
+        uses: actions/cache@v4
+        with:
+          path: FaceSwap/Resources/Models
+          key: coreml-facefusion-v12_0-${{ inputs.include_enhancer || 'true' }}-${{ hashFiles('tools/convert_models.py', 'tools/requirements.txt') }}
+
+      - name: Download ONNX & Convert ALL Models to Core ML (.mlpackage)
+        run: |
+          set -euo pipefail
+          mkdir -p FaceSwap/Resources/Models
+          ENH_FLAG=""
+          if [ "${{ inputs.include_enhancer }}" != "false" ]; then
+            ENH_FLAG="--with-enhancer"
+          fi
+          if [ -f FaceSwap/Resources/Models/w600k_r50.mlpackage/Manifest.json ] && \
+             [ -f FaceSwap/Resources/Models/scrfd_10g.mlpackage/Manifest.json ] && \
+             ( [ -f FaceSwap/Resources/Models/hyperswap_256.mlpackage/Manifest.json ] || [ -f FaceSwap/Resources/Models/inswapper.mlpackage/Manifest.json ] ); then
+            echo "== Full Core ML v12.0 model bundle loaded from cache =="
+          else
+            python -m pip install --upgrade pip
+            python -m pip install -r tools/requirements.txt
+            python tools/convert_models.py --out FaceSwap/Resources/Models $ENH_FLAG
+          fi
+          du -sh FaceSwap/Resources/Models
+          ls -la FaceSwap/Resources/Models
+
+      - name: Install XcodeGen
+        run: HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate --spec project.yml
+
+      - name: Ensure Metal Toolchain installed (Xcode 26+)
+        run: |
+          set -euo pipefail
+          xcrun -sdk iphoneos metal -v >/dev/null 2>&1 || xcodebuild -downloadComponent MetalToolchain
+
+      - name: Build unsigned iOS app (Swift + C++17 + Metal + CoreML)
+        run: |
+          set +e
+          set -o pipefail
+          xcodebuild \
+            -project FaceSwap.xcodeproj \
+            -target FaceSwap \
+            -configuration Release \
+            -sdk iphoneos \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=NO \
+            SYMROOT="$PWD/build" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build 2>&1 | tee xcodebuild.log
+          STATUS=${PIPESTATUS[0]}
+          if [ "$STATUS" -ne 0 ]; then
+            grep -E "error:|fatal error:|failed with exit code|Undefined symbols|Command .* failed" xcodebuild.log | head -n 20 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit "$STATUS"
+          fi
+
+      - name: Package & verify unsigned .ipa (Compile ALL converted .mlpackage models)
+        run: |
+          set -euo pipefail
+          APP=$(find build -name "FaceSwap.app" -maxdepth 5 -print -quit)
+          echo "App bundle: $APP"
+          test -d "$APP"
+          shopt -s nullglob
+          for pkg_path in FaceSwap/Resources/Models/*.mlpackage; do
+            if [ -f "${pkg_path}/Manifest.json" ]; then
+              pkg_name=$(basename "$pkg_path" .mlpackage)
+              if [ ! -d "$APP/${pkg_name}.mlmodelc" ]; then
+                echo "== Compiling ${pkg_name}.mlpackage into FaceSwap.app =="
+                xcrun coremlc compile "$pkg_path" "$APP/"
+              else
+                echo "== Already compiled in bundle: ${pkg_name}.mlmodelc =="
+              fi
+            fi
+          done
+          if [ -f FaceSwap/Resources/Models/emap.bin ]; then
+            cp FaceSwap/Resources/Models/emap.bin "$APP/"
+          fi
+          echo "== Bundled Core ML models inside FaceSwap.app =="
+          du -sh "$APP"/*.mlmodelc || true
+          rm -rf out && mkdir -p out/Payload
+          cp -R "$APP" out/Payload/
+          cd out
+          zip -qry FaceSwap-Pro-unsigned.ipa Payload
+          unzip -tq FaceSwap-Pro-unsigned.ipa
+          ls -lh FaceSwap-Pro-unsigned.ipa
+
+      - name: Publish direct .ipa to GitHub Releases (no ZIP wrapper)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="latest-ipa"
+          APP=$(find build -name "FaceSwap.app" -maxdepth 5 -print -quit)
+          MODEL_LIST=$(cd "$APP" && ls -d *.mlmodelc 2>/dev/null | sed 's/\.mlmodelc$//' | tr '\n' ' ')
+          NOTES="Build #${{ github.run_number }} (${{ github.sha }}) — Tải thẳng file FaceSwap-Pro-unsigned.ipa bên dưới, không cần giải nén. Models tích hợp: ${MODEL_LIST}"
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "FaceSwap Pro Unsigned IPA (Latest)" --notes "$NOTES" --latest
+          fi
+          for attempt in 1 2 3; do
+            echo "Uploading FaceSwap-Pro-unsigned.ipa (attempt $attempt/3)..."
+            if gh release upload "$TAG" out/FaceSwap-Pro-unsigned.ipa --clobber; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "Release upload failed after 3 attempts" >&2
+              exit 1
+            fi
+            sleep 10
+          done
+          gh release edit "$TAG" --title "FaceSwap Pro Unsigned IPA (Latest)" --notes "$NOTES" --latest
+
+      - name: Upload FaceSwap-Pro-unsigned.ipa (Artifact backup)
+        uses: actions/upload-artifact@v4
+        with:
+          name: FaceSwap-Pro-unsigned-ipa
+          path: out/FaceSwap-Pro-unsigned.ipa
+          compression-level: 0
+          retention-days: 30
+          if-no-files-found: error
