@@ -94,6 +94,8 @@ final class SwapViewModel: ObservableObject {
 
     @Published var options = SwapOptions()
     @Published var activePreset: CinemaPreset = .realistic
+    @Published var autoAITuning: Bool = true
+    @Published var autoTuneSummary: String = "AI tự chỉnh thông số tối ưu đang bật" 
 
     func applyCinemaPreset(_ preset: CinemaPreset) {
         activePreset = preset
@@ -146,6 +148,23 @@ final class SwapViewModel: ObservableObject {
         }
         options = o
         hint = "Đã bật chế độ \(preset.rawValue)"
+    }
+
+    func runAutoAICalibration(for url: URL? = nil) {
+        guard let targetURL = url ?? self.videoURL else { return }
+        let baseOpts = self.options
+        Task { [weak self] in
+            let report = await AutoSceneCalibrator.calibrate(url: targetURL, base: baseOpts)
+            await MainActor.run {
+                guard let self else { return }
+                self.options = report.tunedOptions
+                self.autoTuneSummary = report.summary
+                if let matched = CinemaPreset(rawValue: report.recommendedPresetName) {
+                    self.activePreset = matched
+                }
+                self.hint = report.summary
+            }
+        }
     }
     @Published var phase: Phase = .idle
     @Published var progress: Double = 0
@@ -269,6 +288,9 @@ final class SwapViewModel: ObservableObject {
                     } else {
                         self.phase = .ready
                         self.hint = "Phát hiện \(faces.count) khuôn mặt — bấm chọn hoặc gắn ảnh riêng cho từng người"
+                        if self.autoAITuning {
+                            self.runAutoAICalibration(for: url)
+                        }
                     }
                 }
             } catch {
