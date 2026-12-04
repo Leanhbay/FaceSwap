@@ -169,8 +169,8 @@ final class FaceFusionMasker {
                 }
             }
         }
-        // Safety guard: if XSeg collapsed (< 8% active area in extreme dark), return nil to keep clean boxMask
-        if (sumM / Float(plane)) < 0.08 { return nil }
+        // v9.7 Anti-Flash Guard: if XSeg collapsed (< 20% active area on aligned face), return nil so face NEVER flashes off!
+        if (sumM / Float(plane)) < 0.20 { return nil }
         // Erode occluded areas (hands/glasses/mic/hair) by 2px before feathering so swapped pixels
         // NEVER bleed noisy edges onto foreground accessories!
         let eroded = Self.erodeMask(mask256, size: 256, radius: 2)
@@ -245,9 +245,9 @@ final class FaceFusionMasker {
             let v = max(0.0, min(1.0, (min(max(blurred[i], 0.45), 1.0) - 0.45) / 0.55))
             clean[i] = v * v * (3.0 - 2.0 * v)
         }
-        // Safety guard: if BiSeNet found < 8% face area in extreme lighting, skip so face is never erased
+        // v9.7 Anti-Flash Guard: a normal aligned face is 40-65% of crop; if BiSeNet glitches < 24%, skip so original face NEVER flashes through!
         let meanClean = clean.reduce(Float(0), +) / Float(max(1, clean.count))
-        return meanClean >= 0.08 ? clean : nil
+        return meanClean >= 0.24 ? clean : nil
     }
 
     /// Extracts a soft-feathered inner-mouth mask (BiSeNet class 11 = teeth, tongue & mouth cavity)

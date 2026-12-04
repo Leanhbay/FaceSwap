@@ -169,7 +169,7 @@ final class TargetTracker {
                 bpr: Int,
                 recognizer: ArcFace?,
                 camDx: CGFloat = 0,
-                camDy: CGFloat = 0) -> [(targetIndex: Int, face: DetectedFace, smoothPoints: [CGPoint], coastFade: Double)] {
+                camDy: CGFloat = 0) -> [(targetIndex: Int, face: DetectedFace, smoothPoints: [CGPoint], coastFade: Double, isRealDetection: Bool)] {
         // v9.5: BoT-SORT Camera Motion Compensation (CMC) before association
         if abs(camDx) > 0.5 || abs(camDy) > 0.5 {
             for t in 0..<boxes.count {
@@ -178,7 +178,7 @@ final class TargetTracker {
             }
         }
 
-        var result: [(targetIndex: Int, face: DetectedFace, smoothPoints: [CGPoint], coastFade: Double)] = []
+        var result: [(targetIndex: Int, face: DetectedFace, smoothPoints: [CGPoint], coastFade: Double, isRealDetection: Bool)] = []
         var faceEmbeddings: [Int: [Float]] = [:]
 
         func embeddingForFace(_ idx: Int) -> [Float]? {
@@ -204,25 +204,36 @@ final class TargetTracker {
             for t in 0..<boxes.count {
                 let hasSeed = !embeddings[t].isEmpty
                 let hasTracklet = !trackletEmbeddings[t].isEmpty
+                // v9.7: Use seedNormBoxes as Frame-0 spatial prior when boxes[t] is nil so Frame 0 NEVER drops!
+                let priorBox: CGRect? = boxes[t] ?? {
+                    let nb = seedNormBoxes[t]
+                    guard nb.width > 0.01 && nb.height > 0.01 else { return nil }
+                    return CGRect(x: nb.origin.x * CGFloat(frameWidth),
+                                  y: nb.origin.y * CGFloat(frameHeight),
+                                  width: nb.width * CGFloat(frameWidth),
+                                  height: nb.height * CGFloat(frameHeight))
+                }()
+
                 for d in 0..<faces.count {
                     let f = faces[d]
                     var motionCost: Float = 1.0
+                    var iouVal: Float = 0.0
                     var hasSpatialGate = false
 
-                    if let known = boxes[t] {
-                        let iou = Float(TargetTracker.iou(known, f.box))
+                    if let known = priorBox {
+                        iouVal = Float(TargetTracker.iou(known, f.box))
                         let dist = hypot(f.center.x - known.midX, f.center.y - known.midY)
                         let refDim = max(known.width, known.height, 1.0)
-                        let normDist = Float(dist / (refDim * 2.2))
+                        let normDist = Float(dist / (refDim * 2.5))
                         let sizeRatio = Float(min(f.box.width, known.width) / max(1.0, max(f.box.width, known.width)))
-                        if iou > 0.08 || (normDist < 1.0 && sizeRatio > 0.42) {
+                        if iouVal > 0.06 || (normDist < 1.0 && sizeRatio > 0.35) {
                             hasSpatialGate = true
-                            motionCost = min(1.0, (1.0 - iou) * 0.55 + min(1.0, normDist) * 0.45)
+                            motionCost = min(1.0, (1.0 - iouVal) * 0.55 + min(1.0, normDist) * 0.45)
                         }
                     }
 
-                    // Always compute ArcFace appearance similarity on multi-person frames or when spatial lock is uncertain
-                    var appCost: Float = 0.5
+                    // Always compute ArcFace similarity on multi-person frames or when spatial lock is uncertain
+                    var appCost: Float = 0.45
                     var simMax: Float = -1.0
                     let needReID = isMultiPerson || !hasSpatialGate
                     if needReID && (hasSeed || hasTracklet), let emb = embeddingForFace(d) {
@@ -231,21 +242,21 @@ final class TargetTracker {
                         appCost = max(0.0, min(1.0, 1.0 - simMax))
                     }
 
-                    let minCos: Float = isMultiPerson ? 0.22 : 0.12
-                    if isMultiPerson {
-                        if hasSpatialGate && simMax >= 0.16 {
-                            costMatrix[t][d] = 0.45 * motionCost + 0.55 * appCost
-                        } else if simMax >= minCos {
-                            costMatrix[t][d] = 0.20 + 0.80 * appCost
-                        } else if hasSpatialGate && simMax < 0 {
-                            // No recognizer available -> fall back to motion
-                            costMatrix[t][d] = motionCost
+                    if !isMultiPerson {
+                        // Single target & single face: NEVER drop lock on expression/profile frames!
+                        if hasSpatialGate {
+                            costMatrix[t][d] = simMax >= 0 ? (0.65 * motionCost + 0.35 * appCost) : (motionCost * 0.85)
+                        } else if simMax >= 0.06 || priorBox == nil {
+                            costMatrix[t][d] = 0.15 + 0.70 * appCost
                         }
                     } else {
-                        if hasSpatialGate {
-                            costMatrix[t][d] = simMax >= 0 ? (0.55 * motionCost + 0.45 * appCost) : motionCost
-                        } else if simMax >= minCos {
-                            costMatrix[t][d] = 0.15 + 0.85 * appCost
+                        // Multi-person: NEVER reject a strong spatial lock (iou > 0.25) just because ArcFace dipped during profile/expression!
+                        if iouVal > 0.25 {
+                            costMatrix[t][d] = simMax >= 0 ? (0.50 * motionCost + 0.50 * appCost) : motionCost
+                        } else if hasSpatialGate && (simMax >= 0.08 || simMax < 0) {
+                            costMatrix[t][d] = simMax >= 0 ? (0.45 * motionCost + 0.55 * appCost) : motionCost
+                        } else if simMax >= 0.16 {
+                            costMatrix[t][d] = 0.18 + 0.78 * appCost
                         }
                     }
                 }
@@ -254,7 +265,7 @@ final class TargetTracker {
             let pairs = HungarianMatcher.solve(costMatrix: costMatrix)
             for pair in pairs {
                 let c = costMatrix[pair.row][pair.col]
-                if c < 0.88 {
+                if c < 0.96 {
                     assignedFace[pair.row] = pair.col
                 }
             }
@@ -321,7 +332,7 @@ final class TargetTracker {
                 lastFaces[t] = f
                 lastSmoothPoints[t] = filtered
                 misses[t] = 0
-                result.append((targetIndex: t, face: f, smoothPoints: filtered, coastFade: 1.0))
+                result.append((targetIndex: t, face: f, smoothPoints: filtered, coastFade: 1.0, isRealDetection: true))
             } else {
                 misses[t] += 1
                 // v9.3: Kalman-Predicted Velocity Coasting (up to 10 frames) eliminates all on/off face flashing!
@@ -349,7 +360,7 @@ final class TargetTracker {
                     lastFaces[t] = shiftedFace
                     lastSmoothPoints[t] = shiftedPts
                     let fade = misses[t] <= 6 ? 1.0 : max(0.35, 1.0 - Double(misses[t] - 6) * 0.16)
-                    result.append((targetIndex: t, face: shiftedFace, smoothPoints: shiftedPts, coastFade: fade))
+                    result.append((targetIndex: t, face: shiftedFace, smoothPoints: shiftedPts, coastFade: fade, isRealDetection: false))
                 } else if misses[t] > 14 {
                     boxes[t] = nil; lastFaces[t] = nil; lastSmoothPoints[t] = nil; lastEyeDist[t] = nil
                     kalmanBoxes[t].reset()
@@ -606,7 +617,7 @@ final class VideoPipeline {
                         if prevFrameLumaSample.count == curLuma.count {
                             var mad: Float = 0
                             for i in 0..<curLuma.count { mad += abs(curLuma[i] - prevFrameLumaSample[i]) }
-                            if (mad / Float(curLuma.count)) > 0.22 {
+                            if (mad / Float(curLuma.count)) > 0.38 {
                                 tracker.resetAll()
                                 lightingStabilizer.reset()
                                 cameraMotion.reset()
@@ -667,7 +678,9 @@ final class VideoPipeline {
                                                         dstToSrc: to512.inverse(), size: 512, out: &orig512)
                                     var swapInput512 = orig512
                                     CinemaVFXEngine.preEnhanceTinyBlurryCrop(&swapInput512, size: 512, faceBoxWidth: m.face.box.width)
-                                    if let (swapped512, aiMask512) = Self.swapPixelBoost2x(swapper: hSwap, orig512: swapInput512) {
+                                    let swapRes512: ([Float], [Float]?)? = Self.swapPixelBoost2x(swapper: hSwap, orig512: swapInput512)
+                                        ?? prevFaceCache[m.targetIndex].flatMap { $0.count == 512 * 512 * 3 ? ($0, nil) : nil }
+                                    if let (swapped512, aiMask512) = swapRes512 {
                                         var face = swapped512
                                         var mask = ellipse512
                                         if let am = aiMask512 {
@@ -744,8 +757,8 @@ final class VideoPipeline {
                                         if options.temporalSmooth, let prevM = prevMaskCache[m.targetIndex], prevM.count == mask.count {
                                             let curVis = mask.reduce(Float(0), +) / Float(max(1, mask.count))
                                             let prevVis = prevM.reduce(Float(0), +) / Float(max(1, prevM.count))
-                                            if prevVis > 0.14 && curVis < prevVis * 0.45 {
-                                                for i in 0..<mask.count { mask[i] = 0.30 * mask[i] + 0.70 * prevM[i] }
+                                            if (prevVis > 0.14 && curVis < prevVis * 0.65) || curVis < 0.16 {
+                                                for i in 0..<mask.count { mask[i] = 0.20 * mask[i] + 0.80 * prevM[i] }
                                             } else {
                                                 for i in 0..<mask.count {
                                                     let cur = mask[i]
@@ -797,7 +810,9 @@ final class VideoPipeline {
                                                         dstToSrc: to256.inverse(), size: 256, out: &orig256)
                                     var swapInput256 = orig256
                                     CinemaVFXEngine.preEnhanceTinyBlurryCrop(&swapInput256, size: 256, faceBoxWidth: m.face.box.width)
-                                    if let (swapped256, aiMask256) = try? hSwap.swap(targetPlanarRGB: swapInput256) {
+                                    let swapRes256: ([Float], [Float]?)? = (try? hSwap.swap(targetPlanarRGB: swapInput256))
+                                        ?? prevFaceCache[m.targetIndex].flatMap { $0.count == 256 * 256 * 3 ? ($0, nil) : nil }
+                                    if let (swapped256, aiMask256) = swapRes256 {
                                         var face = swapped256
                                         var outSize = 256
                                         var mask = ellipse256
@@ -932,10 +947,10 @@ final class VideoPipeline {
                                         if options.temporalSmooth, let prevM = prevMaskCache[m.targetIndex], prevM.count == activeMask.count {
                                             let curVis = activeMask.reduce(Float(0), +) / Float(max(1, activeMask.count))
                                             let prevVis = prevM.reduce(Float(0), +) / Float(max(1, prevM.count))
-                                            if prevVis > 0.14 && curVis < prevVis * 0.45 {
+                                            if (prevVis > 0.14 && curVis < prevVis * 0.65) || curVis < 0.16 {
                                                 // Sudden single-frame mask collapse (e.g., BiSeNet/XSeg glitch): cushion with prevM
                                                 for i in 0..<activeMask.count {
-                                                    activeMask[i] = 0.30 * activeMask[i] + 0.70 * prevM[i]
+                                                    activeMask[i] = 0.20 * activeMask[i] + 0.80 * prevM[i]
                                                 }
                                             } else {
                                                 for i in 0..<activeMask.count {
@@ -982,7 +997,12 @@ final class VideoPipeline {
                                             frameNormX: Float(m.face.center.x / CGFloat(max(1, outW))),
                                             frameNormY: Float(m.face.center.y / CGFloat(max(1, outH)))
                                         )
-                                        let visRatio = activeMask.reduce(Float(0), +) / Float(max(1, activeMask.count))
+                                        var visRatio = activeMask.reduce(Float(0), +) / Float(max(1, activeMask.count))
+                                        if visRatio <= 0.08 {
+                                            // Emergency Anti-Flash Fallback: never skip pasting on a tracked face!
+                                            activeMask = (outSize == 512) ? ellipse512 : ellipse256
+                                            visRatio = 0.50
+                                        }
                                         if visRatio > 0.05 {
                                             if options.laplacianBlend {
                                                 ImageOps.laplacianPasteBack(frame: ptr, width: outW, height: outH, bpr: bpr,
@@ -1170,7 +1190,7 @@ final class VideoPipeline {
                 if prevLuma.count == curLuma.count {
                     var mad: Float = 0
                     for i in 0..<curLuma.count { mad += abs(curLuma[i] - prevLuma[i]) }
-                    if (mad / Float(curLuma.count)) > 0.22 {
+                    if (mad / Float(curLuma.count)) > 0.38 {
                         sceneId += 1
                         scanTracker.resetAll()
                         scanCam.reset()
@@ -1187,7 +1207,7 @@ final class VideoPipeline {
                     camDx: p1Cam.dx, camDy: p1Cam.dy
                 )
                 return updated.map { m in
-                    let isReal = !faces.isEmpty && m.coastFade >= 0.999
+                    let isReal = m.isRealDetection
                     return PreScannedTargetMatch(
                         targetIndex: m.targetIndex,
                         face: m.face,

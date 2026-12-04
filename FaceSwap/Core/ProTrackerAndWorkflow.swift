@@ -378,7 +378,7 @@ enum TwoPassBidirectionalSmoother {
                     if leftIdx >= 0, rightIdx < n,
                        let L = track[leftIdx], let R = track[rightIdx],
                        L.sceneId == R.sceneId,
-                       (rightIdx - leftIdx) <= 22,
+                       (rightIdx - leftIdx) <= 46,
                        L.smoothPoints.count == R.smoothPoints.count {
                         let span = Double(rightIdx - leftIdx)
                         for k in gapStart...gapEnd {
