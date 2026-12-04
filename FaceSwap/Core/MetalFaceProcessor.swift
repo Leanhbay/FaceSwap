@@ -37,6 +37,7 @@ private struct FacePostParamsSwift {
 final class MetalFaceProcessor {
     private let device: MTLDevice?
     private let queue: MTLCommandQueue?
+    private let warpPSO: MTLComputePipelineState?
     private let occlusionPSO: MTLComputePipelineState?
     private let smoothMaskPSO: MTLComputePipelineState?
     private let postPSO: MTLComputePipelineState?
@@ -49,6 +50,7 @@ final class MetalFaceProcessor {
               let postPipeline = try? dev.makeComputePipelineState(function: postFn) else {
             self.device = nil
             self.queue = nil
+            self.warpPSO = nil
             self.occlusionPSO = nil
             self.smoothMaskPSO = nil
             self.postPSO = nil
@@ -57,6 +59,11 @@ final class MetalFaceProcessor {
         self.device = dev
         self.queue = q
         self.postPSO = postPipeline
+        if let wFn = lib.makeFunction(name: "warpFaceGeometryKernel") {
+            self.warpPSO = try? dev.makeComputePipelineState(function: wFn)
+        } else {
+            self.warpPSO = nil
+        }
         if let occFn = lib.makeFunction(name: "occlusionDetectKernel") {
             self.occlusionPSO = try? dev.makeComputePipelineState(function: occFn)
         } else {
@@ -139,6 +146,7 @@ final class MetalFaceProcessor {
 
         guard let origBuf = dev.makeBuffer(bytes: orig, length: byteLen, options: .storageModeShared),
               let genBuf = dev.makeBuffer(bytes: gen, length: byteLen, options: .storageModeShared),
+              let warpedGenBuf = dev.makeBuffer(length: byteLen, options: .storageModeShared),
               let baseMaskBuf = dev.makeBuffer(bytes: baseMask, length: maskLen, options: .storageModeShared),
               let rawVisBuf = dev.makeBuffer(length: maskLen, options: .storageModeShared),
               let smoothVisBuf = dev.makeBuffer(length: maskLen, options: .storageModeShared),
@@ -180,11 +188,26 @@ final class MetalFaceProcessor {
             activeMaskBuf = smoothVisBuf
         }
 
-        // Stage 3: CIE LAB Color + Directional Shading + CAS Sharpen + Film Grain
+        // Stage 2.5: Coordinate-Aligned Pre-Warp (Width/Height Proportion + Eyebrow Lock) before Denoise/CAS
+        var postInputGenBuf: MTLBuffer = genBuf
+        if let wPipeline = warpPSO, let enc = cmd.makeComputeCommandEncoder() {
+            enc.setComputePipelineState(wPipeline)
+            enc.setBuffer(genBuf, offset: 0, index: 0)
+            enc.setBuffer(activeMaskBuf, offset: 0, index: 1)
+            enc.setBuffer(warpedGenBuf, offset: 0, index: 2)
+            enc.setBytes(&params, length: MemoryLayout<FacePostParamsSwift>.stride, index: 3)
+            let w = wPipeline.threadExecutionWidth
+            let h = max(1, wPipeline.maxTotalThreadsPerThreadgroup / w)
+            enc.dispatchThreads(grid, threadsPerThreadgroup: MTLSize(width: w, height: h, depth: 1))
+            enc.endEncoding()
+            postInputGenBuf = warpedGenBuf
+        }
+
+        // Stage 3: CIE LAB Color + Directional Shading + CAS Sharpen + Film Grain (100% aligned taps!)
         if let enc = cmd.makeComputeCommandEncoder() {
             enc.setComputePipelineState(postPipeline)
             enc.setBuffer(origBuf, offset: 0, index: 0)
-            enc.setBuffer(genBuf, offset: 0, index: 1)
+            enc.setBuffer(postInputGenBuf, offset: 0, index: 1)
             enc.setBuffer(activeMaskBuf, offset: 0, index: 2)
             enc.setBuffer(outBuf, offset: 0, index: 3)
             enc.setBytes(&params, length: MemoryLayout<FacePostParamsSwift>.stride, index: 4)

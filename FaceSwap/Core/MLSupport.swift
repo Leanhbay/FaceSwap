@@ -47,12 +47,53 @@ enum MLUtil {
         try MLMultiArray(shape: shape, dataType: .float32)
     }
 
+    /// Stride-aware MLMultiArray writer: handles both contiguous and padded Apple Neural Engine strides
+    /// so rows/channels are NEVER sheared or scrambled on iPhone.
     static func fill(_ arr: MLMultiArray, with values: [Float]) {
         let n = min(values.count, arr.count)
         guard n > 0 else { return }
-        let dst = arr.dataPointer.bindMemory(to: Float.self, capacity: arr.count)
-        values.withUnsafeBufferPointer { src in
-            dst.update(from: src.baseAddress!, count: n)
+
+        if arr.dataType == .float32, isContiguous(arr) {
+            let dst = arr.dataPointer.bindMemory(to: Float.self, capacity: arr.count)
+            values.withUnsafeBufferPointer { src in
+                dst.update(from: src.baseAddress!, count: n)
+            }
+            return
+        }
+
+        let dims = arr.shape.map { $0.intValue }
+        let strides = arr.strides.map { $0.intValue }
+        let basePtr = arr.dataPointer.bindMemory(to: Float.self, capacity: max(arr.count, 1))
+
+        if arr.dataType == .float32 && dims.count == 4 {
+            let d1 = dims[1], d2 = dims[2], d3 = dims[3]
+            let s1 = strides[1], s2 = strides[2], s3 = strides[3]
+            var srcIdx = 0
+            for c in 0..<d1 {
+                let cOff = c * s1
+                for y in 0..<d2 {
+                    let yOff = cOff + y * s2
+                    for x in 0..<d3 {
+                        if srcIdx >= n { return }
+                        basePtr[yOff + x * s3] = values[srcIdx]
+                        srcIdx += 1
+                    }
+                }
+            }
+            return
+        }
+
+        if arr.dataType == .float32 && dims.count == 2 {
+            let d1 = dims[1], s1 = strides[1]
+            for j in 0..<min(d1, n) {
+                basePtr[j * s1] = values[j]
+            }
+            return
+        }
+
+        // Generic fallback for any other shape/dataType
+        for i in 0..<n {
+            arr[i] = NSNumber(value: values[i])
         }
     }
 

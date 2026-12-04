@@ -375,31 +375,51 @@ final class FaceDetector {
         return inner.normalizedPoints.map { toPixel($0, box: b, width: width, height: height) }
     }
 
+    /// Builds a guaranteed non-self-intersecting 2D Convex Hull (Andrew's Monotone Chain)
+    /// over Vision's faceContour + lifted eyebrows so tilted/rotated faces NEVER form bowtie holes.
     private static func facePolygon(_ obs: VNFaceObservation, width: Int, height: Int) -> [CGPoint] {
         guard let lm = obs.landmarks, let contour = lm.faceContour, contour.pointCount >= 5 else {
             return []
         }
         let b = obs.boundingBox
-        var poly = contour.normalizedPoints.map { toPixel($0, box: b, width: width, height: height) }
+        var pts = contour.normalizedPoints.map { toPixel($0, box: b, width: width, height: height) }
+        let faceH = b.height * CGFloat(height)
+        let lift = faceH * 0.13
 
-        var browPts: [CGPoint] = []
-        if let rb = lm.rightEyebrow, rb.pointCount > 0 {
-            browPts.append(contentsOf: rb.normalizedPoints.reversed().map { toPixel($0, box: b, width: width, height: height) })
-        }
-        if let lb = lm.leftEyebrow, lb.pointCount > 0 {
-            browPts.append(contentsOf: lb.normalizedPoints.reversed().map { toPixel($0, box: b, width: width, height: height) })
-        }
-        if !browPts.isEmpty {
-            let faceH = b.height * CGFloat(height)
-            let lift = faceH * 0.14
-            let startX = poly.last?.x ?? 0
-            let endX = poly.first?.x ?? 0
-            let sortedBrows = browPts.sorted { startX > endX ? $0.x > $1.x : $0.x < $1.x }
-            for bp in sortedBrows {
-                poly.append(CGPoint(x: bp.x, y: bp.y - lift))
+        for reg in [lm.leftEyebrow, lm.rightEyebrow] {
+            if let r = reg, r.pointCount > 0 {
+                for np in r.normalizedPoints {
+                    let p = toPixel(np, box: b, width: width, height: height)
+                    pts.append(CGPoint(x: p.x, y: p.y - lift))
+                }
             }
         }
-        return poly
+        return convexHull(pts)
+    }
+
+    private static func convexHull(_ input: [CGPoint]) -> [CGPoint] {
+        guard input.count >= 3 else { return input }
+        let sorted = input.sorted { ($0.x == $1.x) ? ($0.y < $1.y) : ($0.x < $1.x) }
+        func cross(_ o: CGPoint, _ a: CGPoint, _ b: CGPoint) -> CGFloat {
+            (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x)
+        }
+        var lower: [CGPoint] = []
+        for p in sorted {
+            while lower.count >= 2 && cross(lower[lower.count - 2], lower[lower.count - 1], p) <= 0 {
+                lower.removeLast()
+            }
+            lower.append(p)
+        }
+        var upper: [CGPoint] = []
+        for p in sorted.reversed() {
+            while upper.count >= 2 && cross(upper[upper.count - 2], upper[upper.count - 1], p) <= 0 {
+                upper.removeLast()
+            }
+            upper.append(p)
+        }
+        lower.removeLast()
+        upper.removeLast()
+        return lower + upper
     }
 
     private static func fivePoints(_ obs: VNFaceObservation, width: Int, height: Int) -> [CGPoint]? {

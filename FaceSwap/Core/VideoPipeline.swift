@@ -50,7 +50,7 @@ struct SwapOptions {
     var faceWidthScale: Float = 1.0    // 0.90 (hẹp) .. 1.10 (rộng)
     var faceHeightScale: Float = 1.0   // 0.90 (ngắn) .. 1.10 (dài)
     var autoProportionMatch: Bool = true
-    var highIdentityBoost: Bool = true
+    var highIdentityBoost: Bool = false
     var sharpenStrength: Float = 0.65
     var enhancerBlend: Float = 0.70
     var blendStrength: Double = 0.96
