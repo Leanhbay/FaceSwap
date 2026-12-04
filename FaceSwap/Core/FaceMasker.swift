@@ -109,11 +109,28 @@ final class FaceFusionMasker {
         let raw = MLUtil.readFloats(outArr)
         guard raw.count >= plane else { return nil }
 
-        var mask256 = [Float](repeating: 1.0, count: plane)
+        var minV: Float = 1e9, maxV: Float = -1e9
         for i in 0..<plane {
             let v = raw[i]
-            mask256[i] = v.isFinite ? min(max(v, 0.0), 1.0) : 1.0
+            if v.isFinite {
+                if v < minV { minV = v }
+                if v > maxV { maxV = v }
+            }
         }
+        let needsSigmoid = (minV < -0.5 || maxV > 1.5)
+        var mask256 = [Float](repeating: 1.0, count: plane)
+        var sumM: Float = 0
+        for i in 0..<plane {
+            let v = raw[i]
+            let p: Float
+            if !v.isFinite { p = 1.0 }
+            else if needsSigmoid { p = 1.0 / (1.0 + exp(-min(max(v, -12.0), 12.0))) }
+            else { p = min(max(v, 0.0), 1.0) }
+            mask256[i] = p
+            sumM += p
+        }
+        // Safety guard: if XSeg collapsed (< 8% active area in extreme dark), return nil to keep clean boxMask
+        if (sumM / Float(plane)) < 0.08 { return nil }
         // FaceFusion post-smoothing: (blur(mask).clip(0.5, 1) - 0.5) * 2
         let blurred = Self.boxBlurMask(mask256, size: 256, radius: 5)
         var sharp = [Float](repeating: 0, count: plane)
@@ -180,7 +197,9 @@ final class FaceFusionMasker {
         for i in 0..<(size * size) {
             clean[i] = max(0.0, min(1.0, (min(max(blurred[i], 0.5), 1.0) - 0.5) * 2.0))
         }
-        return clean
+        // Safety guard: if BiSeNet found < 8% face area in extreme lighting, skip so face is never erased
+        let meanClean = clean.reduce(Float(0), +) / Float(max(1, clean.count))
+        return meanClean >= 0.08 ? clean : nil
     }
 
     static func resizeMask(_ src: [Float], fromSize s: Int, toSize d: Int) -> [Float] {
