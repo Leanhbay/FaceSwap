@@ -49,6 +49,18 @@ SPAN_X4_URLS = [
     "https://huggingface.co/facefusion/models-3.0.0/resolve/main/span_kendata_x4.onnx",
 ]
 
+LP_FEATURE_URLS = [
+    "https://huggingface.co/facefusion/models-3.0.0/resolve/main/live_portrait_feature_extractor.onnx",
+]
+
+LP_MOTION_URLS = [
+    "https://huggingface.co/facefusion/models-3.0.0/resolve/main/live_portrait_motion_extractor.onnx",
+]
+
+LP_GENERATOR_URLS = [
+    "https://huggingface.co/facefusion/models-3.0.0/resolve/main/live_portrait_generator.onnx",
+]
+
 INSWAPPER_FALLBACK_URLS = [
     "https://huggingface.co/datasets/Gourieff/ReActor/resolve/main/models/inswapper_128.onnx",
     "https://huggingface.co/ezioruan/inswapper_128.onnx/resolve/main/inswapper_128.onnx",
@@ -327,6 +339,11 @@ def main():
 
     # 6. FaceFusion Frame Enhancer (SPAN Kendata x4 - default 1.6 MB)
     try_optional_model(SPAN_X4_URLS, work / "span_kendata_x4.onnx", out / "span_x4.mlpackage", size=128, min_bytes=500_000, expect_non_black=True)
+
+    # 7. FaceFusion Expression Restorer (LivePortrait 3-model suite with FP16->FP32 upcast)
+    try_optional_model(LP_FEATURE_URLS, work / "live_portrait_feature_extractor.onnx", out / "lp_feature.mlpackage", size=256, min_bytes=1_000_000)
+    try_optional_model(LP_MOTION_URLS, work / "live_portrait_motion_extractor.onnx", out / "lp_motion.mlpackage", size=256, min_bytes=50_000_000)
+    try_optional_model(LP_GENERATOR_URLS, work / "live_portrait_generator.onnx", out / "lp_generator.mlpackage", size=None, min_bytes=100_000_000)
 
     log("--- kết quả model FaceFusion iOS v7.6 ---")
     for p in sorted(out.iterdir()):
