@@ -30,9 +30,20 @@ HYPERSWAP_URLS = [
     "https://huggingface.co/facefusion/models-3.3.0/resolve/main/hyperswap_1a_256.onnx",
 ]
 
-XSEG_URLS = [
-    "https://huggingface.co/facefusion/models-3.2.0/resolve/main/xseg_3.onnx",
+XSEG1_URLS = [
     "https://huggingface.co/facefusion/models-3.1.0/resolve/main/xseg_1.onnx",
+]
+
+XSEG3_URLS = [
+    "https://huggingface.co/facefusion/models-3.2.0/resolve/main/xseg_3.onnx",
+]
+
+FAN68_URLS = [
+    "https://huggingface.co/facefusion/models-3.0.0/resolve/main/2dfan4.onnx",
+]
+
+GPEN512_URLS = [
+    "https://huggingface.co/facefusion/models-3.0.0/resolve/main/gpen_bfr_512.onnx",
 ]
 
 BISENET_URLS = [
@@ -55,6 +66,18 @@ LP_FEATURE_URLS = [
 
 LP_MOTION_URLS = [
     "https://huggingface.co/facefusion/models-3.0.0/resolve/main/live_portrait_motion_extractor.onnx",
+]
+
+LP_EYE_URLS = [
+    "https://huggingface.co/facefusion/models-3.0.0/resolve/main/live_portrait_eye_retargeter.onnx",
+]
+
+LP_LIP_URLS = [
+    "https://huggingface.co/facefusion/models-3.0.0/resolve/main/live_portrait_lip_retargeter.onnx",
+]
+
+LP_STITCH_URLS = [
+    "https://huggingface.co/facefusion/models-3.0.0/resolve/main/live_portrait_stitcher.onnx",
 ]
 
 LP_GENERATOR_URLS = [
@@ -327,22 +350,31 @@ def main():
         extract_emap(ins_onnx, out / "emap.bin")
         convert_onnx_to_coreml(ins_onnx, out / "inswapper.mlpackage", size_override=128, convert_to="mlprogram", fp32=True, expect_non_black=True)
 
-    # 3. FaceFusion XSeg-3 / XSeg-1 Neural Occluder (256x256)
-    try_optional_model(XSEG_URLS, work / "xseg.onnx", out / "xseg_1.mlpackage", size=256, min_bytes=40_000_000)
+    # 3. Dual FaceFusion Neural Occluders (XSeg-1 + XSeg-3 Ensemble, 256x256)
+    try_optional_model(XSEG1_URLS, work / "xseg_1.onnx", out / "xseg_1.mlpackage", size=256, min_bytes=40_000_000)
+    try_optional_model(XSEG3_URLS, work / "xseg_3.onnx", out / "xseg_3.mlpackage", size=256, min_bytes=40_000_000)
 
     # 4. FaceFusion BiSeNet ResNet-34/18 Neural Face Parser (512x512, 19 facial regions)
     try_optional_model(BISENET_URLS, work / "bisenet.onnx", out / "bisenet_18.mlpackage", size=512, min_bytes=30_000_000)
 
-    # 5. FaceFusion GPEN-BFR-256 Detail Enhancer
-    if args.with_enhancer:
-        try_optional_model(GPEN256_URLS, work / "gpen_bfr_256.onnx", out / "gpen_256.mlpackage", size=256, min_bytes=50_000_000, expect_non_black=True)
+    # 5. FaceFusion 2DFAN4 68-Point 3D Facial Landmarker (256x256)
+    try_optional_model(FAN68_URLS, work / "2dfan4.onnx", out / "fan68.mlpackage", size=256, min_bytes=50_000_000)
 
-    # 6. FaceFusion Frame Enhancer (SPAN Kendata x4 - default 1.6 MB)
+    # 6. FaceFusion Cinema GPEN-BFR-512 Detail Enhancer (fallback GPEN-BFR-256)
+    if args.with_enhancer:
+        ok512 = try_optional_model(GPEN512_URLS, work / "gpen_bfr_512.onnx", out / "gpen_512.mlpackage", size=512, min_bytes=150_000_000, expect_non_black=True)
+        if not ok512:
+            try_optional_model(GPEN256_URLS, work / "gpen_bfr_256.onnx", out / "gpen_256.mlpackage", size=256, min_bytes=50_000_000, expect_non_black=True)
+
+    # 7. FaceFusion Frame Enhancer (SPAN Kendata x4 - default 1.6 MB)
     try_optional_model(SPAN_X4_URLS, work / "span_kendata_x4.onnx", out / "span_x4.mlpackage", size=128, min_bytes=500_000, expect_non_black=True)
 
-    # 7. FaceFusion Expression Restorer (LivePortrait 3-model suite with FP16->FP32 upcast)
+    # 8. Complete 6-Model LivePortrait Expression Restorer + Stitcher + Eye/Lip Retargeters
     try_optional_model(LP_FEATURE_URLS, work / "live_portrait_feature_extractor.onnx", out / "lp_feature.mlpackage", size=256, min_bytes=1_000_000)
     try_optional_model(LP_MOTION_URLS, work / "live_portrait_motion_extractor.onnx", out / "lp_motion.mlpackage", size=256, min_bytes=50_000_000)
+    try_optional_model(LP_STITCH_URLS, work / "live_portrait_stitcher.onnx", out / "lp_stitcher.mlpackage", size=None, min_bytes=50_000)
+    try_optional_model(LP_EYE_URLS, work / "live_portrait_eye_retargeter.onnx", out / "lp_eye_retarget.mlpackage", size=None, min_bytes=100_000)
+    try_optional_model(LP_LIP_URLS, work / "live_portrait_lip_retargeter.onnx", out / "lp_lip_retarget.mlpackage", size=None, min_bytes=50_000)
     try_optional_model(LP_GENERATOR_URLS, work / "live_portrait_generator.onnx", out / "lp_generator.mlpackage", size=None, min_bytes=100_000_000)
 
     log("--- kết quả model FaceFusion iOS v7.6 ---")
