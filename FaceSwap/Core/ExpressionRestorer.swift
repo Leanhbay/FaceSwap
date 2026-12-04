@@ -505,26 +505,33 @@ final class ExpressionRestorer {
 
                 var zoneW: Float = 0.0
                 if upperFace {
-                    // Zone 1: Eyebrows & glabella furrow (y: 0.24..0.35)
-                    let dBrowL = hypot((xn - 0.34) / 0.14, (yn - 0.30) / 0.065)
-                    let dBrowR = hypot((xn - 0.66) / 0.14, (yn - 0.30) / 0.065)
-                    let dGlab  = hypot((xn - 0.50) / 0.08, (yn - 0.31) / 0.055)
-                    // Zone 2: Eyelid creases & outer eye smile wrinkles (y: 0.35..0.47)
-                    let dEyeL  = hypot((xn - 0.34) / 0.13, (yn - 0.405) / 0.065)
-                    let dEyeR  = hypot((xn - 0.66) / 0.13, (yn - 0.405) / 0.065)
-                    let minU = min(min(dBrowL, dBrowR), min(dGlab, min(dEyeL, dEyeR)))
+                    // Zone 0 (FACS AU1/AU2): Forehead horizontal expression creases (y: 0.14..0.26)
+                    let dFore  = hypot((xn - 0.50) / 0.26, (yn - 0.20) / 0.065)
+                    // Zone 1 (FACS AU4): Eyebrows & glabella furrow (y: 0.24..0.35)
+                    let dBrowL = hypot((xn - 0.34) / 0.145, (yn - 0.30) / 0.065)
+                    let dBrowR = hypot((xn - 0.66) / 0.145, (yn - 0.30) / 0.065)
+                    let dGlab  = hypot((xn - 0.50) / 0.085, (yn - 0.31) / 0.055)
+                    // Zone 2 (FACS AU5/AU6/AU7): Eyelid creases, eye corners & Duchenne crow's-feet (y: 0.35..0.47)
+                    let dEyeL  = hypot((xn - 0.335) / 0.145, (yn - 0.405) / 0.068)
+                    let dEyeR  = hypot((xn - 0.665) / 0.145, (yn - 0.405) / 0.068)
+                    // Zone 3 (FACS AU9): Nose bridge & alar wing wrinkles (y: 0.46..0.60)
+                    let dNose  = hypot((xn - 0.50) / 0.11, (yn - 0.53) / 0.075)
+                    let minU = min(min(dFore, dNose), min(min(dBrowL, dBrowR), min(dGlab, min(dEyeL, dEyeR))))
                     if minU < 1.0 {
                         let t = 1.0 - minU * minU
-                        zoneW = max(zoneW, t * t * 0.95)
+                        let cap: Float = (dFore < 1.0 && dFore == minU) ? 0.78 : 0.95
+                        zoneW = max(zoneW, t * t * cap)
                     }
                 }
                 if lowerFace {
-                    // Zone 3: Nasolabial smile folds & cheek dimples (y: 0.52..0.72)
-                    let dNasoL = hypot((xn - 0.33) / 0.11, (yn - 0.62) / 0.11)
-                    let dNasoR = hypot((xn - 0.67) / 0.11, (yn - 0.62) / 0.11)
-                    // Zone 4: Lip contour, mouth corners & chin crease (y: 0.67..0.88)
-                    let dLip   = hypot((xn - 0.50) / 0.23, (yn - 0.76) / 0.115)
-                    let minL = min(min(dNasoL, dNasoR), dLip)
+                    // Zone 4 (FACS AU10/AU18/AU23): Philtrum groove (nhân trung, x: 0.41..0.59, y: 0.59..0.70)
+                    let dPhil  = hypot((xn - 0.50) / 0.095, (yn - 0.645) / 0.060)
+                    // Zone 5 (FACS AU12/AU14): Nasolabial smile folds & cheek dimples (y: 0.52..0.74)
+                    let dNasoL = hypot((xn - 0.33) / 0.115, (yn - 0.625) / 0.115)
+                    let dNasoR = hypot((xn - 0.67) / 0.115, (yn - 0.625) / 0.115)
+                    // Zone 6 (FACS AU15/AU17/AU25): Lip contours, mouth corners & chin dimple (y: 0.66..0.90)
+                    let dLip   = hypot((xn - 0.50) / 0.245, (yn - 0.765) / 0.125)
+                    let minL = min(min(dPhil, dLip), min(dNasoL, dNasoR))
                     if minL < 1.0 {
                         let t = 1.0 - minL * minL
                         zoneW = max(zoneW, t * t * 1.0)

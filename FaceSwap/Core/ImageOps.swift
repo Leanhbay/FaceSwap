@@ -515,37 +515,51 @@ enum ImageOps {
             }
         }
 
-        // Full-angle protruding tongue + teeth detector (x: 0.24..0.76, y: 0.60..0.94)
+        // v10.1 Dual-Ellipse Full-Range Tongue (protruding downward + upper-lip & sideways lip-licking) + Teeth detector
         let invS = 1.0 / Float(size)
         let yStart = Int(Float(size) * 0.60)
-        let yEnd = min(size, Int(Float(size) * 0.94))
-        let xStart = Int(Float(size) * 0.24)
-        let xEnd = min(size, Int(Float(size) * 0.76))
+        let yEnd = min(size, Int(Float(size) * 0.95))
+        let xStart = Int(Float(size) * 0.22)
+        let xEnd = min(size, Int(Float(size) * 0.78))
 
         for y in yStart..<yEnd {
             let yn = Float(y) * invS
-            let dyT = (yn - 0.805) / 0.135
-            let dyM = (yn - 0.745) / 0.105
+            let dyT  = (yn - 0.805) / 0.142  // Ellipse 1: Lower lip & protruding tongue (y: 0.663..0.947)
+            let dyUL = (yn - 0.715) / 0.090  // Ellipse 2: Upper-lip & sideways lip-licking (y: 0.625..0.805)
+            let dyM  = (yn - 0.745) / 0.108  // Teeth / inner mouth ellipse
             let row = y * size
             for x in xStart..<xEnd {
                 let xn = Float(x) * invS
-                let dxT = (xn - 0.50) / 0.240
-                let dxM = (xn - 0.50) / 0.210
+                let dxT  = (xn - 0.50) / 0.245
+                let dxUL = (xn - 0.50) / 0.238
+                let dxM  = (xn - 0.50) / 0.215
                 let i = row + x
                 let r = orig[i], g = orig[plane + i], b = orig[2 * plane + i]
                 let gr = gen[i], gg = gen[plane + i], gb = gen[2 * plane + i]
                 let luma = 0.299 * r + 0.587 * g + 0.114 * b
 
-                // Continuous pink/coral tongue score (soft ramp, NO hard binary cutoff!)
-                let r2T = dxT * dxT + dyT * dyT
-                if r2T < 1.0 {
+                let r2T  = dxT * dxT + dyT * dyT
+                let r2UL = dxUL * dxUL + dyUL * dyUL
+
+                // Continuous pink/coral/wet-gloss tongue score across BOTH protruding AND upper-lip licking zones!
+                if r2T < 1.0 || r2UL < 1.0 {
                     let redDomG = min(1.0, max(0.0, ((r / max(g, 0.02)) - 1.10) / 0.22))
                     let redDomB = min(1.0, max(0.0, ((r / max(b, 0.02)) - 1.08) / 0.22))
-                    let lumaOk = min(1.0, max(0.0, (luma - 0.14) / 0.14)) * min(1.0, max(0.0, (0.86 - luma) / 0.14))
+                    let lumaOk = min(1.0, max(0.0, (luma - 0.14) / 0.14)) * min(1.0, max(0.0, (0.90 - luma) / 0.14))
                     let diffRG = abs(r - gr) + abs(g - gg) + abs(b - gb)
-                    let diffW = min(1.0, max(0.0, (diffRG - 0.06) / 0.18))
-                    let tongueScore = redDomG * redDomB * lumaOk * (0.45 + 0.55 * diffW) * pow(1.0 - r2T, 1.1)
-                    if tongueScore > rawMask[i] { rawMask[i] = tongueScore }
+                    let diffW = min(1.0, max(0.0, (diffRG - 0.055) / 0.17))
+
+                    if r2T < 1.0 {
+                        let tongueScore = redDomG * redDomB * lumaOk * (0.45 + 0.55 * diffW) * pow(1.0 - r2T, 1.1)
+                        if tongueScore > rawMask[i] { rawMask[i] = tongueScore }
+                    }
+                    if r2UL < 1.0 {
+                        // Upper-lip & corner licking: requires clear divergence from swapped lip (diffW) or wet specular gloss
+                        let lickDiff = min(1.0, max(0.0, (diffRG - 0.075) / 0.16))
+                        let wetBoost: Float = (luma > 0.62 && r > g * 1.08) ? 0.30 : 0.0
+                        let lickScore = redDomG * redDomB * lumaOk * min(1.0, lickDiff + wetBoost) * pow(1.0 - r2UL, 1.15)
+                        if lickScore > rawMask[i] { rawMask[i] = lickScore }
+                    }
                 }
 
                 // Continuous bright teeth score
