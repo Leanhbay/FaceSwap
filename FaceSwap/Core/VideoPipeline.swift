@@ -83,12 +83,12 @@ struct SwapOptions {
     var frameEnhancer: Bool = false      // FaceFusion tiled full-frame SR (SPAN x4 / Real-ESRGAN x2)
     var frameEnhancerBlend: Float = 0.80 // FaceFusion default 80%
     var maskBlur: Float = 0.35           // FaceFusion face_mask_blur (0.0 .. 0.65)
-    var sharpenStrength: Float = 0.32
+    var sharpenStrength: Float = 0.44
     var enhancerBlend: Float = 0.72      // GPEN-BFR-256 eye/teeth/skin detail blend
     var skinSmoothing: Float = 0.0       // 0..1
     var faceBrightness: Float = 0.0      // -0.5..+0.5
     var faceWarmth: Float = 0.0          // -0.5..+0.5
-    var blendStrength: Double = 0.98
+    var blendStrength: Double = 1.00
     var maxDimension: CGFloat = 1920
     var trimStartSeconds: Double = 0.0
     var trimEndSeconds: Double = 0.0
@@ -250,22 +250,31 @@ final class TargetTracker {
                         appCost = max(0.0, min(1.0, 1.0 - simMax))
                     }
 
+                    // v10.6 Background-Face Anti-Hijack Guard:
+                    // When we have a known foreground box, NEVER jump onto a tiny/distant background face with low Re-ID!
+                    let isTinyBackgroundMismatch: Bool = {
+                        guard let known = priorBox else { return false }
+                        let sr = min(f.box.width, known.width) / max(1.0, max(f.box.width, known.width))
+                        let dist = hypot(f.center.x - known.midX, f.center.y - known.midY)
+                        let farAndTiny = (sr < 0.32 || dist > max(known.width, known.height) * 2.8)
+                        return farAndTiny && (simMax >= 0 && simMax < 0.24)
+                    }()
+
                     if !isMultiPerson {
-                        // v10.0 Unbreakable Single-Target Lock: 1 target & 1 face in frame ALWAYS locks (never lost on long videos!)
                         if hasSpatialGate {
                             costMatrix[t][d] = simMax >= 0 ? (0.65 * motionCost + 0.35 * appCost) : (motionCost * 0.80)
-                        } else if simMax >= -0.10 || !hasSeed {
+                        } else if !isTinyBackgroundMismatch && (simMax >= -0.10 || !hasSeed) {
                             costMatrix[t][d] = min(0.85, 0.15 + 0.65 * appCost)
                         }
                     } else if boxes.count == 1 {
-                        // v10.5: User selected 1 target while extra background faces exist -> ALWAYS lock best spatial+ReID match!
-                        if hasSpatialGate {
-                            costMatrix[t][d] = simMax >= 0 ? (0.55 * motionCost + 0.45 * appCost) : (motionCost * 0.85)
-                        } else if simMax >= 0.04 {
+                        // v10.6: User selected 1 target while extra background faces exist -> prefer size/spatial consistency + ReID,
+                        // and NEVER hijack onto a tiny background face!
+                        if isTinyBackgroundMismatch {
+                            // Leave invalidCost so tracker coasts main subject instead of jumping to background person!
+                        } else if hasSpatialGate {
+                            costMatrix[t][d] = simMax >= 0 ? (0.52 * motionCost + 0.48 * appCost) : (motionCost * 0.85)
+                        } else if simMax >= 0.06 {
                             costMatrix[t][d] = min(0.92, 0.20 + 0.75 * appCost)
-                        } else {
-                            // Weak fallback by size/position so 1-target videos NEVER permanently vanish
-                            costMatrix[t][d] = 0.93
                         }
                     } else {
                         // Multi-target: NEVER reject spatial lock (iou > 0.18) on profile/expression dips; allow 0.08 re-acquire!
@@ -829,6 +838,11 @@ final class VideoPipeline {
                                             frameNormX: Float(m.face.center.x / CGFloat(max(1, outW))),
                                             frameNormY: Float(m.face.center.y / CGFloat(max(1, outH)))
                                         )
+                                        CinemaVFXEngine.applyFinalSkinPoreAndCrispFinish(
+                                            orig: orig512, gen: &face, mask: mask, size: 512,
+                                            poreStrength: max(0.18, options.textureTransfer * 0.75),
+                                            crispAmount: 0.22
+                                        )
                                         if options.laplacianBlend {
                                             ImageOps.laplacianPasteBack(frame: ptr, width: outW, height: outH, bpr: bpr,
                                                                         faceToFrame: to512.inverse(), face: face, size: 512,
@@ -1039,6 +1053,12 @@ final class VideoPipeline {
                                             orig: activeOrig, gen: &face, mask: activeMask, size: outSize,
                                             frameNormX: Float(m.face.center.x / CGFloat(max(1, outW))),
                                             frameNormY: Float(m.face.center.y / CGFloat(max(1, outH)))
+                                        )
+                                        // v10.6 Final-Stage Skin-Pore & Crisp Finish right before Laplacian PasteBack!
+                                        CinemaVFXEngine.applyFinalSkinPoreAndCrispFinish(
+                                            orig: activeOrig, gen: &face, mask: activeMask, size: outSize,
+                                            poreStrength: max(0.18, options.textureTransfer * 0.75),
+                                            crispAmount: 0.24
                                         )
                                         // v10.5 Core Face Solidity Lock: keeps inner eyes/nose/cheeks/lips 100% solid (glued tight!)
                                         // while still honoring strong foreground occlusions (hands/glasses/hair where mask < 0.32)!

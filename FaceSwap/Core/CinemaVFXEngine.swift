@@ -846,7 +846,7 @@ enum CinemaVFXEngine {
             let row = yIdx * size
             for xIdx in 0..<size {
                 let i = row + xIdx
-                var w = mask[i] * 0.45
+                var w = mask[i] * 0.22
                 if w <= 0.01 { continue }
                 let xn = Float(xIdx) * invS
                 let dLE = hypot((xn - 0.34) / 0.085, (yn - 0.40) / 0.048)
@@ -867,8 +867,8 @@ enum CinemaVFXEngine {
         let caMag = hypot(rxOff, ryOff)
         guard caMag > 0.14 else { return }
 
-        let shiftR_x = min(max(rxOff * 0.65, -0.75), 0.75)
-        let shiftR_y = min(max(ryOff * 0.65, -0.75), 0.75)
+        let shiftR_x = min(max(rxOff * 0.30, -0.40), 0.40)
+        let shiftR_y = min(max(ryOff * 0.30, -0.40), 0.40)
         let shiftB_x = -shiftR_x
         let shiftB_y = -shiftR_y
 
@@ -937,6 +937,60 @@ enum CinemaVFXEngine {
                 let off = c * plane + i
                 let v = gm + (gen[off] - gm) * gain
                 gen[off] = min(max(v, 0.0), 1.0)
+            }
+        }
+    }
+
+    // MARK: - [v10.6] Final-Stage Skin-Pore Transfer & Adaptive Crisp Finish (Eliminates Soft/Floaty Swap!)
+
+    /// Runs AFTER temporal & optical passes (right before Laplacian PasteBack) to lock real skin micro-pores
+    /// from `orig` onto `gen` (excluding eyes & inner mouth) and apply adaptive sharpening matched to `orig`!
+    static func applyFinalSkinPoreAndCrispFinish(orig: [Float],
+                                                 gen: inout [Float],
+                                                 mask: [Float],
+                                                 size: Int,
+                                                 poreStrength: Float = 0.26,
+                                                 crispAmount: Float = 0.24) {
+        let plane = size * size
+        guard orig.count == plane * 3, gen.count == plane * 3, mask.count == plane else { return }
+
+        // 1. Adaptive crisp finish on gen (recovers micro-sharpness lost during temporal EMA & chroma passes)
+        if crispAmount > 0.01 {
+            ImageOps.sharpenFace(&gen, size: size, amount: crispAmount)
+        }
+        guard poreStrength > 0.01 else { return }
+
+        // 2. High-frequency skin pore & natural grain transfer from orig (radius 2 local luminance detail)
+        var oLuma = [Float](repeating: 0, count: plane)
+        var gLuma = [Float](repeating: 0, count: plane)
+        for i in 0..<plane {
+            oLuma[i] = 0.299 * orig[i] + 0.587 * orig[plane + i] + 0.114 * orig[2 * plane + i]
+            gLuma[i] = 0.299 * gen[i]  + 0.587 * gen[plane + i]  + 0.114 * gen[2 * plane + i]
+        }
+        let oLow = FaceFusionMasker.boxBlurMask(oLuma, size: size, radius: 2)
+        let gLow = FaceFusionMasker.boxBlurMask(gLuma, size: size, radius: 2)
+
+        let invS = 1.0 / Float(size)
+        for y in 2..<(size - 2) {
+            let yn = Float(y) * invS
+            let row = y * size
+            for x in 2..<(size - 2) {
+                let i = row + x
+                let m = mask[i]
+                if m < 0.12 { continue }
+                let xn = Float(x) * invS
+                // Exclude eyes, eyebrows & inner mouth so pores ONLY enrich skin (cheeks, forehead, chin, nose)!
+                if hypot((xn - 0.34) / 0.10, (yn - 0.39) / 0.065) < 1.0 { continue }
+                if hypot((xn - 0.66) / 0.10, (yn - 0.39) / 0.065) < 1.0 { continue }
+                if hypot((xn - 0.50) / 0.18, (yn - 0.76) / 0.085) < 1.0 { continue }
+
+                let oHF = oLuma[i] - oLow[i]
+                let gHF = gLuma[i] - gLow[i]
+                // Gentle clamped micro-pore delta (never creates harsh halo or double features!)
+                let delta = min(max((oHF - gHF * 0.45) * poreStrength * m, -0.055), 0.055)
+                gen[i]             = min(max(gen[i]             + delta, 0), 1)
+                gen[plane + i]     = min(max(gen[plane + i]     + delta, 0), 1)
+                gen[2 * plane + i] = min(max(gen[2 * plane + i] + delta, 0), 1)
             }
         }
     }

@@ -142,39 +142,55 @@ final class FaceDetector {
         let scale = min(1.0, maxSide / CGFloat(max(width, height)))
         let sw = max(32, Int((CGFloat(width) * scale).rounded()))
         let sh = max(32, Int((CGFloat(height) * scale).rounded()))
-        let padX = max(24, Int((CGFloat(sw) * 0.25).rounded()))
-        let padY = max(24, Int((CGFloat(sh) * 0.25).rounded()))
+        // v10.6: 40% edge-extended padding (clampedToExtent avoids harsh artificial black step edges!)
+        let padX = max(36, Int((CGFloat(sw) * 0.40).rounded()))
+        let padY = max(36, Int((CGFloat(sh) * 0.40).rounded()))
         let pw = sw + padX * 2
         let ph = sh + padY * 2
 
-        let fullCI = CIImage(cvPixelBuffer: pixelBuffer)
+        let scaledCI = CIImage(cvPixelBuffer: pixelBuffer)
             .transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        let extended = scaledCI.clampedToExtent()
             .transformed(by: CGAffineTransform(translationX: CGFloat(padX), y: CGFloat(padY)))
-        let bg = CIImage(color: .black).cropped(to: CGRect(x: 0, y: 0, width: pw, height: ph))
-        let composited = fullCI.composited(over: bg)
+            .cropped(to: CGRect(x: 0, y: 0, width: pw, height: ph))
         let activeCtx = BackgroundRenderManager.shared.isInBackground ? cpuROIContext : roiContext
-        guard let cg = activeCtx.createCGImage(composited, from: CGRect(x: 0, y: 0, width: pw, height: ph)) else {
+        guard let cg = activeCtx.createCGImage(extended, from: CGRect(x: 0, y: 0, width: pw, height: ph)) else {
             return []
         }
 
-        let req = VNDetectFaceLandmarksRequest()
-        req.revision = VNDetectFaceLandmarksRequestRevision3
+        let lmReq = VNDetectFaceLandmarksRequest()
+        lmReq.revision = VNDetectFaceLandmarksRequestRevision3
         let handler = VNImageRequestHandler(cgImage: cg, orientation: .up, options: [:])
-        guard (try? handler.perform([req])) != nil else { return [] }
+        try? handler.perform([lmReq])
+        var found = Self.parse(lmReq.results, width: pw, height: ph)
 
-        let found = Self.parse(req.results, width: pw, height: ph)
+        // If landmarks failed on extreme close-up/blur, fall back to VNDetectFaceRectanglesRequest + geometric 5-pt synthesis!
+        if found.isEmpty {
+            let rReq = VNDetectFaceRectanglesRequest()
+            rReq.revision = VNDetectFaceRectanglesRequestRevision3
+            let rHandler = VNImageRequestHandler(cgImage: cg, orientation: .up, options: [:])
+            if (try? rHandler.perform([rReq])) != nil, let rects = rReq.results {
+                for obs in rects {
+                    if let geo = Self.syntheticFaceFromBox(obs, width: pw, height: ph) {
+                        found.append(geo)
+                    }
+                }
+            }
+        }
+
         let invScale = 1.0 / scale
+        // v10.6: NEVER clamp landmark coordinates to [0, width-1] so partially edge-cropped faces keep exact 3D alignment!
         let mapPt: (CGPoint) -> CGPoint = { p in
             CGPoint(
-                x: min(max((p.x - CGFloat(padX)) * invScale, 0), CGFloat(width - 1)),
-                y: min(max((p.y - CGFloat(padY)) * invScale, 0), CGFloat(height - 1))
+                x: (p.x - CGFloat(padX)) * invScale,
+                y: (p.y - CGFloat(padY)) * invScale
             )
         }
         return found.map { f in
-            let bx = max(0, (f.box.origin.x - CGFloat(padX)) * invScale)
-            let by = max(0, (f.box.origin.y - CGFloat(padY)) * invScale)
-            let bw = min(CGFloat(width) - bx, f.box.width * invScale)
-            let bh = min(CGFloat(height) - by, f.box.height * invScale)
+            let bx = (f.box.origin.x - CGFloat(padX)) * invScale
+            let by = (f.box.origin.y - CGFloat(padY)) * invScale
+            let bw = f.box.width * invScale
+            let bh = f.box.height * invScale
             return DetectedFace(
                 box: CGRect(x: bx, y: by, width: max(8, bw), height: max(8, bh)),
                 points: f.points.map(mapPt),
