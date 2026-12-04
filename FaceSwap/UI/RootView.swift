@@ -641,8 +641,10 @@ struct RootView: View {
     // MARK: - Tab 3: Chỉnh (Minimalist Liquid Glass Chips)
 
     private var tuningCard: some View {
-        glassSection(title: "AI & Metal GPU", badge: vm.hasEnhancer ? "512px" : "256px", badgeColor: .cyan) {
-            VStack(spacing: 12) {
+        glassSection(title: "LiveFaceCam AI",
+                     badge: vm.hasHyperSwap ? "HyperSwap 256" : "InSwapper 128",
+                     badgeColor: .cyan) {
+            VStack(spacing: 11) {
                 HStack(spacing: 12) {
                     VStack(alignment: .leading, spacing: 2) {
                         HStack {
@@ -654,7 +656,7 @@ struct RootView: View {
                     }
                     VStack(alignment: .leading, spacing: 2) {
                         HStack {
-                            Text("Độ nét").font(.caption2).foregroundStyle(.white.opacity(0.75))
+                            Text(vm.hasEnhancer ? "GPEN 256" : "Độ nét").font(.caption2).foregroundStyle(.white.opacity(0.75))
                             Spacer()
                             Text("\(Int((vm.hasEnhancer ? vm.options.enhancerBlend : vm.options.sharpenStrength) * 100))%").font(.caption2.monospacedDigit().bold())
                         }
@@ -666,44 +668,33 @@ struct RootView: View {
                     }
                 }
 
-                // Safe Face Proportion Adjuster (Width/Length +-10%, zero background distortion)
+                // LiveFaceCam Face Editing Sliders (Skin Smooth · Brightness · Warmth)
                 VStack(spacing: 6) {
-                    HStack {
-                        Text("Tỷ lệ mặt").font(.system(size: 11, weight: .semibold)).foregroundStyle(.white.opacity(0.8))
-                        Spacer()
-                        if abs(vm.options.faceWidthScale - 1.0) > 0.005 || abs(vm.options.faceHeightScale - 1.0) > 0.005 {
-                            Button {
-                                vm.options.faceWidthScale = 1.0
-                                vm.options.faceHeightScale = 1.0
-                            } label: {
-                                Text("Mặc định")
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .foregroundStyle(.cyan)
-                                    .padding(.horizontal, 8).padding(.vertical, 3)
-                                    .liquidGlassPill(isActive: false)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
                     HStack(spacing: 12) {
                         VStack(alignment: .leading, spacing: 2) {
                             HStack {
-                                Text("Rộng / Hẹp").font(.caption2).foregroundStyle(.white.opacity(0.7))
+                                Text("Mịn da").font(.caption2).foregroundStyle(.white.opacity(0.7))
                                 Spacer()
-                                Text(String(format: "%+.0f%%", (vm.options.faceWidthScale - 1.0) * 100))
-                                    .font(.caption2.monospacedDigit().bold()).foregroundStyle(.cyan)
+                                Text("\(Int(vm.options.skinSmoothing * 100))%").font(.caption2.monospacedDigit()).foregroundStyle(.cyan)
                             }
-                            Slider(value: $vm.options.faceWidthScale, in: 0.90...1.10).tint(.cyan)
+                            Slider(value: $vm.options.skinSmoothing, in: 0.0...1.0).tint(.cyan)
                         }
                         VStack(alignment: .leading, spacing: 2) {
                             HStack {
-                                Text("Dài / Ngắn").font(.caption2).foregroundStyle(.white.opacity(0.7))
+                                Text("Độ sáng").font(.caption2).foregroundStyle(.white.opacity(0.7))
                                 Spacer()
-                                Text(String(format: "%+.0f%%", (vm.options.faceHeightScale - 1.0) * 100))
-                                    .font(.caption2.monospacedDigit().bold()).foregroundStyle(.cyan)
+                                Text(String(format: "%+.0f", vm.options.faceBrightness * 100)).font(.caption2.monospacedDigit()).foregroundStyle(.cyan)
                             }
-                            Slider(value: $vm.options.faceHeightScale, in: 0.90...1.10).tint(.cyan)
+                            Slider(value: $vm.options.faceBrightness, in: -0.4...0.4).tint(.cyan)
                         }
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack {
+                            Text("Độ ấm da").font(.caption2).foregroundStyle(.white.opacity(0.7))
+                            Spacer()
+                            Text(String(format: "%+.0f", vm.options.faceWarmth * 100)).font(.caption2.monospacedDigit()).foregroundStyle(.cyan)
+                        }
+                        Slider(value: $vm.options.faceWarmth, in: -0.4...0.4).tint(.cyan)
                     }
                 }
                 .padding(10)
@@ -713,12 +704,8 @@ struct RootView: View {
                 let cols = [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)]
                 LazyVGrid(columns: cols, spacing: 8) {
                     glassToggle("Màu da", icon: .color, isOn: $vm.options.colorMatch)
-                    glassToggle("Vật cản", icon: .shield, isOn: $vm.options.occlusionShield)
-                    glassToggle("Rãnh cười", icon: .smile, isOn: $vm.options.expressionRelief)
-                    glassToggle("3D VFX", icon: .spark, isOn: $vm.options.vfxRealism)
-                    glassToggle("Tự tỷ lệ", icon: .tune, isOn: $vm.options.autoProportionMatch)
-                    glassToggle("Siêu giống", icon: .faces, isOn: $vm.options.highIdentityBoost)
-                    glassToggle("Giữ tóc", icon: .hair, isOn: $vm.options.hairProtection)
+                    glassToggle("Nét 2x (512)", icon: .spark, isOn: $vm.options.detailBoost2x)
+                    glassToggle("Chống rung", icon: .shield, isOn: $vm.options.temporalSmooth)
                     glassToggle("Chạy nền", icon: .background, isOn: $vm.backgroundEnabled)
                 }
 
