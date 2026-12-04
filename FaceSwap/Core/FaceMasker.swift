@@ -212,7 +212,9 @@ final class FaceFusionMasker {
         if (sumM / Float(plane)) < 0.20 { return nil }
         // Erode occluded areas (hands/glasses/mic/hair) by 2px before feathering so swapped pixels
         // NEVER bleed noisy edges onto foreground accessories!
-        let eroded = Self.erodeMask(mask256, size: 256, radius: 2)
+        // v10.8 Morphological Closing seals expression micro-holes inside XSeg before gentle boundary erosion
+        let closed256 = Self.closeMask(mask256, size: 256, radius: 2)
+        let eroded = Self.erodeMask(closed256, size: 256, radius: 2)
         let blurred = Self.boxBlurMask(eroded, size: 256, radius: 4)
         var sharp = [Float](repeating: 0, count: plane)
         for i in 0..<plane {
@@ -286,7 +288,8 @@ final class FaceFusionMasker {
 
         let resized = (outW == size && outH == size) ? rawMask : Self.resizeMask(rawMask, fromSize: outW, toSize: size)
         // Preserve full eyebrow coverage (y: 0.20..0.38) without erosion so old eyebrows NEVER bleed through beside hair!
-        let eroded = Self.erodeMask(resized, size: size, radius: max(1, size / 160))
+        let closed = Self.closeMask(resized, size: size, radius: max(2, size / 128))
+        let eroded = Self.erodeMask(closed, size: size, radius: max(1, size / 160))
         var protected = eroded
         let browY0 = Int(Float(size) * 0.20), browY1 = min(size, Int(Float(size) * 0.38))
         for y in browY0..<browY1 {
@@ -294,7 +297,7 @@ final class FaceFusionMasker {
             for x in 0..<size {
                 let i = row + x
                 // Inside eyebrow band, keep continuous soft alpha without inward erosion
-                protected[i] = resized[i]
+                protected[i] = closed[i]
             }
         }
         let blurred = Self.boxBlurMask(protected, size: size, radius: max(2, size / 85))
@@ -400,6 +403,45 @@ final class FaceFusionMasker {
             }
         }
         return out
+    }
+
+    /// Morphological maximum filter (dilation) used with `erodeMask` to form Morphological Closing (PMC4258337).
+    static func dilateMask(_ src: [Float], size: Int, radius: Int) -> [Float] {
+        guard radius > 0 else { return src }
+        var tmp = src
+        var out = src
+        for y in 0..<size {
+            let row = y * size
+            for x in 0..<size {
+                var m: Float = 0.0
+                for dx in -radius...radius {
+                    let nx = min(max(x + dx, 0), size - 1)
+                    let v = src[row + nx]
+                    if v > m { m = v }
+                }
+                tmp[row + x] = m
+            }
+        }
+        for x in 0..<size {
+            for y in 0..<size {
+                var m: Float = 0.0
+                for dy in -radius...radius {
+                    let ny = min(max(y + dy, 0), size - 1)
+                    let v = tmp[ny * size + x]
+                    if v > m { m = v }
+                }
+                out[y * size + x] = m
+            }
+        }
+        return out
+    }
+
+    /// v10.8 Morphological Closing (Dilate -> Erode): seals micro-pinholes & expression crease tears inside
+    /// facial segmentation masks while preserving macro-occlusions (hands, glasses frames, bangs)!
+    static func closeMask(_ src: [Float], size: Int, radius: Int) -> [Float] {
+        guard radius > 0 else { return src }
+        let d = dilateMask(src, size: size, radius: radius)
+        return erodeMask(d, size: size, radius: radius)
     }
 
     /// Morphological minimum filter (erosion) that pulls the swap mask 1-2px away from

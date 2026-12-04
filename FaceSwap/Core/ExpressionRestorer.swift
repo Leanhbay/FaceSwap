@@ -488,11 +488,16 @@ final class ExpressionRestorer {
             swapLuma[i] = 0.299 * swapped[i] + 0.587 * swapped[plane + i] + 0.114 * swapped[2 * plane + i]
         }
 
-        // v9.3: 4-Zone Anatomical Micro-Expression Transfer (brows/forehead, eyelids/crow's-feet,
-        // nasolabial smile folds, lip contours & chin dimple) using multi-scale 5x5 local luminance detail
-        let rad = max(2, size / 72)
-        let origBg = FaceFusionMasker.boxBlurMask(origLuma, size: size, radius: rad)
-        let swapBg = FaceFusionMasker.boxBlurMask(swapLuma, size: size, radius: rad)
+        // v10.8 Dual-Scale Continuous Omnidirectional FACS Expression Field:
+        // Fine scale (radFine) captures crisp micro-creases (eyelids, crow's-feet, philtrum, lip lines);
+        // Mid scale (radMid) captures compound expression topology (puffed cheeks AU34, dimples AU14,
+        // asymmetric smirks AU12, jaw clench AU31, forehead waves AU1/2) continuously across the ENTIRE face!
+        let radFine = max(2, size / 85)
+        let radMid  = max(4, size / 42)
+        let origFineBg = FaceFusionMasker.boxBlurMask(origLuma, size: size, radius: radFine)
+        let swapFineBg = FaceFusionMasker.boxBlurMask(swapLuma, size: size, radius: radFine)
+        let origMidBg  = FaceFusionMasker.boxBlurMask(origLuma, size: size, radius: radMid)
+        let swapMidBg  = FaceFusionMasker.boxBlurMask(swapLuma, size: size, radius: radMid)
 
         var out = swapped
         let invS = 1.0 / Float(size)
@@ -501,39 +506,41 @@ final class ExpressionRestorer {
             let row = y * size
             for x in 2..<(size - 2) {
                 let xn = Float(x) * invS
-                if xn < 0.16 || xn > 0.84 { continue }
+                if xn < 0.13 || xn > 0.87 || yn < 0.12 || yn > 0.92 { continue }
 
-                var zoneW: Float = 0.0
+                // Strict Anti-Double-Eyebrow Exclusion over left/right eyebrow hair arcs
+                let inBrowL = hypot((xn - 0.33) / 0.135, (yn - 0.30) / 0.055) < 1.0
+                let inBrowR = hypot((xn - 0.67) / 0.135, (yn - 0.30) / 0.055) < 1.0
+                if inBrowL || inBrowR { continue }
+
+                // Continuous full-face anatomical envelope (zero dead zones for compound/asymmetric expressions!)
+                let dFace = hypot((xn - 0.50) / 0.37, (yn - 0.52) / 0.40)
+                if dFace >= 1.0 { continue }
+                let faceEnv = pow(1.0 - dFace * dFace, 1.15)
+                var baseW: Float = 0.0
+                if upperFace && yn <= 0.56 { baseW = max(baseW, faceEnv * 0.42) }
+                if lowerFace && yn >= 0.46 { baseW = max(baseW, faceEnv * 0.48) }
+
+                // High-priority FACS anatomical focal boosters
+                var zoneW = baseW
                 if upperFace {
-                    // Zone 0 (FACS AU1/AU2): Forehead horizontal expression creases (y: 0.13..0.24)
-                    let dFore  = hypot((xn - 0.50) / 0.26, (yn - 0.185) / 0.055)
-                    // Zone 1 (FACS AU4): Glabella furrow ONLY between brows (NEVER stamp old eyebrow arcs on top of swapped brows!)
-                    let dGlab  = hypot((xn - 0.50) / 0.065, (yn - 0.31) / 0.050)
-                    // Zone 2 (FACS AU5/AU6/AU7): Eyelid creases, eye corners & Duchenne crow's-feet (y: 0.36..0.47)
-                    let dEyeL  = hypot((xn - 0.335) / 0.140, (yn - 0.41) / 0.058)
-                    let dEyeR  = hypot((xn - 0.665) / 0.140, (yn - 0.41) / 0.058)
-                    // Zone 3 (FACS AU9): Nose bridge & alar wing wrinkles (y: 0.46..0.60)
-                    let dNose  = hypot((xn - 0.50) / 0.11, (yn - 0.53) / 0.075)
-                    // v10.4 Anti-Double-Eyebrow Exclusion: suppress origHF inside left/right eyebrow hair arcs!
-                    let inBrowL = hypot((xn - 0.33) / 0.135, (yn - 0.30) / 0.055) < 1.0
-                    let inBrowR = hypot((xn - 0.67) / 0.135, (yn - 0.30) / 0.055) < 1.0
-                    if !inBrowL && !inBrowR {
-                        let minU = min(min(dFore, dNose), min(dGlab, min(dEyeL, dEyeR)))
-                        if minU < 1.0 {
-                            let t = 1.0 - minU * minU
-                            let cap: Float = (dFore < 1.0 && dFore == minU) ? 0.72 : 0.92
-                            zoneW = max(zoneW, t * t * cap)
-                        }
+                    let dFore = hypot((xn - 0.50) / 0.27, (yn - 0.185) / 0.060)
+                    let dGlab = hypot((xn - 0.50) / 0.068, (yn - 0.31) / 0.052)
+                    let dEyeL = hypot((xn - 0.335) / 0.145, (yn - 0.41) / 0.062)
+                    let dEyeR = hypot((xn - 0.665) / 0.145, (yn - 0.41) / 0.062)
+                    let dNose = hypot((xn - 0.50) / 0.115, (yn - 0.53) / 0.078)
+                    let minU = min(min(dFore, dNose), min(dGlab, min(dEyeL, dEyeR)))
+                    if minU < 1.0 {
+                        let t = 1.0 - minU * minU
+                        let cap: Float = (dFore < 1.0 && dFore == minU) ? 0.76 : 0.94
+                        zoneW = max(zoneW, t * t * cap)
                     }
                 }
                 if lowerFace {
-                    // Zone 4 (FACS AU10/AU18/AU23): Philtrum groove (nhân trung, x: 0.41..0.59, y: 0.59..0.70)
-                    let dPhil  = hypot((xn - 0.50) / 0.095, (yn - 0.645) / 0.060)
-                    // Zone 5 (FACS AU12/AU14): Nasolabial smile folds & cheek dimples (y: 0.52..0.74)
-                    let dNasoL = hypot((xn - 0.33) / 0.115, (yn - 0.625) / 0.115)
-                    let dNasoR = hypot((xn - 0.67) / 0.115, (yn - 0.625) / 0.115)
-                    // Zone 6 (FACS AU15/AU17/AU25): Lip contours, mouth corners & chin dimple (y: 0.66..0.90)
-                    let dLip   = hypot((xn - 0.50) / 0.245, (yn - 0.765) / 0.125)
+                    let dPhil  = hypot((xn - 0.50) / 0.10, (yn - 0.645) / 0.065)
+                    let dNasoL = hypot((xn - 0.32) / 0.13, (yn - 0.625) / 0.125)
+                    let dNasoR = hypot((xn - 0.68) / 0.13, (yn - 0.625) / 0.125)
+                    let dLip   = hypot((xn - 0.50) / 0.255, (yn - 0.765) / 0.130)
                     let minL = min(min(dPhil, dLip), min(dNasoL, dNasoR))
                     if minL < 1.0 {
                         let t = 1.0 - minL * minL
@@ -545,10 +552,10 @@ final class ExpressionRestorer {
                 if w <= 0.004 { continue }
 
                 let idx = row + x
-                let origHF = origLuma[idx] - origBg[idx]
-                let swapHF = swapLuma[idx] - swapBg[idx]
-                // Clamp micro-expression delta so lighting extremes never create halo/noise
-                let delta = min(max((origHF - swapHF) * w, -0.16), 0.16)
+                let fineDelta = (origLuma[idx] - origFineBg[idx]) - (swapLuma[idx] - swapFineBg[idx])
+                let midDelta  = (origFineBg[idx] - origMidBg[idx]) - (swapFineBg[idx] - swapMidBg[idx])
+                // Fuse 68% fine micro-creases + 32% medium muscle topology (cheeks/jaw/dimples)
+                let delta = min(max((fineDelta * 0.68 + midDelta * 0.32) * w, -0.17), 0.17)
 
                 out[idx]             = max(0, min(1, out[idx]             + delta))
                 out[plane + idx]     = max(0, min(1, out[plane + idx]     + delta))

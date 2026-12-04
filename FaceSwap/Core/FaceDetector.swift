@@ -105,7 +105,10 @@ final class FaceDetector {
         // v10.5 Close-Up & Edge-Cropped Rescue: When full-frame misses a target (e.g., face fills >70% of frame
         // or forehead/chin touches screen border), pad 25% margin around a 480px downscaled frame so Vision ALWAYS locks!
         if faces.count < max(1, expectedCount) {
-            let paddedFound = detectInPaddedFrame(pixelBuffer: pixelBuffer, width: w, height: h)
+            var paddedFound = detectInPaddedFrame(pixelBuffer: pixelBuffer, width: w, height: h, maxSide: 480.0)
+            if paddedFound.isEmpty {
+                paddedFound = detectInPaddedFrame(pixelBuffer: pixelBuffer, width: w, height: h, maxSide: 300.0)
+            }
             for pf in paddedFound {
                 if !faces.contains(where: { Self.iou($0.box, pf.box) > 0.25 }) {
                     faces.append(pf)
@@ -137,8 +140,7 @@ final class FaceDetector {
 
     /// v10.5 Padded-Border Downscaled Rescue: adds 25% black context border around a 480px frame
     /// so Apple Vision reliably detects extreme close-ups and faces partially cropped by screen edges!
-    private func detectInPaddedFrame(pixelBuffer: CVPixelBuffer, width: Int, height: Int) -> [DetectedFace] {
-        let maxSide: CGFloat = 480.0
+    private func detectInPaddedFrame(pixelBuffer: CVPixelBuffer, width: Int, height: Int, maxSide: CGFloat = 480.0) -> [DetectedFace] {
         let scale = min(1.0, maxSide / CGFloat(max(width, height)))
         let sw = max(32, Int((CGFloat(width) * scale).rounded()))
         let sh = max(32, Int((CGFloat(height) * scale).rounded()))
