@@ -38,6 +38,7 @@ GPEN256_URLS = [
     "https://huggingface.co/hacksider/deep-live-cam/resolve/main/GPEN-BFR-256.onnx",
 ]
 SPAN_X4_URLS = ["https://huggingface.co/facefusion/models-3.0.0/resolve/main/span_kendata_x4.onnx"]
+CODEFORMER_URLS = ["https://huggingface.co/facefusion/models-3.0.0/resolve/main/codeformer.onnx"]
 
 LP_FEATURE_URLS = ["https://huggingface.co/facefusion/models-3.0.0/resolve/main/live_portrait_feature_extractor.onnx"]
 LP_MOTION_URLS = ["https://huggingface.co/facefusion/models-3.0.0/resolve/main/live_portrait_motion_extractor.onnx"]
@@ -329,6 +330,10 @@ def main():
         ok512 = try_optional_model(GPEN512_URLS, work / "gpen_bfr_512.onnx", out / "gpen_512.mlpackage", size=512, min_bytes=150_000_000, expect_non_black=True)
         if not ok512:
             try_optional_model(GPEN256_URLS, work / "gpen_bfr_256.onnx", out / "gpen_256.mlpackage", size=256, min_bytes=50_000_000, expect_non_black=True)
+
+    # 6b. CodeFormer Transformer Face Restorer (512x512, controllable fidelity w)
+    if args.with_enhancer:
+        try_optional_model(CODEFORMER_URLS, work / "codeformer.onnx", out / "codeformer.mlpackage", size=512, min_bytes=150_000_000, expect_non_black=True)
 
     # 7. SPAN Kendata x4 Frame Enhancer (1.6 MB)
     try_optional_model(SPAN_X4_URLS, work / "span_kendata_x4.onnx", out / "span_x4.mlpackage", size=128, min_bytes=500_000, expect_non_black=True)
