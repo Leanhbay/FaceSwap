@@ -1115,11 +1115,13 @@ extension CinemaVFXEngine {
                 if m < 0.08 || m > 0.68 { continue }
                 let or = orig[i], og = orig[plane + i], ob = orig[2 * plane + i]
                 let oLuma = 0.299 * or + 0.587 * og + 0.114 * ob
-                // Exclude dark hair/shadows and blown specular highlights so hair never darkens forehead skin!
-                if oLuma < 0.14 || oLuma > 0.94 { continue }
+                // v17.2 Anti-Dark-Ring Guard: strictly exclude dark brown/black hair (oLuma < 0.32), non-skin cool tones, and huge hair-vs-skin jumps!
+                if oLuma < 0.32 || oLuma > 0.94 { continue }
+                if or < ob * 1.01 { continue }
                 let gr = gen[i], gg = gen[plane + i], gb = gen[2 * plane + i]
                 let gLuma = 0.299 * gr + 0.587 * gg + 0.114 * gb
-                if gLuma < 0.12 || gLuma > 0.95 { continue }
+                if gLuma < 0.22 || gLuma > 0.95 { continue }
+                if abs(oLuma - gLuma) > 0.18 { continue }
 
                 let dr = or - gr, dg = og - gg, db = ob - gb
                 let xn = Float(x) * invS
@@ -1146,9 +1148,10 @@ extension CinemaVFXEngine {
         var hasAny = false
         for z in 0..<4 where wSum[z] >= 8.0 {
             let invW = 1.0 / wSum[z]
-            dR[z] = min(max(sumR[z] * invW, -0.14), 0.14)
-            dG[z] = min(max(sumG[z] * invW, -0.14), 0.14)
-            dB[z] = min(max(sumB[z] * invW, -0.14), 0.14)
+            // Tight +-0.065 clamp ensures invisible skin continuity without ever painting a dark halo!
+            dR[z] = min(max(sumR[z] * invW, -0.065), 0.065)
+            dG[z] = min(max(sumG[z] * invW, -0.065), 0.065)
+            dB[z] = min(max(sumB[z] * invW, -0.065), 0.065)
             hasAny = true
         }
 

@@ -123,11 +123,13 @@ final class MetalFaceProcessor {
         let oStd: SIMD3<Float>
         let gMean: SIMD3<Float>
         let gStd: SIMD3<Float>
-        if let st = colorStates[targetIndex], abs(rawOM.x - st.origMean.x) < 18.0 {
-            // v15.5 Anti-Flicker LAB EMA: ultra-steady (0.18) on normal blinks/hair motion, responsive (0.38) on lighting shifts
-            let lumaDiff = abs(rawOM.x - st.origMean.x)
-            let a: Float = lumaDiff < 12.0 ? 0.18 : 0.38
-            oMean = st.origMean * (1 - a) + rawOM * a
+        if let st = colorStates[targetIndex] {
+            // v17.2 Anti-Flash Slew-Rate-Limited LAB EMA: NEVER hard-resets when hair/hands cross the face!
+            // Caps per-frame L-channel shift to +-2.5 L-units so sudden bright flashes are mathematically impossible.
+            let a: Float = 0.16
+            let targetOM = st.origMean * (1 - a) + rawOM * a
+            let clampedOL = st.origMean.x + min(max(targetOM.x - st.origMean.x, -2.5), 2.5)
+            oMean = SIMD3<Float>(clampedOL, targetOM.y, targetOM.z)
             oStd  = st.origStd  * (1 - a) + rawOS * a
             gMean = st.genMean  * (1 - a) + rawGM * a
             gStd  = st.genStd   * (1 - a) + rawGS * a
@@ -235,8 +237,9 @@ final class MetalFaceProcessor {
                 if mask[i] <= 0.55 { continue }
                 let ol = rgbToLab(orig[i], orig[plane + i], orig[2 * plane + i])
                 let gl = rgbToLab(gen[i], gen[plane + i], gen[2 * plane + i])
-                // Filter out dark pupils/brows/mouth cavity and blown white highlights
-                if ol.x < 14.0 || ol.x > 92.0 || gl.x < 14.0 || gl.x > 92.0 { continue }
+                // v17.2 Skin-Only Filter: exclude dark brown/black hair (L* < 32), pupils/brows, and hair-vs-skin mismatches!
+                if ol.x < 32.0 || ol.x > 92.0 || gl.x < 28.0 || gl.x > 92.0 { continue }
+                if abs(ol.x - gl.x) > 26.0 { continue }
                 oSum += ol; oSq += ol * ol
                 gSum += gl; gSq += gl * gl
                 n += 1
@@ -293,7 +296,8 @@ final class MetalFaceProcessor {
                         if mw <= 0.55 { continue }
                         let olRaw = rgbToLab(orig[i], orig[plane + i], orig[2 * plane + i])
                         let glRaw = rgbToLab(gen[i], gen[plane + i], gen[2 * plane + i])
-                        if olRaw.x < 18.0 || glRaw.x < 18.0 { continue }
+                        // v17.2: Exclude dark hair strands (L* < 32) & abrupt hair edges so forehead/cheeks NEVER get a dark ring!
+                        if olRaw.x < 32.0 || glRaw.x < 28.0 || abs(olRaw.x - glRaw.x) > 24.0 { continue }
                         let ol = olRaw - oMean
                         let gl = glRaw - gMean
                         sumD += (ol - gl) * mw

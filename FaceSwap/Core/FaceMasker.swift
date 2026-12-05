@@ -760,12 +760,42 @@ final class FaceFusionMasker {
         let meanA = Self.boxBlurMask(aBuf, size: size, radius: radius)
         let meanB = Self.boxBlurMask(bBuf, size: size, radius: radius)
 
-        // Apply edge snapping strictly near mask transitions (0.04..0.96) so solid inner face core stays 100% untouched!
-        for i in 0..<plane {
-            let m = mask[i]
-            if m > 0.03 && m < 0.97 {
-                let q = min(max(meanA[i] * guide[i] + meanB[i], 0.0), 1.0)
-                mask[i] = m * 0.35 + q * 0.65
+        // v17.2 Hair-Strand Cutout + Edge-Aware Guided Snap:
+        // Estimate core cheek/nose skin luminance so dark hair strands over forehead/cheeks are cleanly preserved!
+        var skinSum: Float = 0, skinCnt: Float = 0
+        let sy0 = Int(Float(size) * 0.44), sy1 = Int(Float(size) * 0.70)
+        let sx0 = Int(Float(size) * 0.30), sx1 = Int(Float(size) * 0.70)
+        for y in stride(from: sy0, to: sy1, by: 2) {
+            let row = y * size
+            for x in stride(from: sx0, to: sx1, by: 2) {
+                let i = row + x
+                if mask[i] > 0.75 && guide[i] > 0.25 {
+                    skinSum += guide[i]; skinCnt += 1.0
+                }
+            }
+        }
+        let skinLuma: Float = skinCnt > 16.0 ? (skinSum / skinCnt) : 0.62
+        let hairLumaCut: Float = max(0.16, skinLuma - 0.24)
+        let invS = 1.0 / Float(size)
+
+        for y in 0..<size {
+            let yn = Float(y) * invS
+            let row = y * size
+            for x in 0..<size {
+                let i = row + x
+                var m = mask[i]
+                if m > 0.03 && m < 0.97 {
+                    let q = min(max(meanA[i] * guide[i] + meanB[i], 0.0), 1.0)
+                    m = m * 0.30 + q * 0.70
+                }
+                // Protect floating dark hair strands on forehead (y < 0.30) and side cheeks (x < 0.22 or x > 0.78)
+                let xn = Float(x) * invS
+                let inHairZone = (yn < 0.30) || (xn < 0.22) || (xn > 0.78)
+                if inHairZone && m > 0.02 && guide[i] < hairLumaCut {
+                    let darkness = min(max((hairLumaCut - guide[i]) / 0.14, 0.0), 1.0)
+                    m *= (1.0 - darkness * 0.92)
+                }
+                mask[i] = m
             }
         }
     }
