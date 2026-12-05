@@ -873,8 +873,23 @@ final class VideoPipeline {
                                             let prevOrig512 = prevOrigCache[m.targetIndex]
                                             let hasMotionRef512 = (prevOrig512 != nil && prevOrig512!.count == orig512.count)
                                             let mPlane512 = 512 * 512
-                                            if (prevVis > 0.14 && curVis < prevVis * 0.65) || curVis < 0.16 {
-                                                for i in 0..<mask.count { mask[i] = 0.18 * mask[i] + 0.82 * prevM[i] }
+                                            var frameDelta512: Float = 0
+                                            if hasMotionRef512, let po = prevOrig512 {
+                                                var ds: Float = 0, dc: Float = 0
+                                                for i in stride(from: 0, to: mPlane512, by: 64) {
+                                                    let d1: Float = abs(orig512[i] - po[i])
+                                                    let d2: Float = abs(orig512[mPlane512 + i] - po[mPlane512 + i])
+                                                    let d3: Float = abs(orig512[2 * mPlane512 + i] - po[2 * mPlane512 + i])
+                                                    ds += (d1 + d2 + d3) * 0.3333; dc += 1
+                                                }
+                                                frameDelta512 = dc > 0 ? ds / dc : 0
+                                            }
+                                            if curVis < prevVis * 0.72 && frameDelta512 > 0.045 {
+                                                // v15.2: Real moving hand/object covering face -> instant cut-through (never smear old mask onto hands!)
+                                                for i in 0..<mask.count { mask[i] = 0.92 * mask[i] + 0.08 * prevM[i] }
+                                            } else if prevVis > 0.18 && curVis < prevVis * 0.55 && frameDelta512 <= 0.03 {
+                                                // Static blink/lighting hiccup -> smooth gently to prevent flicker
+                                                for i in 0..<mask.count { mask[i] = 0.25 * mask[i] + 0.75 * prevM[i] }
                                             } else {
                                                 for i in 0..<mask.count {
                                                     let cur = mask[i]
@@ -925,10 +940,10 @@ final class VideoPipeline {
                                             poreStrength: max(0.18, options.textureTransfer * 0.75),
                                             crispAmount: 0.22
                                         )
-                                        // v11.0: Full Core Face Solidity Lock + Emergency Anti-Flash Fallback on 512x512 branch too!
+                                        // v15.1: Core Face Solidity Lock starts below bangs tips (0.38..0.80) & never overwrites hair/bangs (cur > 0.56)!
                                         let invS512 = 1.0 / Float(512)
-                                        for y in Int(512 * 0.28)..<Int(512 * 0.80) {
-                                            let dy = (Float(y) * invS512 - 0.54) / 0.26
+                                        for y in Int(512 * 0.38)..<Int(512 * 0.80) {
+                                            let dy = (Float(y) * invS512 - 0.59) / 0.21
                                             let row = y * 512
                                             for x in Int(512 * 0.26)..<Int(512 * 0.74) {
                                                 let dx = (Float(x) * invS512 - 0.50) / 0.24
@@ -936,14 +951,15 @@ final class VideoPipeline {
                                                 if r2 >= 1.0 { continue }
                                                 let idx = row + x
                                                 let cur = mask[idx]
-                                                if cur > 0.38 && cur < 0.98 {
+                                                if cur > 0.56 && cur < 0.98 {
                                                     let boost = pow(1.0 - r2, 0.8) * 0.65
                                                     mask[idx] = min(1.0, cur + (1.0 - cur) * boost)
                                                 }
                                             }
                                         }
                                         let vis512 = mask.reduce(Float(0), +) / Float(max(1, mask.count))
-                                        if vis512 <= 0.08 { mask = ellipse512 }
+                                        // v15.2: If hands/objects cover >96% of face (vis512 <= 0.04), skip pasting cleanly instead of stamping ellipse over hands!
+                                        guard vis512 > 0.04 else { continue }
                                         if options.colorMatch {
                                             CinemaVFXEngine.applyBoundarySeamlessSkinBlend(orig: orig512, gen: &face, mask: &mask, size: 512)
                                         }
@@ -1163,9 +1179,26 @@ final class VideoPipeline {
                                             let prevOrig = prevOrigCache[m.targetIndex]
                                             let hasMotionRef = (prevOrig != nil && prevOrig!.count == activeOrig.count)
                                             let mPlane = outSize * outSize
-                                            if (prevVis > 0.14 && curVis < prevVis * 0.65) || curVis < 0.16 {
+                                            var frameDelta256: Float = 0
+                                            if hasMotionRef, let po = prevOrig {
+                                                var ds: Float = 0, dc: Float = 0
+                                                for i in stride(from: 0, to: mPlane, by: 32) {
+                                                    let d1: Float = abs(activeOrig[i] - po[i])
+                                                    let d2: Float = abs(activeOrig[mPlane + i] - po[mPlane + i])
+                                                    let d3: Float = abs(activeOrig[2 * mPlane + i] - po[2 * mPlane + i])
+                                                    ds += (d1 + d2 + d3) * 0.3333; dc += 1
+                                                }
+                                                frameDelta256 = dc > 0 ? ds / dc : 0
+                                            }
+                                            if curVis < prevVis * 0.72 && frameDelta256 > 0.045 {
+                                                // v15.2: Real moving hand/object covering face -> instant cut-through (zero face bleed onto hands!)
                                                 for i in 0..<activeMask.count {
-                                                    activeMask[i] = 0.18 * activeMask[i] + 0.82 * prevM[i]
+                                                    activeMask[i] = 0.92 * activeMask[i] + 0.08 * prevM[i]
+                                                }
+                                            } else if prevVis > 0.18 && curVis < prevVis * 0.55 && frameDelta256 <= 0.03 {
+                                                // Static blink/lighting hiccup -> smooth gently to eliminate flicker
+                                                for i in 0..<activeMask.count {
+                                                    activeMask[i] = 0.25 * activeMask[i] + 0.75 * prevM[i]
                                                 }
                                             } else {
                                                 for i in 0..<activeMask.count {
@@ -1206,7 +1239,7 @@ final class VideoPipeline {
                                         if options.temporalSmooth, let prev = prevFaceCache[m.targetIndex], prev.count == face.count {
                                             if options.opticalFlowSmooth, let prevO = prevOrigCache[m.targetIndex], prevO.count == activeOrig.count {
                                                 // v9.3: Single unified Optical-Flow + Per-Part Adaptive Alpha pass (zero double-lag!)
-                                                ImageOps.opticalFlowTemporalStabilize(current: &face, previous: prev, currOrig: activeOrig, prevOrig: prevO, size: outSize, alpha: 0.68)
+                                                ImageOps.opticalFlowTemporalStabilize(current: &face, previous: prev, currOrig: activeOrig, prevOrig: prevO, size: outSize, alpha: 0.58)
                                             } else {
                                                 ImageOps.perPartTemporalStabilize(current: &face, previous: prev, size: outSize)
                                             }
@@ -1220,13 +1253,12 @@ final class VideoPipeline {
                                             poreStrength: max(0.18, options.textureTransfer * 0.75),
                                             crispAmount: 0.24
                                         )
-                                        // v10.5 Core Face Solidity Lock: keeps inner eyes/nose/cheeks/lips 100% solid (glued tight!)
-                                        // while still honoring strong foreground occlusions (hands/glasses/hair where mask < 0.32)!
+                                        // v15.1 Core Face Solidity Lock: starts below bangs tips (0.38..0.80) & never overwrites hair/bangs (cur > 0.56)!
                                         let invSolidS = 1.0 / Float(outSize)
-                                        let sy0 = Int(Float(outSize) * 0.28), sy1 = min(outSize, Int(Float(outSize) * 0.80))
+                                        let sy0 = Int(Float(outSize) * 0.38), sy1 = min(outSize, Int(Float(outSize) * 0.80))
                                         let sx0 = Int(Float(outSize) * 0.26), sx1 = min(outSize, Int(Float(outSize) * 0.74))
                                         for y in sy0..<sy1 {
-                                            let dy = (Float(y) * invSolidS - 0.54) / 0.26
+                                            let dy = (Float(y) * invSolidS - 0.59) / 0.21
                                             let row = y * outSize
                                             for x in sx0..<sx1 {
                                                 let dx = (Float(x) * invSolidS - 0.50) / 0.24
@@ -1234,19 +1266,15 @@ final class VideoPipeline {
                                                 if r2 >= 1.0 { continue }
                                                 let idx = row + x
                                                 let cur = activeMask[idx]
-                                                if cur > 0.38 && cur < 0.98 {
+                                                if cur > 0.56 && cur < 0.98 {
                                                     let boost = pow(1.0 - r2, 0.8) * 0.65
                                                     activeMask[idx] = min(1.0, cur + (1.0 - cur) * boost)
                                                 }
                                             }
                                         }
-                                        var visRatio = activeMask.reduce(Float(0), +) / Float(max(1, activeMask.count))
-                                        if visRatio <= 0.08 {
-                                            // Emergency Anti-Flash Fallback: never skip pasting on a tracked face!
-                                            activeMask = (outSize == 512) ? ellipse512 : ellipse256
-                                            visRatio = 0.50
-                                        }
-                                        if visRatio > 0.05 {
+                                        let visRatio = activeMask.reduce(Float(0), +) / Float(max(1, activeMask.count))
+                                        // v15.2: NEVER stamp full ellipse256 over hands when occluders cover the face!
+                                        if visRatio > 0.04 {
                                             if options.colorMatch {
                                                 CinemaVFXEngine.applyBoundarySeamlessSkinBlend(orig: activeOrig, gen: &face, mask: &activeMask, size: outSize)
                                             }

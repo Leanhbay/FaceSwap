@@ -276,22 +276,27 @@ final class FaceFusionMasker {
                 sumAll += e
                 if c < 32 && (allowedBits & (1 << UInt32(c))) != 0 { sumFace += e }
             }
-            rawMask[i] = sumFace / sumAll
+            var faceProb = sumFace / sumAll
+            // v15.1: BiSeNet class 17 = hair -> keep bangs & wispy strands crisp (never painted over by swapped forehead!)
+            if bestC == 17 { faceProb = min(faceProb, 0.08) }
+            rawMask[i] = faceProb
         }
 
         let resized = (outW == size && outH == size) ? rawMask : Self.resizeMask(rawMask, fromSize: outW, toSize: size)
         let closed = Self.closeMask(resized, size: size, radius: max(2, size / 128))
         let eroded = Self.erodeMask(closed, size: size, radius: max(1, size / 160))
+        // v15.1 Bangs Guard: NEVER apply morphological closeMask over upper forehead/bangs (y < 0.42),
+        // because closing fills gaps between thin/blonde bangs strands with swapped skin!
         var protected = eroded
-        let browY0 = Int(Float(size) * 0.20), browY1 = min(size, Int(Float(size) * 0.38))
-        for y in browY0..<browY1 {
+        let bangsCutY = min(size, Int(Float(size) * 0.42))
+        for y in 0..<bangsCutY {
             let row = y * size
             for x in 0..<size {
                 let i = row + x
-                protected[i] = closed[i]
+                protected[i] = min(resized[i], eroded[i])
             }
         }
-        let blurred = Self.boxBlurMask(protected, size: size, radius: max(2, size / 85))
+        let blurred = Self.boxBlurMask(protected, size: size, radius: max(1, size / 128))
         var clean = [Float](repeating: 0, count: size * size)
         for i in 0..<(size * size) {
             let v = max(0.0, min(1.0, (blurred[i] - 0.22) / 0.62))
@@ -655,6 +660,7 @@ final class FaceFusionMasker {
 
         var mask256 = [Float](repeating: 1.0, count: plane)
         var sumMask: Float = 0
+        var handOrOccPixels: Float = 0
         for i in 0..<plane {
             var c0: Float, c1: Float, c2: Float, c3: Float, c4: Float, c5: Float
             if isOutNHWC {
@@ -676,11 +682,21 @@ final class FaceFusionMasker {
             let pCloth = e4 * invSum
             let pAccessory = e5 * invSum
 
-            // Strong suppression when hands (body-skin), held objects/glasses (others), clothes, or dense hair occlude face!
-            let occluderProb = pHandBody * 1.15 + pAccessory * 1.10 + pCloth * 1.05 + pHair * 0.90
+            // v15.2: Aggressive hand/finger (`pHandBody` class 2) + bangs + accessory occlusion protection!
+            let yRow = i / s
+            let isBangsZone = yRow < Int(Float(s) * 0.44)
+            let hairWeight: Float = isBangsZone ? 1.25 : 1.05
+            let occluderProb = pHandBody * 1.45 + pAccessory * 1.15 + pCloth * 1.05 + pHair * hairWeight
             let keep: Float
-            if occluderProb > 0.52 && occluderProb > pFace * 1.15 {
-                keep = max(0.0, min(1.0, 1.0 - (occluderProb - 0.45) * 1.85))
+            if pHandBody > 0.24 && pHandBody > pFace * 0.45 {
+                keep = max(0.0, min(1.0, 1.0 - (pHandBody - 0.18) * 2.40))
+                handOrOccPixels += 1
+            } else if isBangsZone && pHair > 0.28 && pHair > pFace * 0.65 {
+                keep = max(0.0, min(1.0, 1.0 - (pHair - 0.22) * 2.10))
+                handOrOccPixels += 1
+            } else if occluderProb > 0.48 && occluderProb > pFace * 1.05 {
+                keep = max(0.0, min(1.0, 1.0 - (occluderProb - 0.40) * 1.95))
+                handOrOccPixels += 1
             } else {
                 keep = 1.0
             }
@@ -688,9 +704,10 @@ final class FaceFusionMasker {
             sumMask += keep
         }
 
-        // Anti-collapse guard: never wipe out the whole face on extreme lighting
+        // v15.2: NEVER discard mask when hands genuinely cover the face! Only ignore if model collapsed with no occluder signal.
         let meanVis = sumMask / Float(plane)
-        if meanVis < 0.22 { return nil }
+        let occFrac = handOrOccPixels / Float(plane)
+        if meanVis < 0.02 && occFrac < 0.20 { return nil }
 
         // Soft 3x3 feathering to prevent harsh pixel staircase around fingers/hair
         var smooth256 = mask256
