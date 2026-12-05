@@ -727,8 +727,9 @@ def main():
     # 3a. MediaPipe Selfie Multiclass 256 (6-class: hair / body-skin hands / face-skin / clothes / accessories, ~8 MB FP16 ANE!)
     try_optional_model(SELFIE_MULTICLASS_URLS, work / "selfie_multiclass.onnx", out / "selfie_multiclass.mlpackage", size=256, min_bytes=5_000_000, out_root=out)
 
-    # 3. XSeg-1 Occluder (DirectOnnxModule -> ~35 MB FP16 ANE)
+    # 3. Dual-XSeg Ensemble: XSeg-1 (~35 MB FP16 ANE) + XSeg-3 (~18 MB FP16 ANE) for razor-sharp hand/glasses/hair/mic separation!
     try_optional_model(XSEG1_URLS, work / "xseg_1.onnx", out / "xseg_1.mlpackage", size=256, min_bytes=40_000_000, out_root=out, allow_fp32_fallback=False)
+    try_optional_model(XSEG3_URLS, work / "xseg_3.onnx", out / "xseg_3.mlpackage", size=256, min_bytes=15_000_000, out_root=out, allow_fp32_fallback=False)
 
     # 4. BiSeNet ResNet-34/18 19-Class Face Parser (~45 MB FP16 ANE)
     try_optional_model(BISENET_URLS, work / "bisenet.onnx", out / "bisenet_18.mlpackage", size=512, min_bytes=30_000_000, out_root=out)
