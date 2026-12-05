@@ -146,12 +146,39 @@ final class HyperSwapper {
     private let targetCHW: Bool
     private var targetArray: MLMultiArray
     private var sourceArray: MLMultiArray
+    private let emap: [Float]?
+    let isReSwapper: Bool
 
-    init(url: URL) throws {
+    var displayName: String { isReSwapper ? "ReSwapper 256" : "HyperSwap 256" }
+
+    /// v16.4 Factory: prefers ReSwapper 256 (InSwapper-lineage 256x256 + emap) for superior identity & expression lock,
+    /// seamlessly falling back to HyperSwap 1A 256 if ReSwapper is absent.
+    static func makeBestAvailable() -> HyperSwapper? {
+        if let rURL = FaceModels.reSwapper, let eURL = FaceModels.emap,
+           let rs = try? HyperSwapper(url: rURL, emapURL: eURL) {
+            return rs
+        }
+        if let hURL = FaceModels.hyperSwapper,
+           let hs = try? HyperSwapper(url: hURL, emapURL: nil) {
+            return hs
+        }
+        return nil
+    }
+
+    init(url: URL, emapURL: URL? = nil) throws {
         do {
             model = try BackgroundSafeMLModel(url: url, foregroundUnits: .cpuAndGPU)
         } catch {
-            throw ModelError.loadFailed("hyperswap_256")
+            throw ModelError.loadFailed(emapURL != nil ? "reswapper_256" : "hyperswap_256")
+        }
+        if let eURL = emapURL, let data = try? Data(contentsOf: eURL), data.count == 512 * 512 * 4 {
+            var table = [Float](repeating: 0, count: 512 * 512)
+            _ = table.withUnsafeMutableBytes { data.copyBytes(to: $0) }
+            self.emap = table
+            self.isReSwapper = true
+        } else {
+            self.emap = nil
+            self.isReSwapper = false
         }
 
         var imgName: String?
@@ -206,7 +233,20 @@ final class HyperSwapper {
         guard e.count >= 512 else { return }
         if e.count > 512 { e = Array(e[0..<512]) }
         MLUtil.l2Normalize(&e)
-        MLUtil.fill(sourceArray, with: e)
+        if let emap = self.emap {
+            // ReSwapper 256 / InSwapper latent projection: L2(e @ emap)
+            var proj = [Float](repeating: 0, count: 512)
+            for k in 0..<512 {
+                let ek = e[k]
+                if ek == 0 { continue }
+                let row = k * 512
+                for j in 0..<512 { proj[j] += ek * emap[row + j] }
+            }
+            MLUtil.l2Normalize(&proj)
+            MLUtil.fill(sourceArray, with: proj)
+        } else {
+            MLUtil.fill(sourceArray, with: e)
+        }
     }
 
     /// `targetPlanarRGB` is in [0...1], 256*256*3.
@@ -217,10 +257,13 @@ final class HyperSwapper {
         let n = plane * 3
         guard rgb.count >= n else { throw ModelError.badIO("hyperswap input") }
 
-        // Exact LiveFaceCam HyperSwapper normalization: RGB [0..1] -> [-1..1]
-        var norm = [Float](repeating: 0, count: n)
-        for i in 0..<n {
-            norm[i] = rgb[i] * 2.0 - 1.0
+        // ReSwapper 256 uses RGB [0..1] directly; HyperSwap 256 uses RGB [-1..1]
+        var norm: [Float]
+        if isReSwapper {
+            norm = Array(rgb[0..<n])
+        } else {
+            norm = [Float](repeating: 0, count: n)
+            for i in 0..<n { norm[i] = rgb[i] * 2.0 - 1.0 }
         }
 
         if targetCHW {

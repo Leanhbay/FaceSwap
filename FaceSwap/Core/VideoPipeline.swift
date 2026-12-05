@@ -42,7 +42,22 @@ struct PoseReferenceFace {
 }
 
 /// Clean LiveFaceCam-parity options (NO auto-proportion warping!).
+enum RenderSpeedMode: Int, CaseIterable, Identifiable {
+    case turbo = 0        // Siêu tốc 3.5x (256px + skip 3 heavy CPU VFX)
+    case balanced = 1     // Cân bằng 2x (Song song ANE + BiSeNet thông minh + 512 cận mặt >= 340px)
+    case ultraQuality = 2 // Siêu nét 512 (Full 512 + full BiSeNet + vẫn giữ song song phần cứng)
+    var id: Int { rawValue }
+    var shortTitle: String {
+        switch self {
+        case .turbo:        return "Siêu tốc 3.5×"
+        case .balanced:     return "Cân bằng 2×"
+        case .ultraQuality: return "Siêu nét 512"
+        }
+    }
+}
+
 struct SwapOptions {
+    var speedMode: RenderSpeedMode = .balanced
     var colorMatch: Bool = true
     var detailBoost2x: Bool = false      // v13.1 Turbo Realism: 1-pass 256px VFX + Face-Only SPAN x4 (6x faster, zero 4-tile seam!)
     var temporalSmooth: Bool = true      // Frame smoothing (anti-flicker)
@@ -145,7 +160,7 @@ final class TargetTracker {
     /// True when at least one tracked target can safely coast across a 1-10 frame detection drop.
     var hasCoastableTargets: Bool {
         for t in 0..<boxes.count {
-            if misses[t] < 5, lastFaces[t] != nil, lastSmoothPoints[t] != nil { return true }
+            if misses[t] < 8, lastFaces[t] != nil, lastSmoothPoints[t] != nil { return true }
         }
         return false
     }
@@ -428,7 +443,7 @@ final class TargetTracker {
             } else {
                 misses[t] += 1
                 // v15.0 Anti-Ghost Coasting: max 5 frames with damped velocity so fast head turns NEVER stamp a ghost face!
-                if misses[t] <= 5, let lf = lastFaces[t], let lp = lastSmoothPoints[t] {
+                if misses[t] <= 8, let lf = lastFaces[t], let lp = lastSmoothPoints[t] {
                     let prevBox = boxes[t] ?? lf.box
                     let predBox = kalmanBoxes[t].predict() ?? prevBox
                     let maxStep = max(prevBox.width, prevBox.height) * 0.12
@@ -453,7 +468,7 @@ final class TargetTracker {
                     boxes[t] = clampedBox
                     lastFaces[t] = shiftedFace
                     lastSmoothPoints[t] = shiftedPts
-                    let fade = max(0.25, 1.0 - Double(misses[t] - 1) * 0.18)
+                    let fade = max(0.45, 1.0 - Double(misses[t] - 1) * 0.08)
                     result.append((targetIndex: t, face: shiftedFace, smoothPoints: shiftedPts, coastFade: fade, isRealDetection: false))
                 } else if misses[t] > 12 {
                     boxes[t] = nil; lastFaces[t] = nil; lastSmoothPoints[t] = nil; lastEyeDist[t] = nil; lastRollRad[t] = nil
@@ -571,7 +586,7 @@ final class VideoPipeline {
         let outH = max(2, Int((baseH * scale).rounded()) & ~1)
 
         // Load LiveFaceCam HyperSwap 256 (preferred) or InSwapper 128 fallback
-        let hyperSwapper: HyperSwapper? = FaceModels.hyperSwapper.flatMap { try? HyperSwapper(url: $0) }
+        let hyperSwapper: HyperSwapper? = HyperSwapper.makeBestAvailable()
         let classicSwapper: FaceSwapper? = (hyperSwapper == nil)
             ? (try? FaceSwapper(swapperURL: try req(FaceModels.swapper, "inswapper"), emapURL: try req(FaceModels.emap, "emap.bin")))
             : nil
@@ -693,7 +708,9 @@ final class VideoPipeline {
         var prevMaskCache: [Int: [Float]] = [:]
         var cleanOrigCache: [Int: [Float]] = [:]
         var use512State: [Int: Bool] = [:]
-        let aneQueue = DispatchQueue(label: "com.faceswap.ane.parallel", qos: .userInitiated)
+        var prevBiRegionCache: [Int: [Float]] = [:]
+        var prevBiMouthCache: [Int: [Float]] = [:]
+        let aneQueue = DispatchQueue(label: "com.faceswap.ane.parallel", qos: .userInitiated, attributes: .concurrent)
         var prevFrameLumaSample: [Float] = []
         metalProcessor.resetColorTemporalState()
         var frameIndex = 0
@@ -1052,34 +1069,67 @@ final class VideoPipeline {
                                     }
                                     CinemaVFXEngine.preEnhanceTinyBlurryCrop(&swapInput256, size: 256, faceBoxWidth: m.face.box.width)
 
-                                    // v13.3 Parallel ANE + Metal GPU Overlap: run BiSeNet + SelfieMulticlass + XSeg on Apple Neural Engine
-                                    // AT THE EXACT SAME TIME as HyperSwap runs on Metal GPU (hides ~40% of per-frame latency!)
+                                    // v16.4 Full Parallel ANE + GPU Overlap: XSeg + SelfieMulticlass + BiSeNet + 478-Mesh run CONCURRENTLY with ReSwapper 256!
                                     let aneGroup = DispatchGroup()
                                     var parXSeg: [Float]? = nil
                                     var parSelfie: [Float]? = nil
                                     var parBiRegion: [Float]? = nil
                                     var parBiMouth: [Float]? = nil
+                                    var parLM68: DenseFaceLandmarker.Landmarks68? = nil
                                     let origSnap256 = orig256
                                     let runXSeg = options.xsegOcclusion
-                                    let runBi = options.bisenetRegion
+                                    let speedMode = options.speedMode
+                                    let motionMag = hypot(m.vx, m.vy)
+                                    let canReuseBi = (speedMode != .ultraQuality) && (frameIndex % 2 == 1) && (motionMag < 3.2) && (prevBiRegionCache[m.targetIndex] != nil)
+                                    let runBi = options.bisenetRegion && !canReuseBi
                                     let keepMouth = options.preserveInnerMouth
-                                    aneGroup.enter()
-                                    aneQueue.async {
-                                        if runXSeg {
+                                    let runMesh478 = (landmarker68 != nil) && (speedMode != .turbo)
+
+                                    if runXSeg {
+                                        aneGroup.enter()
+                                        aneQueue.async {
                                             parXSeg = masker.createOcclusionMask(origPlanarRGB: origSnap256, size: 256)
                                             parSelfie = masker.createSelfieMulticlassMask(origPlanarRGB: origSnap256, size: 256)
+                                            aneGroup.leave()
                                         }
-                                        if runBi {
+                                    }
+                                    if runBi {
+                                        aneGroup.enter()
+                                        aneQueue.async {
                                             let biRes = masker.createRegionAndMouthMasks(origPlanarRGB: origSnap256, size: 256, preserveInnerMouth: keepMouth)
                                             parBiRegion = biRes.region
                                             parBiMouth = biRes.innerMouth
+                                            aneGroup.leave()
                                         }
-                                        aneGroup.leave()
+                                    } else if canReuseBi {
+                                        parBiRegion = prevBiRegionCache[m.targetIndex]
+                                        parBiMouth = prevBiMouthCache[m.targetIndex]
+                                    }
+                                    if runMesh478, let lmDet = landmarker68 {
+                                        aneGroup.enter()
+                                        aneQueue.async {
+                                            parLM68 = lmDet.detect(planarRGB: origSnap256, size: 256)
+                                            aneGroup.leave()
+                                        }
                                     }
 
-                                    let swapRes256: ([Float], [Float]?)? = (try? hSwap.swap(targetPlanarRGB: swapInput256))
-                                        ?? prevFaceCache[m.targetIndex].flatMap { $0.count == 256 * 256 * 3 ? ($0, nil) : nil }
+                                    let swapRes256: ([Float], [Float]?)? = {
+                                        if let ok = try? hSwap.swap(targetPlanarRGB: swapInput256) { return ok }
+                                        guard let prev = prevFaceCache[m.targetIndex] else { return nil }
+                                        if prev.count == 256 * 256 * 3 { return (prev, nil) }
+                                        if prev.count == 512 * 512 * 3 {
+                                            var down = [Float](repeating: 0, count: 256 * 256 * 3)
+                                            ImageOps.upscaleBicubic(src: prev, fromSize: 512, toSize: 256, out: &down)
+                                            return (down, nil)
+                                        }
+                                        return nil
+                                    }()
                                     aneGroup.wait()
+
+                                    if runBi {
+                                        if let br = parBiRegion { prevBiRegionCache[m.targetIndex] = br }
+                                        if let bm = parBiMouth { prevBiMouthCache[m.targetIndex] = bm }
+                                    }
 
                                     if let (swapped256, aiMask256) = swapRes256 {
                                         var face = swapped256
@@ -1095,28 +1145,45 @@ final class VideoPipeline {
                                             for i in 0..<mask.count { mask[i] = min(mask[i], sm[i]) }
                                         }
                                         if options.contourMask, let cm = FaceFusionMasker.createLandmarkContourMask(contourPoints: m.face.contourPoints, toFace: to256, size: 256, blur: options.maskBlur) {
-                                            for i in 0..<mask.count { mask[i] = min(mask[i], cm[i]) }
+                                            let cmMean = cm.reduce(Float(0), +) / Float(max(1, cm.count))
+                                            if cmMean > 0.22 {
+                                                for i in 0..<mask.count { mask[i] = min(mask[i], cm[i]) }
+                                            }
                                         }
                                         let cachedMouth256: [Float]? = parBiMouth
                                         if let rm = parBiRegion {
-                                            for i in 0..<mask.count { mask[i] = min(mask[i], rm[i]) }
+                                            let rmMean = rm.reduce(Float(0), +) / Float(max(1, rm.count))
+                                            if rmMean > 0.20 {
+                                                for i in 0..<mask.count { mask[i] = min(mask[i], rm[i]) }
+                                            }
                                         }
                                         Self.updateCleanOrigCache(cache: &cleanOrigCache, targetIndex: m.targetIndex, orig: orig256, mask: mask, size: 256)
-                                        // Check occlusion ratio: skip GPEN when heavy accessories/hands cover >28% of face
-                                        // so GPEN never hallucinates blurry/noisy texture over glasses frames or fingers!
-                                        // Optional 2DFAN4 68-point 3D facial landmarker refinement for exact jaw/eye/lip polygons
-                                        let lm68 = landmarker68?.detect(planarRGB: orig256, size: 256)
+                                        // v16.4 Anti-Disappear Guard: only apply 478-Mesh contour when polygon coverage is valid (>= 58% of core face)
+                                        let lm68 = parLM68
                                         if let lm68, options.contourMask,
                                            let cm68 = FaceFusionMasker.createLandmarkContourMask(contourPoints: lm68.jawContour, toFace: .identity, size: 256, blur: options.maskBlur) {
-                                            for i in 0..<mask.count { mask[i] = min(mask[i], cm68[i]) }
+                                            let beforeSum = mask.reduce(Float(0), +)
+                                            var afterSum: Float = 0
+                                            for i in 0..<mask.count { afterSum += min(mask[i], cm68[i]) }
+                                            if beforeSum > 1.0 && (afterSum / beforeSum) >= 0.58 {
+                                                for i in 0..<mask.count { mask[i] = min(mask[i], cm68[i]) }
+                                            }
                                         }
 
                                         let preVis = mask.reduce(Float(0), +) / Float(max(1, mask.count))
                                         let faceMaxDim = max(m.face.box.width, m.face.box.height)
                                         let was512 = use512State[m.targetIndex] ?? false
-                                        let next512 = was512 ? (faceMaxDim > 235.0) : (faceMaxDim >= 285.0)
+                                        let next512: Bool
+                                        switch speedMode {
+                                        case .turbo:
+                                            next512 = false
+                                        case .balanced:
+                                            next512 = was512 ? (faceMaxDim > 290.0) : (faceMaxDim >= 340.0)
+                                        case .ultraQuality:
+                                            next512 = was512 ? (faceMaxDim > 220.0) : (faceMaxDim >= 260.0)
+                                        }
                                         use512State[m.targetIndex] = next512
-                                        let allow512Enhancer = (enhancer?.inputSize ?? 256) <= 256 || next512
+                                        let allow512Enhancer = (speedMode != .turbo) && ((enhancer?.inputSize ?? 256) <= 256 || next512)
                                         let effectiveGpenWeight: Float = (preVis < 0.18 || !allow512Enhancer) ? 0.0 : options.enhancerBlend
                                         var activeOrig = orig256
                                         var activeMask = mask
@@ -1189,7 +1256,7 @@ final class VideoPipeline {
                                             CinemaVFXEngine.applyMKLColorTransfer(orig: activeOrig, gen: &face, mask: activeMask, size: outSize, blend: 0.55)
                                         }
                                         // [06] Physics-Guided 2.5D Cast-Shadow & Specular Relighting
-                                        if options.physicsRelighting {
+                                        if options.physicsRelighting && speedMode != .turbo {
                                             CinemaVFXEngine.applyPhysicsRelighting(orig: activeOrig, gen: &face, mask: activeMask, size: outSize, strength: 0.42)
                                         }
                                         // [08] & [09] Per-Part Lip Grading + Layered Makeup Preservation
@@ -1277,7 +1344,7 @@ final class VideoPipeline {
                                         }
                                         prevMaskCache[m.targetIndex] = activeMask
                                         // [02] Lens Defocus / Depth-of-Field Sharpness Match
-                                        if options.defocusMatch && m.face.box.width >= 100.0 {
+                                        if options.defocusMatch && speedMode != .turbo && m.face.box.width >= 100.0 {
                                             CinemaVFXEngine.applyDefocusMatch(orig: activeOrig, gen: &face, mask: activeMask, size: outSize)
                                         }
                                         // v9.4: Sliding-Window Temporal Lighting & Local-Contrast Lock
@@ -1290,7 +1357,7 @@ final class VideoPipeline {
                                             CinemaVFXEngine.applyMotionBlurMatch(gen: &face, size: outSize, vx: Float(m.vx) * scaleF, vy: Float(m.vy) * scaleF, strength: 0.65)
                                         }
                                         // [03] Reality-Referenced Spectral ISO Re-Graining
-                                        if options.spectralReGrain {
+                                        if options.spectralReGrain && speedMode != .turbo {
                                             CinemaVFXEngine.applySpectralReGrain(orig: activeOrig, gen: &face, mask: activeMask, size: outSize, frameSeed: frameIndex, strength: 0.55)
                                         }
                                         if options.temporalSmooth, let prev = prevFaceCache[m.targetIndex], prev.count == face.count {

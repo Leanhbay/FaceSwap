@@ -243,8 +243,8 @@ final class LiveCameraSwapEngine: NSObject, ObservableObject, AVCaptureVideoData
     }
 
     private func loadModelsIfNeeded() {
-        if hyperSwapper == nil, let url = FaceModels.hyperSwapper {
-            hyperSwapper = try? HyperSwapper(url: url)
+        if hyperSwapper == nil {
+            hyperSwapper = HyperSwapper.makeBestAvailable()
         }
         if hyperSwapper == nil && classicSwapper == nil,
            let sURL = FaceModels.swapper, let eURL = FaceModels.emap {
@@ -287,7 +287,7 @@ final class LiveCameraSwapEngine: NSObject, ObservableObject, AVCaptureVideoData
         if !session.isRunning { session.startRunning() }
         DispatchQueue.main.async {
             self.isRunning = true
-            self.statusMessage = self.hyperSwapper != nil ? "Live · HyperSwap 256" : "Live · InSwapper 128"
+            self.statusMessage = self.hyperSwapper != nil ? "Live · \(self.hyperSwapper!.displayName)" : "Live · InSwapper 128"
         }
     }
 

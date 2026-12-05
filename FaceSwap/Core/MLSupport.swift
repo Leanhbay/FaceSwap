@@ -23,6 +23,8 @@ enum FaceModels {
             ?? Bundle.main.url(forResource: name, withExtension: "mlmodel")
     }
 
+    static var reSwapper: URL? { url("reswapper_256") }
+    static var hasReSwapper: Bool { reSwapper != nil && emap != nil }
     static var hyperSwapper: URL? { url("hyperswap_256") }
     static var swapper: URL? { url("inswapper") }
     static var recognizer: URL? { url("w600k_r50") }
@@ -54,16 +56,16 @@ enum FaceModels {
     static var hasExpressionRestorer: Bool { lpFeature != nil && lpMotion != nil && lpGenerator != nil }
     static var hasFrameEnhancer: Bool { frameEnhancerSpan != nil || frameEnhancerESRGAN != nil }
 
-    static var hasHyperSwap: Bool { hyperSwapper != nil }
+    static var hasHyperSwap: Bool { hasReSwapper || hyperSwapper != nil }
     static var isReady: Bool {
-        recognizer != nil && (hyperSwapper != nil || (swapper != nil && emap != nil))
+        recognizer != nil && (hasReSwapper || hyperSwapper != nil || (swapper != nil && emap != nil))
     }
 
     static var missingList: [String] {
         var m: [String] = []
         if recognizer == nil { m.append("w600k_r50.mlmodelc") }
-        if hyperSwapper == nil && (swapper == nil || emap == nil) {
-            m.append("hyperswap_256.mlmodelc")
+        if !hasReSwapper && hyperSwapper == nil && (swapper == nil || emap == nil) {
+            m.append("reswapper_256.mlmodelc")
         }
         return m
     }
