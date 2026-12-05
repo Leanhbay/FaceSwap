@@ -306,7 +306,8 @@ final class SwapViewModel: ObservableObject {
                 }
 
                 let maxAllowedDuration = 300.0 // Tối đa 5 phút (300 giây)
-                let adaptiveSamples = min(60, max(24, Int(min(dur, maxAllowedDuration) / 5.0)))
+                // v12.3 Fast-Scan: 8-24 keyframe-snapped samples (12-40s videos scan in ~1-3s instead of 20s+)
+                let adaptiveSamples = min(24, max(8, Int(min(dur, maxAllowedDuration) / 4.0)))
                 let faces = try await FaceScanner().scan(url: url, maxFaces: 8, sampleCount: adaptiveSamples)
                 await MainActor.run {
                     self.videoDuration = dur
