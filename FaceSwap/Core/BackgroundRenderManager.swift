@@ -50,6 +50,7 @@ final class BackgroundRenderManager {
     private var lastTotalFrames: Int = 1
     private var lastETA: Double? = nil
     private let progressNotifID = "faceswap.bg.progress"
+    private var hasPostedNotification = false
 
     private init() {
         gpuRWLock = UnsafeMutablePointer<pthread_rwlock_t>.allocate(capacity: 1)
@@ -126,6 +127,8 @@ final class BackgroundRenderManager {
     }
 
     @objc private func handleWillEnterForeground() {
+        guard hasPostedNotification else { return }
+        hasPostedNotification = false
         FSSafeObjC.execute { UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [self.progressNotifID]) }
     }
 
@@ -245,7 +248,10 @@ final class BackgroundRenderManager {
                 self.bgRenewTimer = nil
                 self.endBackgroundTaskOnly()
             }
-            FSSafeObjC.execute { UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [self.progressNotifID]) }
+            if self.hasPostedNotification {
+                self.hasPostedNotification = false
+                FSSafeObjC.execute { UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [self.progressNotifID]) }
+            }
 
             if notifySuccess && UIApplication.shared.applicationState != .active {
                 self.sendCompletionNotification()
@@ -318,7 +324,9 @@ final class BackgroundRenderManager {
         }
 
         let req = UNNotificationRequest(identifier: progressNotifID, content: content, trigger: nil)
-        FSSafeObjC.execute { UNUserNotificationCenter.current().add(req, withCompletionHandler: nil) }
+        if FSSafeObjC.execute({ UNUserNotificationCenter.current().add(req, withCompletionHandler: nil) }) {
+            hasPostedNotification = true
+        }
     }
 
     private func startSilentAudioKeepAlive() {

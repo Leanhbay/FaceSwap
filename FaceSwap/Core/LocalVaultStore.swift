@@ -40,6 +40,11 @@ final class LocalVaultStore {
     static let shared = LocalVaultStore()
 
     private let fm = FileManager.default
+    private let thumbCache: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.countLimit = 40
+        return c
+    }()
     private let baseDir: URL
     private let videosDir: URL
     private let facesDir: URL
@@ -78,9 +83,12 @@ final class LocalVaultStore {
     }
 
     func videoThumb(for item: SavedSwapVideo) -> UIImage? {
+        let key = ("v_" + item.thumbFileName) as NSString
+        if let cached = thumbCache.object(forKey: key) { return cached }
         let url = thumbsDir.appendingPathComponent(item.thumbFileName)
-        guard let data = try? Data(contentsOf: url) else { return nil }
-        return UIImage(data: data)
+        guard let data = try? Data(contentsOf: url), let img = UIImage(data: data) else { return nil }
+        thumbCache.setObject(img, forKey: key)
+        return img
     }
 
     func archiveSwappedVideo(from tempURL: URL, title: String) async -> SavedSwapVideo? {
@@ -154,9 +162,12 @@ final class LocalVaultStore {
 
     func faceThumb(fileName: String?) -> UIImage? {
         guard let name = fileName else { return nil }
+        let key = ("f_" + name) as NSString
+        if let cached = thumbCache.object(forKey: key) { return cached }
         let url = facesDir.appendingPathComponent(name)
-        guard let data = try? Data(contentsOf: url) else { return nil }
-        return UIImage(data: data)
+        guard let data = try? Data(contentsOf: url), let img = UIImage(data: data) else { return nil }
+        thumbCache.setObject(img, forKey: key)
+        return img
     }
 
     @discardableResult
