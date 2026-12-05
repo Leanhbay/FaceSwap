@@ -108,23 +108,22 @@ final class SwapViewModel: ObservableObject {
         o.faceEditor = options.faceEditor
         switch preset {
         case .ultraMax:
-            // v12.1: Force every bundled AI engine (SCRFD + 2DFAN4 + XSeg 1&3 + BiSeNet + HyperSwap 512 + GPEN-512 + CodeFormer + LivePortrait + SPAN x4)
             autoAITuning = false
-            // v13.1 Turbo Siêu Thực: 1-pass HyperSwap 256 + 4-tier occlusion + 20 VFX + Face-Only SPAN x4 (6x faster, razor sharp!)
+            // v16.5 Pure Identity Lock: ReSwapper 256 + crisp 42% RestoreFormer++ + zero target-feature ghosting!
             o.detailBoost2x = false
             o.useCodeFormer = false
             o.codeFormerFidelity = 0.68
-            o.enhancerBlend = 0.82
+            o.enhancerBlend = 0.42
             o.frameEnhancer = false
             o.frameEnhancerBlend = 0.38
             o.twoPassTracking = true
             o.dense68Landmarks = true
             o.xsegOcclusion = true
             o.bisenetRegion = true
-            o.differencingMask = true
+            o.differencingMask = false
             o.glassesReflection = true
-            o.expressionRestorer = true
-            o.expressionFactor = 0.88
+            o.expressionRestorer = false
+            o.expressionFactor = 0.65
             o.laplacianBlend = true
             o.opticalFlowSmooth = true
             o.mklColorTransfer = true
@@ -133,51 +132,62 @@ final class SwapViewModel: ObservableObject {
             o.defocusMatch = true
             o.spectralReGrain = true
             o.identityAnchor = true
-            o.restoreEyes = true
-            o.restoreEyesBlend = 0.28
-            o.textureTransfer = 0.40
-            o.sharpenStrength = 0.48
+            o.restoreEyes = false
+            o.restoreEyesBlend = 0.12
+            o.gazeAlignment = false
+            o.makeupTransfer = 0.08
+            o.textureTransfer = 0.14
+            o.sharpenStrength = 0.42
             o.maskBlur = 0.25
             o.blendStrength = 1.00
-            autoTuneSummary = "Lean Pro Turbo: 1 lượt 256px + Tách vật cản ANE song song (siêu tốc, chống huỷ)"
+            autoTuneSummary = "Pure Identity Pro: Giữ 100% ngũ quan nguồn + tách vật cản song song"
         case .realistic:
             o.detailBoost2x = false
             o.twoPassTracking = true
-            o.expressionRestorer = true
-            o.expressionFactor = 0.85
+            o.expressionRestorer = false
+            o.enhancerBlend = 0.38
             o.laplacianBlend = true
             o.opticalFlowSmooth = true
-            o.restoreEyesBlend = 0.28
-            o.textureTransfer = 0.34
-            o.sharpenStrength = 0.44
+            o.restoreEyes = false
+            o.restoreEyesBlend = 0.12
+            o.gazeAlignment = false
+            o.makeupTransfer = 0.08
+            o.textureTransfer = 0.14
+            o.sharpenStrength = 0.40
             o.maskBlur = 0.28
             o.blendStrength = 1.00
         case .closeUp512:
             o.detailBoost2x = true
             o.twoPassTracking = true
-            o.expressionRestorer = true
-            o.expressionFactor = 0.88
+            o.expressionRestorer = false
+            o.enhancerBlend = 0.50
             o.laplacianBlend = true
             o.opticalFlowSmooth = true
-            o.restoreEyesBlend = 0.26
-            o.textureTransfer = 0.38
-            o.sharpenStrength = 0.48
+            o.restoreEyes = false
+            o.restoreEyesBlend = 0.12
+            o.gazeAlignment = false
+            o.makeupTransfer = 0.08
+            o.textureTransfer = 0.14
+            o.sharpenStrength = 0.44
             o.maskBlur = 0.25
             o.blendStrength = 1.00
         case .glassesHair:
             o.detailBoost2x = false
             o.twoPassTracking = true
-            o.expressionRestorer = true
-            o.expressionFactor = 0.82
+            o.expressionRestorer = false
+            o.enhancerBlend = 0.40
             o.xsegOcclusion = true
             o.bisenetRegion = true
             o.glassesReflection = true
             o.differencingMask = true
             o.laplacianBlend = true
             o.opticalFlowSmooth = true
-            o.restoreEyesBlend = 0.28
-            o.textureTransfer = 0.34
-            o.sharpenStrength = 0.44
+            o.restoreEyes = false
+            o.restoreEyesBlend = 0.12
+            o.gazeAlignment = false
+            o.makeupTransfer = 0.08
+            o.textureTransfer = 0.14
+            o.sharpenStrength = 0.40
             o.maskBlur = 0.24
             o.blendStrength = 1.00
         }
