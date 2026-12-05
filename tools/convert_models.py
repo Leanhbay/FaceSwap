@@ -740,12 +740,26 @@ def main():
     # 5. SPAN Kendata x4 (~1 MB FP16 ANE — used for still photos & optional manual super-res)
     try_optional_model(SPAN_X4_URLS, work / "span_kendata_x4.onnx", out / "span_x4.mlpackage", size=128, min_bytes=500_000, out_root=out, expect_non_black=True)
 
-    # 6. Optional RestoreFormer++ 512px (Mixed-FP16 ~147 MB — dead-weight lp_* / xseg_3 / fan68 / codeformer removed in v14.0!)
+    # 6. Optional RestoreFormer++ 512px (Mixed-FP16 ~147 MB)
     if args.with_enhancer:
         try_optional_model(
             RESTOREFORMER_PP_URLS, work / "restoreformer_pp.onnx", out / "restoreformer_pp.mlpackage",
             size=512, min_bytes=150_000_000, out_root=out, expect_non_black=True, allow_fp32_fallback=False
         )
+
+    # 7. v16.8 LivePortrait 3-Model Neural Expression Restorer (~110 MB FP16 total, all-or-nothing so zero dead weight!)
+    lp_f_pkg = out / "lp_feature.mlpackage"
+    lp_m_pkg = out / "lp_motion.mlpackage"
+    lp_g_pkg = out / "lp_generator.mlpackage"
+    lp_ok = try_optional_model(LP_FEATURE_URLS, work / "lp_feature.onnx", lp_f_pkg, size=256, min_bytes=5_000_000, out_root=out, allow_fp32_fallback=False)
+    if lp_ok:
+        lp_ok = try_optional_model(LP_MOTION_URLS, work / "lp_motion.onnx", lp_m_pkg, size=256, min_bytes=20_000_000, out_root=out, allow_fp32_fallback=False)
+    if lp_ok:
+        lp_ok = try_optional_model(LP_GENERATOR_URLS, work / "lp_generator.onnx", lp_g_pkg, size=None, min_bytes=50_000_000, out_root=out, allow_fp32_fallback=False)
+    if not lp_ok:
+        log("LivePortrait 3-model chưa đủ bộ -> dọn sạch lp_* để không tốn dung lượng IPA")
+        for p in (lp_f_pkg, lp_m_pkg, lp_g_pkg):
+            shutil.rmtree(p, ignore_errors=True)
 
     log("--- kết quả trọn bộ model FaceSwap Pro iOS v12.0 ---")
     total_bytes = 0
