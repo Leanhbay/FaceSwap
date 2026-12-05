@@ -128,10 +128,12 @@ final class ExpressionRestorer {
         let cfg = MLModelConfiguration()
         cfg.computeUnits = .cpuAndGPU
 
-        let fMod = FaceModels.lpFeature.flatMap { try? MLModel(contentsOf: $0, configuration: cfg) }
-        let mMod = FaceModels.lpMotion.flatMap { try? MLModel(contentsOf: $0, configuration: cfg) }
-        let gMod = FaceModels.lpGenerator.flatMap { try? MLModel(contentsOf: $0, configuration: cfg) }
-        self.stitcherModel = FaceModels.lpStitcher.flatMap { try? MLModel(contentsOf: $0, configuration: cfg) }
+        // v14.0 Anti-OOM Guard: NEVER load partial lp_feature/lp_motion/lp_stitcher into RAM unless lp_generator is also bundled!
+        let canRunLP = FaceModels.hasExpressionRestorer
+        let fMod = canRunLP ? FaceModels.lpFeature.flatMap { try? MLModel(contentsOf: $0, configuration: cfg) } : nil
+        let mMod = canRunLP ? FaceModels.lpMotion.flatMap { try? MLModel(contentsOf: $0, configuration: cfg) } : nil
+        let gMod = canRunLP ? FaceModels.lpGenerator.flatMap { try? MLModel(contentsOf: $0, configuration: cfg) } : nil
+        self.stitcherModel = canRunLP ? FaceModels.lpStitcher.flatMap { try? MLModel(contentsOf: $0, configuration: cfg) } : nil
 
         if let fMod, let mMod, let gMod,
            let fIn = fMod.modelDescription.inputDescriptionsByName.first?.key,

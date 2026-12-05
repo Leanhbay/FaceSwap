@@ -931,7 +931,7 @@ enum AutoSceneCalibrator {
         opts.dense68Landmarks = true
         opts.xsegOcclusion = true
         opts.bisenetRegion = true
-        opts.useCodeFormer = true
+        opts.useCodeFormer = false
         opts.codeFormerFidelity = 0.68
         opts.identityAnchor = true
         opts.expressionRestorer = true
@@ -951,12 +951,12 @@ enum AutoSceneCalibrator {
 
         // 1. Face Size Calibration (v13.1 Turbo Realism: 1-pass 256px + Face-Only SPAN x4 for crisp speed; 4-tile 512px only if macro >= 320px)
         if avgPx >= 140 {
-            opts.detailBoost2x = (avgPx >= 320)
+            opts.detailBoost2x = false
             opts.sharpenStrength = 0.48
             opts.textureTransfer = 0.38
             opts.maskBlur = 0.25
             opts.enhancerBlend = 0.84
-            opts.frameEnhancer = true
+            opts.frameEnhancer = false
             opts.frameEnhancerBlend = (avgSharp < 0.025) ? 0.50 : 0.42
             tags.append(avgPx >= 320 ? "Macro \(Int(avgPx))px · 512px" : "Turbo Siêu Thực \(Int(avgPx))px")
             presetLabel = "AI Tối Đa"

@@ -70,7 +70,7 @@ struct SwapOptions {
     var gazeAlignment: Bool = true       // [10] 3D-aware eye pupil gaze alignment
     var differencingMask: Bool = false   // [11] VisoMaster differencing mask for fine accessories
     var autoRotation: Bool = true        // [12] Auto-rotate 90/180/270 deg for lying/tilted faces
-    var useCodeFormer: Bool = true       // v12.1 Full AI Max: CodeFormer Transformer 512x512 ON by default
+    var useCodeFormer: Bool = false      // v14.0 Lean Pro: opt-in when bundled
     var codeFormerFidelity: Float = 0.68 // [13] CodeFormer fidelity weight w (0..1)
     var identityAnchor: Bool = true      // [14] Closed-loop ArcFace identity drift guard
     var sceneMarkers: [SceneMarker] = [] // [18] Per-scene keyframe markers
@@ -80,7 +80,7 @@ struct SwapOptions {
     var expressionFactor: Float = 0.88   // v12.1 Full AI Max: LivePortrait 6-model expression transfer
     var expressionUpperFace: Bool = true // Restore eyes & brows
     var expressionLowerFace: Bool = true // Restore mouth & chin
-    var frameEnhancer: Bool = true       // v12.1 Full AI Max: SPAN x4 tiled super-resolution ON by default
+    var frameEnhancer: Bool = false      // v14.0 Lean Pro: OFF by default for fast video (use for still photos or manual toggle)
     var frameEnhancerBlend: Float = 0.45 // v13.1 Turbo Realism: Face-Only SPAN x4 crispness
     var maskBlur: Float = 0.25           // Tight cinematic jaw/cheek feathering
     var sharpenStrength: Float = 0.46
@@ -522,7 +522,6 @@ final class VideoPipeline {
 
         // FaceFusion Composable Mask Engine (Box Mask + XSeg Occluder + BiSeNet 19-Class Parser)
         let masker = FaceFusionMasker()
-        let matAnyoneMasker = TemporalMatAnyoneMasker()
         let landmarker68: DenseFaceLandmarker? = options.dense68Landmarks ? DenseFaceLandmarker() : nil
         let expressionRestorer: ExpressionRestorer? = options.expressionRestorer ? ExpressionRestorer() : nil
         let frameEnhancer: FrameEnhancer? = (options.frameEnhancer && options.frameEnhancerBlend > 0.01) ? FrameEnhancer() : nil
@@ -682,7 +681,6 @@ final class VideoPipeline {
                                 prevOrigCache.removeAll()
                                 prevMaskCache.removeAll()
                                 cleanOrigCache.removeAll()
-                                matAnyoneMasker.reset()
                                 metalProcessor.resetColorTemporalState()
                             }
                         }
@@ -707,9 +705,6 @@ final class VideoPipeline {
                         }
                         // v9.5 Back-to-Front Depth Ordering: paste smaller (farther) faces first, larger (closer) faces on top!
                         let matches = rawMatches.sorted { $0.face.area < $1.face.area }
-                        if !matches.isEmpty && options.xsegOcclusion {
-                            matAnyoneMasker.processFrame(dst)
-                        }
 
                         for m in matches {
                             swappedFaceBoxes.append(m.face.box)
@@ -755,9 +750,6 @@ final class VideoPipeline {
                                         }
                                         if options.xsegOcclusion, let sm = masker.createSelfieMulticlassMask(origPlanarRGB: orig512, size: 512) {
                                             for i in 0..<mask.count { mask[i] = min(mask[i], sm[i]) }
-                                        }
-                                        if options.xsegOcclusion {
-                                            matAnyoneMasker.applyTemporalHairMatte(mask: &mask, toFace: to512, frameWidth: outW, frameHeight: outH, size: 512)
                                         }
                                         if options.contourMask, let cm = FaceFusionMasker.createLandmarkContourMask(contourPoints: m.face.contourPoints, toFace: to512, size: 512, blur: options.maskBlur) {
                                             for i in 0..<mask.count { mask[i] = min(mask[i], cm[i]) }
@@ -974,9 +966,6 @@ final class VideoPipeline {
                                         if let sm = parSelfie {
                                             for i in 0..<mask.count { mask[i] = min(mask[i], sm[i]) }
                                         }
-                                        if options.xsegOcclusion {
-                                            matAnyoneMasker.applyTemporalHairMatte(mask: &mask, toFace: to256, frameWidth: outW, frameHeight: outH, size: 256)
-                                        }
                                         if options.contourMask, let cm = FaceFusionMasker.createLandmarkContourMask(contourPoints: m.face.contourPoints, toFace: to256, size: 256, blur: options.maskBlur) {
                                             for i in 0..<mask.count { mask[i] = min(mask[i], cm[i]) }
                                         }
@@ -1075,9 +1064,6 @@ final class VideoPipeline {
                                                                               lipSaturationBoost: options.lipSaturationBoost,
                                                                               makeupTransfer: options.makeupTransfer)
                                         // [10] 3D-Aware Eye Gaze Alignment
-                                        if options.gazeAlignment {
-                                            CinemaVFXEngine.applyGazeAlignment(orig: activeOrig, gen: &face, size: outSize, strength: 0.55, eyeOpenRatio: m.face.expression.eyeOpenRatio)
-                                        }
                                         // v9.9 GaussianAvatars-inspired 3D Eye Catchlight + Teeth + Nose-Bridge Depth Lock
                                         CinemaVFXEngine.apply3DMicroFeatureLock(
                                             orig: activeOrig, gen: &face, mask: activeMask, size: outSize,
@@ -1165,14 +1151,6 @@ final class VideoPipeline {
                                         prevFaceCache[m.targetIndex] = face
                                         prevOrigCache[m.targetIndex] = activeOrig
                                         // v9.5: Disney Local Contrast Normalization (#8) + Optical Chroma 4:2:0 & Lens CA Match (#7)
-                                        if options.colorMatch {
-                                            CinemaVFXEngine.applyLocalContrastNorm(orig: activeOrig, gen: &face, mask: activeMask, size: outSize, strength: 0.32)
-                                        }
-                                        CinemaVFXEngine.applyOpticalChromaAndAberrationMatch(
-                                            orig: activeOrig, gen: &face, mask: activeMask, size: outSize,
-                                            frameNormX: Float(m.face.center.x / CGFloat(max(1, outW))),
-                                            frameNormY: Float(m.face.center.y / CGFloat(max(1, outH)))
-                                        )
                                         // v10.6 Final-Stage Skin-Pore & Crisp Finish right before Laplacian PasteBack!
                                         CinemaVFXEngine.applyFinalSkinPoreAndCrispFinish(
                                             orig: activeOrig, gen: &face, mask: activeMask, size: outSize,
@@ -1238,9 +1216,6 @@ final class VideoPipeline {
                                     }
                                     if options.xsegOcclusion, let sm = masker.createSelfieMulticlassMask(origPlanarRGB: orig128, size: 128) {
                                         for i in 0..<cMask.count { cMask[i] = min(cMask[i], sm[i]) }
-                                    }
-                                    if options.xsegOcclusion {
-                                        matAnyoneMasker.applyTemporalHairMatte(mask: &cMask, toFace: to128, frameWidth: outW, frameHeight: outH, size: 128)
                                     }
                                     if options.bisenetRegion, let rm = masker.createRegionMask(origPlanarRGB: orig128, size: 128, preserveInnerMouth: options.preserveInnerMouth) {
                                         for i in 0..<cMask.count { cMask[i] = min(cMask[i], rm[i]) }
