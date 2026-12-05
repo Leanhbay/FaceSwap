@@ -45,7 +45,13 @@ HYPERSWAP_URLS = [
     "https://huggingface.co/facefusion/models-3.3.0/resolve/main/hyperswap_1a_256.onnx",
 ]
 
-XSEG1_URLS = ["https://huggingface.co/facefusion/models-3.1.0/resolve/main/xseg_1.onnx"]
+XSEG1_URLS = [
+    "https://huggingface.co/facefusion/models-3.1.0/resolve/main/xseg_1.onnx",
+    "https://huggingface.co/Rookiehan/facefusion/resolve/d8a1f4006b0e1e3318ab883a5858eb0037d77c98/face_occluder.onnx",
+]
+SELFIE_MULTICLASS_URLS = [
+    "https://huggingface.co/senty-au/selfie_multiclass_256x256-ONNX/resolve/main/onnx/model.onnx",
+]
 XSEG3_URLS = ["https://huggingface.co/facefusion/models-3.2.0/resolve/main/xseg_3.onnx"]
 BISENET_URLS = [
     "https://huggingface.co/facefusion/models-3.0.0/resolve/main/bisenet_resnet_34.onnx",
@@ -452,6 +458,9 @@ def main():
         if not run_isolated_convert(ins_onnx, out / "inswapper.mlpackage", size=128, fp32=True, expect_non_black=True):
             raise SystemExit("Lỗi chuyển inswapper_128")
         ins_onnx.unlink(missing_ok=True)
+
+    # 3a. MediaPipe Selfie Multiclass 256 (6-class: hair / body-skin hands / face-skin / clothes / accessories, ~8 MB FP16 ANE!)
+    try_optional_model(SELFIE_MULTICLASS_URLS, work / "selfie_multiclass.onnx", out / "selfie_multiclass.mlpackage", size=256, min_bytes=5_000_000, out_root=out)
 
     # 3. Dual XSeg Occluders (XSeg-1 + XSeg-3) — critical for hair/hands/glasses occlusion
     try_optional_model(XSEG1_URLS, work / "xseg_1.onnx", out / "xseg_1.mlpackage", size=256, min_bytes=40_000_000, out_root=out)
