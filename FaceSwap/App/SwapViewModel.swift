@@ -224,10 +224,7 @@ final class SwapViewModel: ObservableObject {
 
     init() {
         reloadVault()
-        // v15.4: Defer notification prompt until after UIWindow is live (prevents early launch crash on sideloaded IPAs)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-            BackgroundRenderManager.shared.requestNotificationPermission()
-        }
+        // v16.3 Anti-Crash: NEVER invoke UNUserNotificationCenter during app launch (prevents SIGABRT/SIGTRAP on sideloaded IPAs).
     }
 
     func reloadVault() {
