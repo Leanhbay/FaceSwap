@@ -20,28 +20,45 @@ struct VideoPicker: UIViewControllerRepresentable {
         return vc
     }
 
-    func updateUIViewController(_ uiViewController: PHPickerViewController, context: Context) {}
+    func updateUIViewController(_ uiViewController: PHPickerViewController, context: Context) {
+        context.coordinator.onPick = onPick
+    }
 
     func makeCoordinator() -> Coordinator { Coordinator(onPick: onPick) }
 
+    /// v14.1: Cleans up stale temporary input/export videos so tmp/ never fills iPhone storage.
+    private static func cleanupStaleTempVideos() {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory
+        guard let items = try? fm.contentsOfDirectory(at: tmp, includingPropertiesForKeys: [.contentModificationDateKey], options: .skipsHiddenFiles) else { return }
+        let cutoff = Date().addingTimeInterval(-300) // >5 min old
+        for u in items {
+            let name = u.lastPathComponent
+            guard name.hasPrefix("input-") || name.hasPrefix("FaceSwapPro-") || name.hasPrefix("video_part_") else { continue }
+            let mod = (try? u.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            if mod < cutoff { try? fm.removeItem(at: u) }
+        }
+    }
 
     final class Coordinator: NSObject, PHPickerViewControllerDelegate {
-        let onPick: (URL) -> Void
+        var onPick: (URL) -> Void
         init(onPick: @escaping (URL) -> Void) { self.onPick = onPick }
 
         func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
+            let callback = self.onPick
             picker.dismiss(animated: true)
             guard let provider = results.first?.itemProvider,
                   provider.hasItemConformingToTypeIdentifier(UTType.movie.identifier) else { return }
             provider.loadFileRepresentation(forTypeIdentifier: UTType.movie.identifier) { url, _ in
                 guard let url = url else { return }
+                VideoPicker.cleanupStaleTempVideos()
                 let ext = url.pathExtension.isEmpty ? "mov" : url.pathExtension
                 let dest = FileManager.default.temporaryDirectory
                     .appendingPathComponent("input-\(UUID().uuidString).\(ext)")
                 try? FileManager.default.removeItem(at: dest)
                 do {
                     try FileManager.default.copyItem(at: url, to: dest)
-                    DispatchQueue.main.async { self.onPick(dest) }
+                    DispatchQueue.main.async { callback(dest) }
                 } catch {
                     return
                 }
