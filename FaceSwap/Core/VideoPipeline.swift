@@ -98,7 +98,7 @@ struct SwapOptions {
     var frameEnhancer: Bool = false      // v14.0 Lean Pro: OFF by default for fast video (use for still photos or manual toggle)
     var frameEnhancerBlend: Float = 0.45 // v13.1 Turbo Realism: Face-Only SPAN x4 crispness
     var maskBlur: Float = 0.25           // Tight cinematic jaw/cheek feathering
-    var sharpenStrength: Float = 0.46
+    var sharpenStrength: Float = 0.24
     var enhancerBlend: Float = 0.48      // v16.6 Ultra-Detail Pure Identity: razor-sharp 512px eyes/pores without FFHQ identity drift!
     var skinSmoothing: Float = 0.0       // 0..1
     var faceBrightness: Float = 0.0      // -0.5..+0.5
@@ -150,7 +150,7 @@ final class TargetTracker {
         lastRollRad = targets.map { _ -> CGFloat? in nil }
         kalmanBoxes = targets.map { _ in KalmanBox2D() }
         // Tighter One-Euro cutoff eliminates micro-jitter while keeping fast head turns responsive
-        euroFilters = targets.map { _ in FSOneEuroFilterBridge(pointCount: 5, minCutoff: 1.15, beta: 0.12) }
+        euroFilters = targets.map { _ in FSOneEuroFilterBridge(pointCount: 5, minCutoff: 2.20, beta: 0.35) }
         landmarkHistory3 = targets.map { _ in [] }
         misses = targets.map { _ in 0 }
         embeddings = targets.map { $0.embedding }
@@ -381,17 +381,24 @@ final class TargetTracker {
                         lastEyeDist[t] = nil
                     }
                 }
-                // v16.6 Median-3 Spike Rejector: eliminates 1-frame landmark jitter before One-Euro smoothing (zero lag on real turns!)
+                // v17.0 Zero-Lag Spike-Only Filter: tracks real head turns with 0-frame lag while rejecting single-frame glitch spikes!
                 var stabilizedRaw = f.points
                 if f.points.count == 5 {
                     landmarkHistory3[t].append(f.points)
                     if landmarkHistory3[t].count > 3 { landmarkHistory3[t].removeFirst() }
                     if landmarkHistory3[t].count == 3 {
                         let p0 = landmarkHistory3[t][0], p1 = landmarkHistory3[t][1], p2 = landmarkHistory3[t][2]
+                        let faceScale = max(24.0, max(f.box.width, f.box.height))
+                        let spikeThresh = max(4.5, faceScale * 0.045)
                         for k in 0..<5 {
-                            let xs = [p0[k].x, p1[k].x, p2[k].x].sorted()
-                            let ys = [p0[k].y, p1[k].y, p2[k].y].sorted()
-                            stabilizedRaw[k] = CGPoint(x: xs[1], y: ys[1])
+                            let predX = 2.0 * p1[k].x - p0[k].x
+                            let predY = 2.0 * p1[k].y - p0[k].y
+                            let err = hypot(p2[k].x - predX, p2[k].y - predY)
+                            if err > spikeThresh {
+                                let xs = [p0[k].x, p1[k].x, p2[k].x].sorted()
+                                let ys = [p0[k].y, p1[k].y, p2[k].y].sorted()
+                                stabilizedRaw[k] = CGPoint(x: xs[1], y: ys[1])
+                            }
                         }
                     }
                 }
@@ -406,7 +413,7 @@ final class TargetTracker {
                             let ratio = curEye / prevEye
                             // Clamp per-frame scale change to +-3.5% unless big zoom/scene jump
                             if ratio > 0.72 && ratio < 1.38 {
-                                let clampedRatio = min(max(ratio, 0.965), 1.035)
+                                let clampedRatio = min(max(ratio, 0.90), 1.10)
                                 let targetEye = prevEye * clampedRatio
                                 let scaleAdj = targetEye / curEye
                                 var cx: CGFloat = 0, cy: CGFloat = 0
@@ -415,7 +422,7 @@ final class TargetTracker {
                                 filtered = filtered.map {
                                     CGPoint(x: cx + ($0.x - cx) * scaleAdj, y: cy + ($0.y - cy) * scaleAdj)
                                 }
-                                lastEyeDist[t] = prevEye * 0.72 + targetEye * 0.28
+                                lastEyeDist[t] = prevEye * 0.35 + targetEye * 0.65
                             } else {
                                 lastEyeDist[t] = curEye
                             }
@@ -431,8 +438,8 @@ final class TargetTracker {
                         var dRoll = curRoll - prevRoll
                         while dRoll > .pi { dRoll -= 2.0 * .pi }
                         while dRoll < -.pi { dRoll += 2.0 * .pi }
-                        if abs(dRoll) > 0.085 && abs(dRoll) < 0.35 {
-                            let clampedDelta = min(max(dRoll, -0.085), 0.085)
+                        if abs(dRoll) > 0.20 && abs(dRoll) < 0.55 {
+                            let clampedDelta = min(max(dRoll, -0.20), 0.20)
                             let corr = clampedDelta - dRoll
                             let cA = cos(corr), sA = sin(corr)
                             var rcx: CGFloat = 0, rcy: CGFloat = 0
@@ -1271,11 +1278,11 @@ final class VideoPipeline {
                                         }
                                         // [04] MKL 3x3 Covariance Color Transfer (handles neon / colored lights)
                                         if options.mklColorTransfer && options.colorMatch {
-                                            CinemaVFXEngine.applyMKLColorTransfer(orig: activeOrig, gen: &face, mask: activeMask, size: outSize, blend: 0.55)
+                                            CinemaVFXEngine.applyMKLColorTransfer(orig: activeOrig, gen: &face, mask: activeMask, size: outSize, blend: 0.38)
                                         }
                                         // [06] Physics-Guided 2.5D Cast-Shadow & Specular Relighting
                                         if options.physicsRelighting && speedMode != .turbo {
-                                            CinemaVFXEngine.applyPhysicsRelighting(orig: activeOrig, gen: &face, mask: activeMask, size: outSize, strength: 0.42)
+                                            CinemaVFXEngine.applyPhysicsRelighting(orig: activeOrig, gen: &face, mask: activeMask, size: outSize, strength: 0.22)
                                         }
                                         // [08] & [09] Per-Part Lip Grading + Layered Makeup Preservation (only when enabled)
                                         if options.makeupTransfer > 0.01 || abs(options.lipSaturationBoost) > 0.01 {
@@ -1379,16 +1386,16 @@ final class VideoPipeline {
                                         // [01] Directional Shutter Motion Blur Matching from zero-phase central-difference velocity
                                         if options.motionBlurMatch {
                                             let scaleF = Float(activeToFace.scale)
-                                            CinemaVFXEngine.applyMotionBlurMatch(gen: &face, size: outSize, vx: Float(m.vx) * scaleF, vy: Float(m.vy) * scaleF, strength: 0.65)
+                                            CinemaVFXEngine.applyMotionBlurMatch(gen: &face, size: outSize, vx: Float(m.vx) * scaleF, vy: Float(m.vy) * scaleF, strength: 0.22)
                                         }
                                         // [03] Reality-Referenced Spectral ISO Re-Graining
                                         if options.spectralReGrain && speedMode != .turbo {
-                                            CinemaVFXEngine.applySpectralReGrain(orig: activeOrig, gen: &face, mask: activeMask, size: outSize, frameSeed: frameIndex, strength: 0.55)
+                                            CinemaVFXEngine.applySpectralReGrain(orig: activeOrig, gen: &face, mask: activeMask, size: outSize, frameSeed: frameIndex, strength: 0.18)
                                         }
                                         if options.temporalSmooth, let prev = prevFaceCache[m.targetIndex], prev.count == face.count {
                                             if options.opticalFlowSmooth, let prevO = prevOrigCache[m.targetIndex], prevO.count == activeOrig.count {
                                                 // v9.3: Single unified Optical-Flow + Per-Part Adaptive Alpha pass (zero double-lag!)
-                                                metalProcessor.opticalFlowStabilize(current: &face, previous: prev, currOrig: activeOrig, prevOrig: prevO, size: outSize, alpha: 0.58)
+                                                metalProcessor.opticalFlowStabilize(current: &face, previous: prev, currOrig: activeOrig, prevOrig: prevO, size: outSize, alpha: 0.78)
                                             } else {
                                                 ImageOps.perPartTemporalStabilize(current: &face, previous: prev, size: outSize)
                                             }
@@ -1398,14 +1405,10 @@ final class VideoPipeline {
                                         // v9.5: Disney Local Contrast Normalization (#8) + Optical Chroma 4:2:0 & Lens CA Match (#7)
                                         // v10.6 Final-Stage Skin-Pore & Crisp Finish right before Laplacian PasteBack!
                                         // v16.6 Ultra-Detail Pure-Source Micro-Contrast: razor-sharp iris/lashes/brows/lips/pores with ZERO target-person bleed!
+                                        // v17.0 Clean Micro-Detail: single balanced GPU pass (removed redundant double-sharpen to eliminate noise/artifacts!)
                                         metalProcessor.pureSourceMicroDetail(
                                             gen: &face, mask: activeMask, size: outSize,
-                                            strength: speedMode == .ultraQuality ? 0.50 : 0.42
-                                        )
-                                        CinemaVFXEngine.applyFinalSkinPoreAndCrispFinish(
-                                            orig: activeOrig, gen: &face, mask: activeMask, size: outSize,
-                                            poreStrength: 0.0,
-                                            crispAmount: 0.14
+                                            strength: speedMode == .ultraQuality ? 0.34 : 0.28
                                         )
                                         // v15.1 Core Face Solidity Lock: starts below bangs tips (0.38..0.80) & never overwrites hair/bangs (cur > 0.56)!
                                         let invSolidS = 1.0 / Float(outSize)
