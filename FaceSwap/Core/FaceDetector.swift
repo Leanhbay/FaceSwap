@@ -115,7 +115,7 @@ final class FaceDetector {
             faces = rescueWithSCRFD(pixelBuffer: pixelBuffer, existing: faces, width: w, height: h)
             faces = rescueAndRefineSmallFaces(pixelBuffer: pixelBuffer, existing: faces, width: w, height: h, allowTiledSearch: true)
         }
-        return faces.sorted { $0.area > $1.area }
+        return Self.deduplicateByEyeCenter(faces).sorted { $0.area > $1.area }
     }
 
     /// v10.0: Stateless per-frame VNImageRequestHandler (NEVER gets stuck on recycled pixel buffers or long videos!)
@@ -181,7 +181,38 @@ final class FaceDetector {
                 return f
             }
         }
-        return faces.sorted { $0.area > $1.area }
+        return Self.deduplicateByEyeCenter(faces).sorted { $0.area > $1.area }
+    }
+
+    /// v15.5 Anti-Double-Face Eye-Center NMS: removes duplicate Vision + SCRFD boxes for the same person
+    /// even when box IoU is low due to head tilt or partial occlusion.
+    private static func deduplicateByEyeCenter(_ faces: [DetectedFace]) -> [DetectedFace] {
+        guard faces.count > 1 else { return faces }
+        let ordered = faces.sorted { ($0.score * Float(max(1.0, $0.area))) > ($1.score * Float(max(1.0, $1.area))) }
+        var kept: [DetectedFace] = []
+        for f in ordered {
+            var isDup = false
+            for k in kept {
+                if Self.iou(f.box, k.box) > 0.38 {
+                    isDup = true
+                    break
+                }
+                if f.points.count >= 2 && k.points.count >= 2 {
+                    let fMidX = (f.points[0].x + f.points[1].x) * 0.5
+                    let fMidY = (f.points[0].y + f.points[1].y) * 0.5
+                    let kMidX = (k.points[0].x + k.points[1].x) * 0.5
+                    let kMidY = (k.points[0].y + k.points[1].y) * 0.5
+                    let kEyeDist = max(12.0, hypot(k.points[1].x - k.points[0].x, k.points[1].y - k.points[0].y))
+                    let dEyes = hypot(fMidX - kMidX, fMidY - kMidY)
+                    if dEyes < kEyeDist * 0.45 {
+                        isDup = true
+                        break
+                    }
+                }
+            }
+            if !isDup { kept.append(f) }
+        }
+        return kept
     }
 
     /// v12.0 Hybrid Vision + SCRFD-10GF Neural Rescue:

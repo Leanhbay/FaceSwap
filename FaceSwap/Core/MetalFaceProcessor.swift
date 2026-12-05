@@ -108,7 +108,9 @@ final class MetalFaceProcessor {
         let gMean: SIMD3<Float>
         let gStd: SIMD3<Float>
         if let st = colorStates[targetIndex], abs(rawOM.x - st.origMean.x) < 18.0 {
-            let a: Float = 0.35
+            // v15.5 Anti-Flicker LAB EMA: ultra-steady (0.18) on normal blinks/hair motion, responsive (0.38) on lighting shifts
+            let lumaDiff = abs(rawOM.x - st.origMean.x)
+            let a: Float = lumaDiff < 12.0 ? 0.18 : 0.38
             oMean = st.origMean * (1 - a) + rawOM * a
             oStd  = st.origStd  * (1 - a) + rawOS * a
             gMean = st.genMean  * (1 - a) + rawGM * a

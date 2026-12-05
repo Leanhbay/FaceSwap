@@ -115,6 +115,7 @@ final class TargetTracker {
     private var lastFaces: [DetectedFace?]
     private var lastSmoothPoints: [[CGPoint]?]
     private var lastEyeDist: [CGFloat?]
+    private var lastRollRad: [CGFloat?]
     private var kalmanBoxes: [KalmanBox2D]
     private var euroFilters: [FSOneEuroFilterBridge]
     private var misses: [Int]
@@ -130,6 +131,7 @@ final class TargetTracker {
         lastFaces = targets.map { _ -> DetectedFace? in nil }
         lastSmoothPoints = targets.map { _ -> [CGPoint]? in nil }
         lastEyeDist = targets.map { _ -> CGFloat? in nil }
+        lastRollRad = targets.map { _ -> CGFloat? in nil }
         kalmanBoxes = targets.map { _ in KalmanBox2D() }
         // Tighter One-Euro cutoff eliminates micro-jitter while keeping fast head turns responsive
         euroFilters = targets.map { _ in FSOneEuroFilterBridge(pointCount: 5, minCutoff: 1.15, beta: 0.035) }
@@ -160,6 +162,7 @@ final class TargetTracker {
             lastFaces[t] = nil
             lastSmoothPoints[t] = nil
             lastEyeDist[t] = nil
+            lastRollRad[t] = nil
             misses[t] = 0
             kalmanBoxes[t].reset()
             euroFilters[t].reset()
@@ -177,6 +180,19 @@ final class TargetTracker {
             lastFaces[t] = pm.face
             lastSmoothPoints[t] = pm.smoothPoints
             misses[t] = 0
+            // v15.5: Keep Kalman & One-Euro warm so any Pass 1 -> Pass 2 fallback has zero 1-frame jump!
+            _ = kalmanBoxes[t].update(box: pm.face.box)
+            if pm.smoothPoints.count >= 5 {
+                let nsPts = pm.smoothPoints.map { NSValue(cgPoint: $0) }
+                _ = euroFilters[t].filterPoints(nsPts, dt: 1.0 / 30.0)
+                let dx = pm.smoothPoints[1].x - pm.smoothPoints[0].x
+                let dy = pm.smoothPoints[1].y - pm.smoothPoints[0].y
+                let ed = hypot(dx, dy)
+                if ed > 4.0 {
+                    lastEyeDist[t] = ed
+                    lastRollRad[t] = atan2(dy, dx)
+                }
+            }
         }
     }
 
@@ -374,6 +390,32 @@ final class TargetTracker {
                             lastEyeDist[t] = curEye
                         }
                     }
+                    // v15.5 Roll Angle Clamp: suppresses spurious 1-frame rotational twist when hair/glasses occlude one eye!
+                    let rdx = filtered[1].x - filtered[0].x
+                    let rdy = filtered[1].y - filtered[0].y
+                    let curRoll = atan2(rdy, rdx)
+                    if let prevRoll = lastRollRad[t] {
+                        var dRoll = curRoll - prevRoll
+                        while dRoll > .pi { dRoll -= 2.0 * .pi }
+                        while dRoll < -.pi { dRoll += 2.0 * .pi }
+                        if abs(dRoll) > 0.085 && abs(dRoll) < 0.35 {
+                            let clampedDelta = min(max(dRoll, -0.085), 0.085)
+                            let corr = clampedDelta - dRoll
+                            let cA = cos(corr), sA = sin(corr)
+                            var rcx: CGFloat = 0, rcy: CGFloat = 0
+                            for pt in filtered { rcx += pt.x; rcy += pt.y }
+                            rcx /= CGFloat(filtered.count); rcy /= CGFloat(filtered.count)
+                            filtered = filtered.map { pt in
+                                let px = pt.x - rcx, py = pt.y - rcy
+                                return CGPoint(x: rcx + px * cA - py * sA, y: rcy + px * sA + py * cA)
+                            }
+                            lastRollRad[t] = prevRoll + clampedDelta
+                        } else {
+                            lastRollRad[t] = curRoll
+                        }
+                    } else {
+                        lastRollRad[t] = curRoll
+                    }
                 }
 
                 let updatedBox = misses[t] > 0 ? kalmanBoxes[t].reacquire(box: f.box, missedFrames: misses[t]) : kalmanBoxes[t].update(box: f.box)
@@ -414,7 +456,7 @@ final class TargetTracker {
                     let fade = max(0.25, 1.0 - Double(misses[t] - 1) * 0.18)
                     result.append((targetIndex: t, face: shiftedFace, smoothPoints: shiftedPts, coastFade: fade, isRealDetection: false))
                 } else if misses[t] > 12 {
-                    boxes[t] = nil; lastFaces[t] = nil; lastSmoothPoints[t] = nil; lastEyeDist[t] = nil
+                    boxes[t] = nil; lastFaces[t] = nil; lastSmoothPoints[t] = nil; lastEyeDist[t] = nil; lastRollRad[t] = nil
                     kalmanBoxes[t].reset()
                     euroFilters[t].reset()
                 }
@@ -650,6 +692,7 @@ final class VideoPipeline {
         var prevOrigCache: [Int: [Float]] = [:]
         var prevMaskCache: [Int: [Float]] = [:]
         var cleanOrigCache: [Int: [Float]] = [:]
+        var use512State: [Int: Bool] = [:]
         let aneQueue = DispatchQueue(label: "com.faceswap.ane.parallel", qos: .userInitiated)
         var prevFrameLumaSample: [Float] = []
         metalProcessor.resetColorTemporalState()
@@ -718,6 +761,7 @@ final class VideoPipeline {
                                 prevOrigCache.removeAll()
                                 prevMaskCache.removeAll()
                                 cleanOrigCache.removeAll()
+                                use512State.removeAll()
                                 metalProcessor.resetColorTemporalState()
                             }
                         }
@@ -744,6 +788,10 @@ final class VideoPipeline {
                         let matches = rawMatches.sorted { $0.face.area < $1.face.area }
 
                         for m in matches {
+                            // v15.5 Anti-Double-Face Guard: never paste two targets onto the same overlapping face region!
+                            if swappedFaceBoxes.contains(where: { TargetTracker.iou($0, m.face.box) > 0.35 }) {
+                                continue
+                            }
                             swappedFaceBoxes.append(m.face.box)
                             // Collect closer/larger foreground heads for Mutual Inter-Face Occlusion Exclusion (#5)
                             let frontHeads = matches.filter { $0.targetIndex != m.targetIndex && $0.face.area > m.face.area * 1.05 }.map { $0.face.box }
@@ -995,9 +1043,13 @@ final class VideoPipeline {
                                             continue
                                         }
                                     }
-                                    // v13.3 Pre-Swap Clean Infill: lấp vùng bị tay/micro/kính che bằng ảnh mặt sạch trước khi gọi HyperSwap
+                                    // v13.3/v15.5 Velocity-Gated Pre-Swap Clean Infill: only infill when head is steady (relSpeed < 0.045)
+                                    // so fast turns never smear stale previous-angle pixels into HyperSwap!
                                     var swapInput256 = orig256
-                                    Self.applyPreSwapCleanInfill(orig: orig256, cleanCache: cleanOrigCache[m.targetIndex], prevMask: prevMaskCache[m.targetIndex], size: 256, out: &swapInput256)
+                                    let headRelSpeed = hypot(m.vx, m.vy) / max(32.0, max(m.face.box.width, m.face.box.height))
+                                    if headRelSpeed < 0.045 {
+                                        Self.applyPreSwapCleanInfill(orig: orig256, cleanCache: cleanOrigCache[m.targetIndex], prevMask: prevMaskCache[m.targetIndex], size: 256, out: &swapInput256)
+                                    }
                                     CinemaVFXEngine.preEnhanceTinyBlurryCrop(&swapInput256, size: 256, faceBoxWidth: m.face.box.width)
 
                                     // v13.3 Parallel ANE + Metal GPU Overlap: run BiSeNet + SelfieMulticlass + XSeg on Apple Neural Engine
@@ -1061,7 +1113,10 @@ final class VideoPipeline {
 
                                         let preVis = mask.reduce(Float(0), +) / Float(max(1, mask.count))
                                         let faceMaxDim = max(m.face.box.width, m.face.box.height)
-                                        let allow512Enhancer = (enhancer?.inputSize ?? 256) <= 256 || faceMaxDim >= 260.0
+                                        let was512 = use512State[m.targetIndex] ?? false
+                                        let next512 = was512 ? (faceMaxDim > 235.0) : (faceMaxDim >= 285.0)
+                                        use512State[m.targetIndex] = next512
+                                        let allow512Enhancer = (enhancer?.inputSize ?? 256) <= 256 || next512
                                         let effectiveGpenWeight: Float = (preVis < 0.18 || !allow512Enhancer) ? 0.0 : options.enhancerBlend
                                         var activeOrig = orig256
                                         var activeMask = mask
