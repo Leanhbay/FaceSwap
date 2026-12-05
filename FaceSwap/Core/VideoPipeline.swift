@@ -143,7 +143,7 @@ final class TargetTracker {
     /// True when at least one tracked target can safely coast across a 1-10 frame detection drop.
     var hasCoastableTargets: Bool {
         for t in 0..<boxes.count {
-            if misses[t] < 24, lastFaces[t] != nil, lastSmoothPoints[t] != nil { return true }
+            if misses[t] < 5, lastFaces[t] != nil, lastSmoothPoints[t] != nil { return true }
         }
         return false
     }
@@ -385,16 +385,18 @@ final class TargetTracker {
                 result.append((targetIndex: t, face: f, smoothPoints: filtered, coastFade: 1.0, isRealDetection: true))
             } else {
                 misses[t] += 1
-                // v12.5: Extended 24-frame Kalman-Predicted Velocity Coasting eliminates on/off face flashing!
-                if misses[t] <= 24, let lf = lastFaces[t], let lp = lastSmoothPoints[t] {
+                // v15.0 Anti-Ghost Coasting: max 5 frames with damped velocity so fast head turns NEVER stamp a ghost face!
+                if misses[t] <= 5, let lf = lastFaces[t], let lp = lastSmoothPoints[t] {
                     let prevBox = boxes[t] ?? lf.box
                     let predBox = kalmanBoxes[t].predict() ?? prevBox
-                    let dx = predBox.midX - prevBox.midX
-                    let dy = predBox.midY - prevBox.midY
+                    let maxStep = max(prevBox.width, prevBox.height) * 0.12
+                    let dx = min(max(predBox.midX - prevBox.midX, -maxStep), maxStep) * 0.65
+                    let dy = min(max(predBox.midY - prevBox.midY, -maxStep), maxStep) * 0.65
+                    let clampedBox = prevBox.offsetBy(dx: dx, dy: dy)
                     let shiftPt: (CGPoint) -> CGPoint = { CGPoint(x: $0.x + dx, y: $0.y + dy) }
                     let shiftedPts = lp.map(shiftPt)
                     let shiftedFace = DetectedFace(
-                        box: predBox,
+                        box: clampedBox,
                         points: lf.points.map(shiftPt),
                         contourPoints: lf.contourPoints.map(shiftPt),
                         innerMouthPoints: lf.innerMouthPoints.map(shiftPt),
@@ -406,12 +408,12 @@ final class TargetTracker {
                         yawDeg: lf.yawDeg,
                         pitchDeg: lf.pitchDeg
                     )
-                    boxes[t] = predBox
+                    boxes[t] = clampedBox
                     lastFaces[t] = shiftedFace
                     lastSmoothPoints[t] = shiftedPts
-                    let fade = misses[t] <= 18 ? 1.0 : max(0.60, 1.0 - Double(misses[t] - 18) * 0.065)
+                    let fade = max(0.25, 1.0 - Double(misses[t] - 1) * 0.18)
                     result.append((targetIndex: t, face: shiftedFace, smoothPoints: shiftedPts, coastFade: fade, isRealDetection: false))
-                } else if misses[t] > 32 {
+                } else if misses[t] > 12 {
                     boxes[t] = nil; lastFaces[t] = nil; lastSmoothPoints[t] = nil; lastEyeDist[t] = nil
                     kalmanBoxes[t].reset()
                     euroFilters[t].reset()
@@ -722,10 +724,10 @@ final class VideoPipeline {
                         prevFrameLumaSample = curLuma
 
                         let camShift = cameraMotion.estimateShift(framePtr: UnsafePointer(ptr), width: outW, height: outH, bpr: bpr)
-                        let rawMatches: [(targetIndex: Int, face: DetectedFace, smoothPoints: [CGPoint], coastFade: Double, vx: CGFloat, vy: CGFloat)]
+                        let rawMatches: [(targetIndex: Int, face: DetectedFace, smoothPoints: [CGPoint], coastFade: Double, vx: CGFloat, vy: CGFloat, isReal: Bool)]
                         if let pm = preMatches {
                             tracker.syncFromPreScan(pm)
-                            rawMatches = pm.map { ($0.targetIndex, $0.face, $0.smoothPoints, $0.coastFade, $0.vx, $0.vy) }
+                            rawMatches = pm.map { ($0.targetIndex, $0.face, $0.smoothPoints, $0.coastFade, $0.vx, $0.vy, $0.isRealDetection) }
                         } else {
                             rawMatches = tracker.update(
                                 faces: faces, dt: nominalDt,
@@ -735,7 +737,7 @@ final class VideoPipeline {
                                 camDx: camShift.dx, camDy: camShift.dy
                             ).map {
                                 let v = tracker.headVelocity(for: $0.targetIndex)
-                                return ($0.targetIndex, $0.face, $0.smoothPoints, $0.coastFade, v.vx, v.vy)
+                                return ($0.targetIndex, $0.face, $0.smoothPoints, $0.coastFade, v.vx, v.vy, $0.isRealDetection)
                             }
                         }
                         // v9.5 Back-to-Front Depth Ordering: paste smaller (farther) faces first, larger (closer) faces on top!
@@ -960,6 +962,23 @@ final class VideoPipeline {
                                     guard let to256 = FaceAlign.weightedSimilarity(from: m.smoothPoints, to: FaceAlign.template(size: 256), mouthOpenRatio: mouthOpenRatio5) else { continue }
                                     ImageOps.warpToFace(base: UnsafePointer(ptr), srcWidth: outW, srcHeight: outH, srcBPR: bpr,
                                                         dstToSrc: to256.inverse(), size: 256, out: &orig256)
+                                    // v15.0 Anti-Ghost Alignment Guard: if this frame is coasted/bridged (not a real detection)
+                                    // and the underlying crop shifted significantly from prevOrigCache, skip pasting to prevent a detached ghost face!
+                                    if !m.isReal, let prevO = prevOrigCache[m.targetIndex], prevO.count == orig256.count {
+                                        var madSum: Float = 0
+                                        var madCnt: Float = 0
+                                        let p256 = 256 * 256
+                                        for i in stride(from: 0, to: p256, by: 32) {
+                                            let dr: Float = abs(orig256[i] - prevO[i])
+                                            let dg: Float = abs(orig256[p256 + i] - prevO[p256 + i])
+                                            let db: Float = abs(orig256[2 * p256 + i] - prevO[2 * p256 + i])
+                                            madSum += (dr + dg + db) * 0.3333
+                                            madCnt += 1
+                                        }
+                                        if madCnt > 0 && (madSum / madCnt) > 0.14 {
+                                            continue
+                                        }
+                                    }
                                     // v13.3 Pre-Swap Clean Infill: lấp vùng bị tay/micro/kính che bằng ảnh mặt sạch trước khi gọi HyperSwap
                                     var swapInput256 = orig256
                                     Self.applyPreSwapCleanInfill(orig: orig256, cleanCache: cleanOrigCache[m.targetIndex], prevMask: prevMaskCache[m.targetIndex], size: 256, out: &swapInput256)

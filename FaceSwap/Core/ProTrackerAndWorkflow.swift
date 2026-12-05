@@ -556,11 +556,14 @@ enum TwoPassBidirectionalSmoother {
             for i in 0..<n {
                 if track[i]?.isRealDetection == true { firstReal = i; break }
             }
-            if firstReal > 0 && firstReal <= 30, let anchor = track[firstReal] {
+            // v15.0 Anti-Ghost Fix: NEVER freeze a stale face for 30 frames at video start/end when the head moves!
+            // Only hold <= 3 frames (0.1s) with gentle fade so fast turns never stamp a detached ghost face on cheek/neck.
+            if firstReal > 0 && firstReal <= 3, let anchor = track[firstReal] {
                 for k in 0..<firstReal where track[k] == nil {
+                    let dist = firstReal - k
                     track[k] = PreScannedTargetMatch(
                         targetIndex: t, face: anchor.face, smoothPoints: anchor.smoothPoints,
-                        coastFade: 1.0, isRealDetection: false, sceneId: anchor.sceneId, vx: 0, vy: 0
+                        coastFade: max(0.35, 1.0 - Double(dist) * 0.22), isRealDetection: false, sceneId: anchor.sceneId, vx: 0, vy: 0
                     )
                 }
             }
@@ -568,11 +571,12 @@ enum TwoPassBidirectionalSmoother {
             for i in stride(from: n - 1, through: 0, by: -1) {
                 if track[i]?.isRealDetection == true { lastReal = i; break }
             }
-            if lastReal >= 0 && (n - 1 - lastReal) > 0 && (n - 1 - lastReal) <= 30, let anchor = track[lastReal] {
+            if lastReal >= 0 && (n - 1 - lastReal) > 0 && (n - 1 - lastReal) <= 3, let anchor = track[lastReal] {
                 for k in (lastReal + 1)..<n where track[k] == nil {
+                    let dist = k - lastReal
                     track[k] = PreScannedTargetMatch(
                         targetIndex: t, face: anchor.face, smoothPoints: anchor.smoothPoints,
-                        coastFade: 1.0, isRealDetection: false, sceneId: anchor.sceneId, vx: 0, vy: 0
+                        coastFade: max(0.35, 1.0 - Double(dist) * 0.22), isRealDetection: false, sceneId: anchor.sceneId, vx: 0, vy: 0
                     )
                 }
             }
