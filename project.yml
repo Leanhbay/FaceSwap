@@ -2,7 +2,7 @@ name: FaceSwap
 options:
   bundleIdPrefix: com.leanhbay
   deploymentTarget:
-    iOS: "17.0"
+    iOS: "16.0"
   createIntermediateGroups: true
   groupSortPosition: top
 
@@ -13,14 +13,9 @@ settings:
     SWIFT_VERSION: "5.9"
     CLANG_CXX_LANGUAGE_STANDARD: "gnu++17"
     CLANG_CXX_LIBRARY: "libc++"
-    IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+    IPHONEOS_DEPLOYMENT_TARGET: "16.0"
     ENABLE_BITCODE: NO
     SWIFT_OPTIMIZATION_LEVEL: "-O"
-
-packages:
-  MatAnyone2Kit:
-    url: https://github.com/flowtyone/MatAnyone2Kit
-    branch: main
 
 targets:
   FaceSwap:
@@ -33,9 +28,6 @@ targets:
           - "**/H"
           - "**/F"
           - "**/G"
-    dependencies:
-      - package: MatAnyone2Kit
-        product: MatAnyoneKitCoreML
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.leanhbay.faceswap.pro
