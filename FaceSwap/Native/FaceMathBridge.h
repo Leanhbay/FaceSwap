@@ -17,4 +17,8 @@ NS_ASSUME_NONNULL_BEGIN
                                 targetPitchDeg:(double)targetPitchDeg;
 @end
 
+@interface FSSafeObjC : NSObject
++ (BOOL)tryBlock:(void (^)(void))block;
+@end
+
 NS_ASSUME_NONNULL_END
