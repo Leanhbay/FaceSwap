@@ -689,52 +689,19 @@ def main():
     # 3a. MediaPipe Selfie Multiclass 256 (6-class: hair / body-skin hands / face-skin / clothes / accessories, ~8 MB FP16 ANE!)
     try_optional_model(SELFIE_MULTICLASS_URLS, work / "selfie_multiclass.onnx", out / "selfie_multiclass.mlpackage", size=256, min_bytes=5_000_000, out_root=out)
 
-    # 3. Dual XSeg Occluders (XSeg-1 + XSeg-3) — critical for hair/hands/glasses occlusion
+    # 3. XSeg-1 Occluder (DirectOnnxModule -> ~35 MB FP16 ANE)
     try_optional_model(XSEG1_URLS, work / "xseg_1.onnx", out / "xseg_1.mlpackage", size=256, min_bytes=40_000_000, out_root=out)
-    try_optional_model(XSEG3_URLS, work / "xseg_3.onnx", out / "xseg_3.mlpackage", size=256, min_bytes=40_000_000, out_root=out)
 
-    # 4. BiSeNet ResNet-34/18 Face Parser
+    # 4. BiSeNet ResNet-34/18 19-Class Face Parser (~45 MB FP16 ANE)
     try_optional_model(BISENET_URLS, work / "bisenet.onnx", out / "bisenet_18.mlpackage", size=512, min_bytes=30_000_000, out_root=out)
 
-    # 5. 2DFAN4 68-Point 3D Landmarker
-    try_optional_model(FAN68_URLS, work / "2dfan4.onnx", out / "fan68.mlpackage", size=256, min_bytes=50_000_000, out_root=out)
-
-    # 6. SPAN Kendata x4 Frame Enhancer (~1 MB FP16 ANE)
+    # 5. SPAN Kendata x4 (~1 MB FP16 ANE — used for still photos & optional manual super-res)
     try_optional_model(SPAN_X4_URLS, work / "span_kendata_x4.onnx", out / "span_x4.mlpackage", size=128, min_bytes=500_000, out_root=out, expect_non_black=True)
 
-    # 7a. RestoreFormer++ 512px (Mixed-FP16 ~147 MB — top identity-preserving face restorer, Core ML proven!)
-    if args.with_enhancer:
-        ok_rf = try_optional_model(
-            RESTOREFORMER_PP_URLS, work / "restoreformer_pp.onnx", out / "restoreformer_pp.mlpackage",
-            size=512, min_bytes=150_000_000, out_root=out, expect_non_black=True, allow_fp32_fallback=False
-        )
-    else:
-        ok_rf = False
-
-    # 7b. GPEN-BFR-512 (fallback GPEN-BFR-256) — pores, eyelashes, teeth micro-detail
-    if args.with_enhancer and not ok_rf:
-        ok512 = try_optional_model(
-            GPEN512_URLS, work / "gpen_bfr_512.onnx", out / "gpen_512.mlpackage",
-            size=512, min_bytes=150_000_000, out_root=out, expect_non_black=True, allow_fp32_fallback=False
-        )
-        if not ok512:
-            try_optional_model(
-                GPEN256_URLS, work / "gpen_bfr_256.onnx", out / "gpen_256.mlpackage",
-                size=256, min_bytes=50_000_000, out_root=out, expect_non_black=True
-            )
-
-    # 8. LivePortrait 6-Model Expression Restorer + Stitcher + Eye/Lip Retargeters
-    try_optional_model(LP_FEATURE_URLS, work / "lp_feature.onnx", out / "lp_feature.mlpackage", size=256, min_bytes=1_000_000, out_root=out)
-    try_optional_model(LP_MOTION_URLS, work / "lp_motion.onnx", out / "lp_motion.mlpackage", size=256, min_bytes=50_000_000, out_root=out)
-    try_optional_model(LP_STITCH_URLS, work / "lp_stitcher.onnx", out / "lp_stitcher.mlpackage", size=None, min_bytes=50_000, out_root=out)
-    try_optional_model(LP_EYE_URLS, work / "lp_eye_retarget.onnx", out / "lp_eye_retarget.mlpackage", size=None, min_bytes=100_000, out_root=out)
-    try_optional_model(LP_LIP_URLS, work / "lp_lip_retarget.onnx", out / "lp_lip_retarget.mlpackage", size=None, min_bytes=50_000, out_root=out)
-    try_optional_model(LP_GENERATOR_URLS, work / "lp_generator.onnx", out / "lp_generator.mlpackage", size=None, min_bytes=100_000_000, out_root=out, allow_fp32_fallback=False)
-
-    # 9. CodeFormer Transformer Face Restorer (512x512, controllable fidelity w)
+    # 6. Optional RestoreFormer++ 512px (Mixed-FP16 ~147 MB — dead-weight lp_* / xseg_3 / fan68 / codeformer removed in v14.0!)
     if args.with_enhancer:
         try_optional_model(
-            CODEFORMER_URLS, work / "codeformer.onnx", out / "codeformer.mlpackage",
+            RESTOREFORMER_PP_URLS, work / "restoreformer_pp.onnx", out / "restoreformer_pp.mlpackage",
             size=512, min_bytes=150_000_000, out_root=out, expect_non_black=True, allow_fp32_fallback=False
         )
 
