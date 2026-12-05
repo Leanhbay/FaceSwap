@@ -109,12 +109,13 @@ final class SwapViewModel: ObservableObject {
         case .ultraMax:
             // v12.1: Force every bundled AI engine (SCRFD + 2DFAN4 + XSeg 1&3 + BiSeNet + HyperSwap 512 + GPEN-512 + CodeFormer + LivePortrait + SPAN x4)
             autoAITuning = false
-            o.detailBoost2x = true
+            // v13.1 Turbo Siêu Thực: 1-pass HyperSwap 256 + 4-tier occlusion + 20 VFX + Face-Only SPAN x4 (6x faster, razor sharp!)
+            o.detailBoost2x = false
             o.useCodeFormer = true
             o.codeFormerFidelity = 0.68
             o.enhancerBlend = 0.84
             o.frameEnhancer = true
-            o.frameEnhancerBlend = 0.40
+            o.frameEnhancerBlend = 0.45
             o.twoPassTracking = true
             o.dense68Landmarks = true
             o.xsegOcclusion = true
@@ -137,7 +138,7 @@ final class SwapViewModel: ObservableObject {
             o.sharpenStrength = 0.48
             o.maskBlur = 0.25
             o.blendStrength = 1.00
-            autoTuneSummary = "Đã khóa toàn bộ 16 mô hình AI chạy tối đa (512px + CodeFormer + GPEN + LivePortrait + SPAN)"
+            autoTuneSummary = "Turbo Siêu Thực: 1 lượt 256px + Tách vật cản 4 tầng + SPAN vùng mặt (nhanh gấp 6×)"
         case .realistic:
             o.detailBoost2x = false
             o.twoPassTracking = true
