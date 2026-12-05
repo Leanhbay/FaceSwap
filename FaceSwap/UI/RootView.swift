@@ -892,9 +892,7 @@ struct RootView: View {
 
                 // v14.3 Progressive Disclosure: keep everyday controls clean & uncluttered; pro toggles 1 tap away!
                 Button {
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
-                        showAdvancedTuning.toggle()
-                    }
+                    showAdvancedTuning.toggle()
                 } label: {
                     HStack(spacing: 8) {
                         FSIcon(kind: .tune, size: 13, lineWidth: 1.8)
@@ -952,35 +950,68 @@ struct RootView: View {
                     Slider(value: $vm.options.textureTransfer, in: 0.0...0.85).tint(.cyan)
                 }
 
-                let cols = [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)]
-                LazyVGrid(columns: cols, spacing: 8) {
-                    glassToggle("XSeg Vật cản", icon: .shield, isOn: $vm.options.xsegOcclusion)
-                    glassToggle("BiSeNet Vùng", icon: .faces, isOn: $vm.options.bisenetRegion)
-                    glassToggle("Giữ răng/miệng", icon: .smile, isOn: $vm.options.preserveInnerMouth)
-                    glassToggle("Giữ ánh mắt", icon: .faces, isOn: $vm.options.restoreEyes)
-                    glassToggle("Viền hàm 76 điểm", icon: .shield, isOn: $vm.options.contourMask)
-                    glassToggle("Lưới 68 điểm AI", icon: .faces, isOn: $vm.options.dense68Landmarks)
-                    glassToggle("Hòa trộn 3 tầng", icon: .spark, isOn: $vm.options.laplacianBlend)
-                    glassToggle("Optical Flow", icon: .tune, isOn: $vm.options.opticalFlowSmooth)
-                    glassToggle("Màu da", icon: .color, isOn: $vm.options.colorMatch)
-                    glassToggle("Chuyển màu MKL", icon: .color, isOn: $vm.options.mklColorTransfer)
-                    glassToggle("Ánh sáng 3D", icon: .spark, isOn: $vm.options.physicsRelighting)
-                    glassToggle("Motion Blur", icon: .tune, isOn: $vm.options.motionBlurMatch)
-                    glassToggle("Khớp Defocus", icon: .camera, isOn: $vm.options.defocusMatch)
-                    glassToggle("Nhiễu ISO thật", icon: .spark, isOn: $vm.options.spectralReGrain)
-                    glassToggle("Phản chiếu kính", icon: .shield, isOn: $vm.options.glassesReflection)
-                    glassToggle("Hướng mắt 3D", icon: .faces, isOn: $vm.options.gazeAlignment)
-                    glassToggle("Mặt nạ chênh lệch", icon: .shield, isOn: $vm.options.differencingMask)
-                    glassToggle("Tự xoay 90-180°", icon: .reset, isOn: $vm.options.autoRotation)
-                    glassToggle("HDR Display P3", icon: .color, isOn: $vm.options.hdrWideGamut)
-                    glassToggle("CodeFormer AI", icon: .spark, isOn: $vm.options.useCodeFormer)
-                    glassToggle("Face Editor", icon: .smile, isOn: $vm.options.faceEditor.enabled)
-                    glassToggle("Nét 2x (512)", icon: .spark, isOn: $vm.options.detailBoost2x)
-                    glassToggle("Chống rung", icon: .tune, isOn: $vm.options.temporalSmooth)
-                    glassToggle("Khôi phục biểu cảm", icon: .smile, isOn: $vm.options.expressionRestorer)
-                    glassToggle("Nét toàn khung", icon: .spark, isOn: $vm.options.frameEnhancer)
-                    glassToggle("Khung Debug", icon: .create, isOn: $vm.options.faceDebugger)
-                    glassToggle("Chạy nền", icon: .background, isOn: $vm.backgroundEnabled)
+                // v15.0: Non-lazy 2-column VStack eliminates iOS SwiftUI LazyVGrid insertion crash!
+                VStack(spacing: 7) {
+                    Group {
+                        HStack(spacing: 8) {
+                            glassToggle("XSeg Vật cản", icon: .shield, isOn: $vm.options.xsegOcclusion)
+                            glassToggle("BiSeNet Vùng", icon: .faces, isOn: $vm.options.bisenetRegion)
+                        }
+                        HStack(spacing: 8) {
+                            glassToggle("Giữ răng/miệng", icon: .smile, isOn: $vm.options.preserveInnerMouth)
+                            glassToggle("Giữ ánh mắt", icon: .faces, isOn: $vm.options.restoreEyes)
+                        }
+                        HStack(spacing: 8) {
+                            glassToggle("Viền hàm 76 điểm", icon: .shield, isOn: $vm.options.contourMask)
+                            glassToggle("Lưới 68 điểm AI", icon: .faces, isOn: $vm.options.dense68Landmarks)
+                        }
+                        HStack(spacing: 8) {
+                            glassToggle("Hòa trộn 3 tầng", icon: .spark, isOn: $vm.options.laplacianBlend)
+                            glassToggle("Optical Flow", icon: .tune, isOn: $vm.options.opticalFlowSmooth)
+                        }
+                        HStack(spacing: 8) {
+                            glassToggle("Màu da", icon: .color, isOn: $vm.options.colorMatch)
+                            glassToggle("Chuyển màu MKL", icon: .color, isOn: $vm.options.mklColorTransfer)
+                        }
+                        HStack(spacing: 8) {
+                            glassToggle("Ánh sáng 3D", icon: .spark, isOn: $vm.options.physicsRelighting)
+                            glassToggle("Motion Blur", icon: .tune, isOn: $vm.options.motionBlurMatch)
+                        }
+                        HStack(spacing: 8) {
+                            glassToggle("Khớp Defocus", icon: .camera, isOn: $vm.options.defocusMatch)
+                            glassToggle("Nhiễu ISO thật", icon: .spark, isOn: $vm.options.spectralReGrain)
+                        }
+                    }
+                    Group {
+                        HStack(spacing: 8) {
+                            glassToggle("Phản chiếu kính", icon: .shield, isOn: $vm.options.glassesReflection)
+                            glassToggle("Hướng mắt 3D", icon: .faces, isOn: $vm.options.gazeAlignment)
+                        }
+                        HStack(spacing: 8) {
+                            glassToggle("Mặt nạ chênh lệch", icon: .shield, isOn: $vm.options.differencingMask)
+                            glassToggle("Tự xoay 90-180°", icon: .reset, isOn: $vm.options.autoRotation)
+                        }
+                        HStack(spacing: 8) {
+                            glassToggle("HDR Display P3", icon: .color, isOn: $vm.options.hdrWideGamut)
+                            glassToggle("CodeFormer AI", icon: .spark, isOn: $vm.options.useCodeFormer)
+                        }
+                        HStack(spacing: 8) {
+                            glassToggle("Face Editor", icon: .smile, isOn: $vm.options.faceEditor.enabled)
+                            glassToggle("Nét 2x (512)", icon: .spark, isOn: $vm.options.detailBoost2x)
+                        }
+                        HStack(spacing: 8) {
+                            glassToggle("Chống rung", icon: .tune, isOn: $vm.options.temporalSmooth)
+                            glassToggle("Khôi phục biểu cảm", icon: .smile, isOn: $vm.options.expressionRestorer)
+                        }
+                        HStack(spacing: 8) {
+                            glassToggle("Nét toàn khung", icon: .spark, isOn: $vm.options.frameEnhancer)
+                            glassToggle("Khung Debug", icon: .create, isOn: $vm.options.faceDebugger)
+                        }
+                        HStack(spacing: 8) {
+                            glassToggle("Chạy nền", icon: .background, isOn: $vm.backgroundEnabled)
+                            Spacer().frame(maxWidth: .infinity)
+                        }
+                    }
                 }
             }
             Group {
@@ -1082,7 +1113,13 @@ struct RootView: View {
                             .buttonStyle(.plain)
                             .disabled(vm.isRenderingPreview)
                         }
-                        Slider(value: $vm.previewTimeSeconds, in: 0...max(0.2, vm.videoDuration - 0.1)).tint(.cyan)
+                        Slider(
+                            value: Binding(
+                                get: { min(max(0, vm.previewTimeSeconds), max(0.2, vm.videoDuration - 0.1)) },
+                                set: { vm.previewTimeSeconds = $0 }
+                            ),
+                            in: 0...max(0.2, vm.videoDuration - 0.1)
+                        ).tint(.cyan)
                         if let img = vm.livePreviewImage {
                             Image(uiImage: img).resizable().scaledToFit()
                                 .frame(maxHeight: 200)
@@ -1352,9 +1389,17 @@ struct RootView: View {
                     .fill(isOn.wrappedValue ? Color.cyan : Color.white.opacity(0.2))
                     .frame(width: 7, height: 7)
             }
-            .padding(.horizontal, 11)
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 10)
             .padding(.vertical, 9)
-            .liquidGlassPill(isActive: isOn.wrappedValue, accent: .cyan)
+            .background(
+                Capsule()
+                    .fill(isOn.wrappedValue ? Color.cyan.opacity(0.22) : Color.white.opacity(0.06))
+                    .overlay(
+                        Capsule()
+                            .stroke(isOn.wrappedValue ? Color.cyan.opacity(0.55) : Color.white.opacity(0.14), lineWidth: 0.8)
+                    )
+            )
         }
         .buttonStyle(.plain)
     }
