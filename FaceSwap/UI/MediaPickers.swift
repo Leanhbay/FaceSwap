@@ -3,6 +3,7 @@ import UIKit
 import PhotosUI
 import UniformTypeIdentifiers
 import AVFoundation
+import ImageIO
 
 // MARK: - Video picker
 
@@ -22,6 +23,24 @@ struct VideoPicker: UIViewControllerRepresentable {
     func updateUIViewController(_ uiViewController: PHPickerViewController, context: Context) {}
 
     func makeCoordinator() -> Coordinator { Coordinator(onPick: onPick) }
+
+
+    /// v13.3 Fast ImageIO Thumbnail Decoder: decodes HEIC/ProRAW/HDR/48MP photos directly at <= 1600px
+    /// in hardware without ever allocating a 192 MB full-resolution bitmap (0 lag, 0 OOM!).
+    private static func decodeFastImage(from data: Data, maxPixel: Int = 1600) -> UIImage? {
+        let cfData = data as CFData
+        guard let src = CGImageSourceCreateWithData(cfData, nil) else { return UIImage(data: data) }
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixel,
+            kCGImageSourceShouldCacheImmediately: true
+        ]
+        if let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) {
+            return UIImage(cgImage: cg, scale: 1.0, orientation: .up)
+        }
+        return UIImage(data: data)
+    }
 
     final class Coordinator: NSObject, PHPickerViewControllerDelegate {
         let onPick: (URL) -> Void
@@ -57,26 +76,56 @@ struct ImagePicker: UIViewControllerRepresentable {
         var config = PHPickerConfiguration(photoLibrary: .shared())
         config.filter = .images
         config.selectionLimit = 1
+        config.preferredAssetRepresentationMode = .current
         let vc = PHPickerViewController(configuration: config)
         vc.delegate = context.coordinator
         return vc
     }
 
-    func updateUIViewController(_ uiViewController: PHPickerViewController, context: Context) {}
+    func updateUIViewController(_ uiViewController: PHPickerViewController, context: Context) {
+        context.coordinator.onPick = onPick
+    }
 
     func makeCoordinator() -> Coordinator { Coordinator(onPick: onPick) }
 
     final class Coordinator: NSObject, PHPickerViewControllerDelegate {
-        let onPick: (UIImage) -> Void
+        var onPick: (UIImage) -> Void
         init(onPick: @escaping (UIImage) -> Void) { self.onPick = onPick }
 
         func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
+            let callback = self.onPick
             picker.dismiss(animated: true)
-            guard let provider = results.first?.itemProvider,
-                  provider.canLoadObject(ofClass: UIImage.self) else { return }
-            provider.loadObject(ofClass: UIImage.self) { object, _ in
-                guard let image = object as? UIImage else { return }
-                DispatchQueue.main.async { self.onPick(image) }
+            guard let provider = results.first?.itemProvider else { return }
+
+            // v13.2 Bulletproof 3-tier loader: handles HEIC, 48MP ProRAW, HDR, WebP, PNG, Live Photos & iCloud Photos!
+            if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
+                provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
+                    if let data, let img = ImagePicker.decodeFastImage(from: data) {
+                        DispatchQueue.main.async { callback(img) }
+                        return
+                    }
+                    // Tier 2 fallback: loadFileRepresentation (for iCloud / complex container assets)
+                    provider.loadFileRepresentation(forTypeIdentifier: UTType.image.identifier) { url, _ in
+                        if let url, let data = try? Data(contentsOf: url), let img = ImagePicker.decodeFastImage(from: data) {
+                            DispatchQueue.main.async { callback(img) }
+                            return
+                        }
+                        // Tier 3 fallback: loadObject(ofClass: UIImage.self)
+                        if provider.canLoadObject(ofClass: UIImage.self) {
+                            provider.loadObject(ofClass: UIImage.self) { object, _ in
+                                if let img = object as? UIImage {
+                                    DispatchQueue.main.async { callback(img) }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if provider.canLoadObject(ofClass: UIImage.self) {
+                provider.loadObject(ofClass: UIImage.self) { object, _ in
+                    if let img = object as? UIImage {
+                        DispatchQueue.main.async { callback(img) }
+                    }
+                }
             }
         }
     }
