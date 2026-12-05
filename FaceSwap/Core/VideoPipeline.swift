@@ -64,10 +64,10 @@ struct SwapOptions {
     var xsegOcclusion: Bool = true       // FaceFusion XSeg neural occluder
     var bisenetRegion: Bool = true       // FaceFusion BiSeNet 19-class region parser
     var preserveInnerMouth: Bool = true  // Keep original teeth/tongue/mouth natural
-    var restoreEyes: Bool = true         // VisoMaster-style Restore Eyes (gaze & catchlights)
-    var restoreEyesBlend: Float = 0.28   // 0..1 natural eye sparkle blend
+    var restoreEyes: Bool = false        // v16.5 Pure Identity: OFF by default so target eyes NEVER overwrite source eyes!
+    var restoreEyesBlend: Float = 0.12   // Gentle catchlight blend when manually enabled
     var contourMask: Bool = true         // Vision 76-point jawline/cheek/chin polygon mask
-    var textureTransfer: Float = 0.38    // v12.1 Full AI Max: high-freq skin pore texture transfer
+    var textureTransfer: Float = 0.14    // v16.5 Pure Identity: subtle skin pore realism without ghosting target eyelids/lips
     var laplacianBlend: Bool = true      // True 3-Level Laplacian Pyramid Multi-Band Blending
     var opticalFlowSmooth: Bool = true   // Motion-compensated optical-flow temporal consistency
     var twoPassTracking: Bool = true     // [v9.4] Two-Pass Bidirectional Zero-Phase Tracking & Gap Bridging
@@ -81,8 +81,8 @@ struct SwapOptions {
     var physicsRelighting: Bool = true   // [06] 2.5D cast-shadow & Cook-Torrance specular transfer
     var glassesReflection: Bool = true   // [07] Preserve specular reflections on eyeglass lenses
     var lipSaturationBoost: Float = 0.0  // [08] Per-part lip color saturation (-0.5..+0.5)
-    var makeupTransfer: Float = 0.35     // [09] Layered lipstick/makeup chromaticity preservation
-    var gazeAlignment: Bool = true       // [10] 3D-aware eye pupil gaze alignment
+    var makeupTransfer: Float = 0.08     // v16.5 Pure Identity: minimal lip chroma transfer (prevents lip shape bleed)
+    var gazeAlignment: Bool = false      // v16.5 Pure Identity: OFF by default (prevents target eye/nose-bridge overwrite)
     var differencingMask: Bool = false   // [11] VisoMaster differencing mask for fine accessories
     var autoRotation: Bool = true        // [12] Auto-rotate 90/180/270 deg for lying/tilted faces
     var useCodeFormer: Bool = false      // v14.0 Lean Pro: opt-in when bundled
@@ -91,7 +91,7 @@ struct SwapOptions {
     var sceneMarkers: [SceneMarker] = [] // [18] Per-scene keyframe markers
     var faceEditor = FaceEditorParams()  // [20] Manual LivePortrait Face Editor controls
     var faceDebugger: Bool = false       // FaceFusion Face Debugger overlay (boxes + landmarks)
-    var expressionRestorer: Bool = true  // LivePortrait / 4-Zone Micro-Expression Restorer (ON by default!)
+    var expressionRestorer: Bool = false // v16.5 Pure Identity: OFF when LivePortrait lp_* is not bundled (zero target-shadow bleed!)
     var expressionFactor: Float = 0.88   // v12.1 Full AI Max: LivePortrait 6-model expression transfer
     var expressionUpperFace: Bool = true // Restore eyes & brows
     var expressionLowerFace: Bool = true // Restore mouth & chin
@@ -99,7 +99,7 @@ struct SwapOptions {
     var frameEnhancerBlend: Float = 0.45 // v13.1 Turbo Realism: Face-Only SPAN x4 crispness
     var maskBlur: Float = 0.25           // Tight cinematic jaw/cheek feathering
     var sharpenStrength: Float = 0.46
-    var enhancerBlend: Float = 0.82      // GPEN-BFR-512/256 eye/teeth/skin micro-detail blend
+    var enhancerBlend: Float = 0.42      // v16.5 Pure Identity: crisp 512px detail WITHOUT rewriting eyes/nose/lips toward FFHQ!
     var skinSmoothing: Float = 0.0       // 0..1
     var faceBrightness: Float = 0.0      // -0.5..+0.5
     var faceWarmth: Float = 0.0          // -0.5..+0.5
@@ -1208,7 +1208,7 @@ final class VideoPipeline {
                                                 activeToFace = FaceAlign.weightedSimilarity(from: m.smoothPoints, to: FaceAlign.template(size: 512), mouthOpenRatio: mouthOpenRatio5) ?? to256
                                             }
                                         }
-                                        if let expRestorer = expressionRestorer {
+                                        if let expRestorer = expressionRestorer, (expRestorer.isNeuralReady || options.faceEditor.isActive) {
                                             face = expRestorer.restore(origPlanarRGB: activeOrig,
                                                                        swappedPlanarRGB: face,
                                                                        size: outSize,
@@ -1259,18 +1259,21 @@ final class VideoPipeline {
                                         if options.physicsRelighting && speedMode != .turbo {
                                             CinemaVFXEngine.applyPhysicsRelighting(orig: activeOrig, gen: &face, mask: activeMask, size: outSize, strength: 0.42)
                                         }
-                                        // [08] & [09] Per-Part Lip Grading + Layered Makeup Preservation
-                                        CinemaVFXEngine.applyPerPartAndMakeup(orig: activeOrig, gen: &face, size: outSize,
-                                                                              lipSaturationBoost: options.lipSaturationBoost,
-                                                                              makeupTransfer: options.makeupTransfer)
-                                        // [10] 3D-Aware Eye Gaze Alignment
-                                        // v9.9 GaussianAvatars-inspired 3D Eye Catchlight + Teeth + Nose-Bridge Depth Lock
-                                        CinemaVFXEngine.apply3DMicroFeatureLock(
-                                            orig: activeOrig, gen: &face, mask: activeMask, size: outSize,
-                                            yawDeg: m.face.yawDeg,
-                                            eyeOpenRatio: m.face.expression.eyeOpenRatio,
-                                            mouthOpenRatio: mouthOpenRatio5
-                                        )
+                                        // [08] & [09] Per-Part Lip Grading + Layered Makeup Preservation (only when enabled)
+                                        if options.makeupTransfer > 0.01 || abs(options.lipSaturationBoost) > 0.01 {
+                                            CinemaVFXEngine.applyPerPartAndMakeup(orig: activeOrig, gen: &face, size: outSize,
+                                                                                  lipSaturationBoost: options.lipSaturationBoost,
+                                                                                  makeupTransfer: options.makeupTransfer)
+                                        }
+                                        // [10] 3D Micro-Feature Lock: gated by restoreEyes/gazeAlignment so target eyes/nose never bleed over source!
+                                        if options.restoreEyes || options.gazeAlignment {
+                                            CinemaVFXEngine.apply3DMicroFeatureLock(
+                                                orig: activeOrig, gen: &face, mask: activeMask, size: outSize,
+                                                yawDeg: m.face.yawDeg,
+                                                eyeOpenRatio: m.face.expression.eyeOpenRatio,
+                                                mouthOpenRatio: mouthOpenRatio5
+                                            )
+                                        }
                                         // [07] Eyeglasses Specular Reflection Recovery
                                         if options.glassesReflection {
                                             CinemaVFXEngine.preserveGlassesReflection(orig: activeOrig, gen: &face, size: outSize)
@@ -1372,10 +1375,11 @@ final class VideoPipeline {
                                         prevOrigCache[m.targetIndex] = activeOrig
                                         // v9.5: Disney Local Contrast Normalization (#8) + Optical Chroma 4:2:0 & Lens CA Match (#7)
                                         // v10.6 Final-Stage Skin-Pore & Crisp Finish right before Laplacian PasteBack!
+                                        // v16.5 Pure Identity: poreStrength = 0.0 (metalProcessor already transferred skin pores once; prevents double target-feature ghosting!)
                                         CinemaVFXEngine.applyFinalSkinPoreAndCrispFinish(
                                             orig: activeOrig, gen: &face, mask: activeMask, size: outSize,
-                                            poreStrength: max(0.18, options.textureTransfer * 0.75),
-                                            crispAmount: 0.24
+                                            poreStrength: 0.0,
+                                            crispAmount: 0.18
                                         )
                                         // v15.1 Core Face Solidity Lock: starts below bangs tips (0.38..0.80) & never overwrites hair/bangs (cur > 0.56)!
                                         let invSolidS = 1.0 / Float(outSize)
