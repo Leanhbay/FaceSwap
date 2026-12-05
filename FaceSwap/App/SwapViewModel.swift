@@ -93,9 +93,12 @@ final class SwapViewModel: ObservableObject {
         var id: String { rawValue }
     }
 
-    @Published var options = SwapOptions()
-    @Published var activePreset: CinemaPreset = .ultraMax
-    @Published var autoAITuning: Bool = true
+    private var isRestoringSettings = false
+    private static let savedTuningKey = "faceswap.pro.savedTuning.v1"
+
+    @Published var options = SwapOptions() { didSet { saveTuningSettingsIfReady() } }
+    @Published var activePreset: CinemaPreset = .ultraMax { didSet { saveTuningSettingsIfReady() } }
+    @Published var autoAITuning: Bool = true { didSet { saveTuningSettingsIfReady() } }
     @Published var autoTuneSummary: String = "Full AI Max + Tự hiệu chỉnh đang bật"
 
     func applyCinemaPreset(_ preset: CinemaPreset) {
@@ -226,7 +229,7 @@ final class SwapViewModel: ObservableObject {
     @Published var isScanningIssues: Bool = false
     @Published var isPhotoMode: Bool = false
     @Published var hint: String = ""
-    @Published var backgroundEnabled: Bool = true
+    @Published var backgroundEnabled: Bool = true { didSet { saveTuningSettingsIfReady() } }
     @Published var savedVideos: [SavedSwapVideo] = []
     @Published var savedFaces: [SavedFaceProfile] = []
     @Published var pendingPhotoFaces: [ExtractedPhotoFace] = []
@@ -234,6 +237,7 @@ final class SwapViewModel: ObservableObject {
     @Published var pendingAssignmentSlot: SourceAngleSlot? = nil
 
     init() {
+        restoreTuningSettings()
         reloadVault()
         // v16.3 Anti-Crash: NEVER invoke UNUserNotificationCenter during app launch (prevents SIGABRT/SIGTRAP on sideloaded IPAs).
     }
@@ -1035,5 +1039,199 @@ final class SwapViewModel: ObservableObject {
                 self.isScanningIssues = false
             }
         }
+    }
+
+    // MARK: - v17.1 Persistent Tuning Memory (Auto-saves every slider, toggle, preset & speed mode!)
+
+    private struct PersistedTuningSettings: Codable {
+        var speedModeRaw: Int
+        var activePresetRaw: String
+        var autoAITuning: Bool
+        var backgroundEnabled: Bool
+        var colorMatch: Bool
+        var detailBoost2x: Bool
+        var temporalSmooth: Bool
+        var xsegOcclusion: Bool
+        var bisenetRegion: Bool
+        var preserveInnerMouth: Bool
+        var restoreEyes: Bool
+        var restoreEyesBlend: Float
+        var contourMask: Bool
+        var textureTransfer: Float
+        var laplacianBlend: Bool
+        var opticalFlowSmooth: Bool
+        var twoPassTracking: Bool
+        var dense68Landmarks: Bool
+        var motionBlurMatch: Bool
+        var defocusMatch: Bool
+        var spectralReGrain: Bool
+        var mklColorTransfer: Bool
+        var hdrWideGamut: Bool
+        var physicsRelighting: Bool
+        var glassesReflection: Bool
+        var lipSaturationBoost: Float
+        var makeupTransfer: Float
+        var gazeAlignment: Bool
+        var differencingMask: Bool
+        var autoRotation: Bool
+        var useCodeFormer: Bool
+        var codeFormerFidelity: Float
+        var identityAnchor: Bool
+        var faceDebugger: Bool
+        var expressionRestorer: Bool
+        var expressionFactor: Float
+        var expressionUpperFace: Bool
+        var expressionLowerFace: Bool
+        var frameEnhancer: Bool
+        var frameEnhancerBlend: Float
+        var maskBlur: Float
+        var sharpenStrength: Float
+        var enhancerBlend: Float
+        var skinSmoothing: Float
+        var faceBrightness: Float
+        var faceWarmth: Float
+        var blendStrength: Double
+        var maxDimension: Double
+        var editorEnabled: Bool
+        var editorSmile: Float
+        var editorEyeOpen: Float
+        var editorLipOpen: Float
+        var editorHeadYaw: Float
+        var editorHeadPitch: Float
+    }
+
+    private func saveTuningSettingsIfReady() {
+        guard !isRestoringSettings else { return }
+        let o = options
+        let s = PersistedTuningSettings(
+            speedModeRaw: o.speedMode.rawValue,
+            activePresetRaw: activePreset.rawValue,
+            autoAITuning: autoAITuning,
+            backgroundEnabled: backgroundEnabled,
+            colorMatch: o.colorMatch,
+            detailBoost2x: o.detailBoost2x,
+            temporalSmooth: o.temporalSmooth,
+            xsegOcclusion: o.xsegOcclusion,
+            bisenetRegion: o.bisenetRegion,
+            preserveInnerMouth: o.preserveInnerMouth,
+            restoreEyes: o.restoreEyes,
+            restoreEyesBlend: o.restoreEyesBlend,
+            contourMask: o.contourMask,
+            textureTransfer: o.textureTransfer,
+            laplacianBlend: o.laplacianBlend,
+            opticalFlowSmooth: o.opticalFlowSmooth,
+            twoPassTracking: o.twoPassTracking,
+            dense68Landmarks: o.dense68Landmarks,
+            motionBlurMatch: o.motionBlurMatch,
+            defocusMatch: o.defocusMatch,
+            spectralReGrain: o.spectralReGrain,
+            mklColorTransfer: o.mklColorTransfer,
+            hdrWideGamut: o.hdrWideGamut,
+            physicsRelighting: o.physicsRelighting,
+            glassesReflection: o.glassesReflection,
+            lipSaturationBoost: o.lipSaturationBoost,
+            makeupTransfer: o.makeupTransfer,
+            gazeAlignment: o.gazeAlignment,
+            differencingMask: o.differencingMask,
+            autoRotation: o.autoRotation,
+            useCodeFormer: o.useCodeFormer,
+            codeFormerFidelity: o.codeFormerFidelity,
+            identityAnchor: o.identityAnchor,
+            faceDebugger: o.faceDebugger,
+            expressionRestorer: o.expressionRestorer,
+            expressionFactor: o.expressionFactor,
+            expressionUpperFace: o.expressionUpperFace,
+            expressionLowerFace: o.expressionLowerFace,
+            frameEnhancer: o.frameEnhancer,
+            frameEnhancerBlend: o.frameEnhancerBlend,
+            maskBlur: o.maskBlur,
+            sharpenStrength: o.sharpenStrength,
+            enhancerBlend: o.enhancerBlend,
+            skinSmoothing: o.skinSmoothing,
+            faceBrightness: o.faceBrightness,
+            faceWarmth: o.faceWarmth,
+            blendStrength: o.blendStrength,
+            maxDimension: Double(o.maxDimension),
+            editorEnabled: o.faceEditor.enabled,
+            editorSmile: o.faceEditor.smile,
+            editorEyeOpen: o.faceEditor.eyeOpen,
+            editorLipOpen: o.faceEditor.lipOpen,
+            editorHeadYaw: o.faceEditor.headYawDeg,
+            editorHeadPitch: o.faceEditor.headPitchDeg
+        )
+        if let data = try? JSONEncoder().encode(s) {
+            UserDefaults.standard.set(data, forKey: Self.savedTuningKey)
+        }
+    }
+
+    private func restoreTuningSettings() {
+        guard let data = UserDefaults.standard.data(forKey: Self.savedTuningKey),
+              let s = try? JSONDecoder().decode(PersistedTuningSettings.self, from: data) else {
+            return
+        }
+        isRestoringSettings = true
+        defer { isRestoringSettings = false }
+
+        var o = SwapOptions()
+        o.speedMode = RenderSpeedMode(rawValue: s.speedModeRaw) ?? .balanced
+        o.colorMatch = s.colorMatch
+        o.detailBoost2x = s.detailBoost2x
+        o.temporalSmooth = s.temporalSmooth
+        o.xsegOcclusion = s.xsegOcclusion
+        o.bisenetRegion = s.bisenetRegion
+        o.preserveInnerMouth = s.preserveInnerMouth
+        o.restoreEyes = s.restoreEyes
+        o.restoreEyesBlend = s.restoreEyesBlend
+        o.contourMask = s.contourMask
+        o.textureTransfer = s.textureTransfer
+        o.laplacianBlend = s.laplacianBlend
+        o.opticalFlowSmooth = s.opticalFlowSmooth
+        o.twoPassTracking = s.twoPassTracking
+        o.dense68Landmarks = s.dense68Landmarks
+        o.motionBlurMatch = s.motionBlurMatch
+        o.defocusMatch = s.defocusMatch
+        o.spectralReGrain = s.spectralReGrain
+        o.mklColorTransfer = s.mklColorTransfer
+        o.hdrWideGamut = s.hdrWideGamut
+        o.physicsRelighting = s.physicsRelighting
+        o.glassesReflection = s.glassesReflection
+        o.lipSaturationBoost = s.lipSaturationBoost
+        o.makeupTransfer = s.makeupTransfer
+        o.gazeAlignment = s.gazeAlignment
+        o.differencingMask = s.differencingMask
+        o.autoRotation = s.autoRotation
+        o.useCodeFormer = s.useCodeFormer
+        o.codeFormerFidelity = s.codeFormerFidelity
+        o.identityAnchor = s.identityAnchor
+        o.faceDebugger = s.faceDebugger
+        o.expressionRestorer = s.expressionRestorer
+        o.expressionFactor = s.expressionFactor
+        o.expressionUpperFace = s.expressionUpperFace
+        o.expressionLowerFace = s.expressionLowerFace
+        o.frameEnhancer = s.frameEnhancer
+        o.frameEnhancerBlend = s.frameEnhancerBlend
+        o.maskBlur = s.maskBlur
+        o.sharpenStrength = s.sharpenStrength
+        o.enhancerBlend = s.enhancerBlend
+        o.skinSmoothing = s.skinSmoothing
+        o.faceBrightness = s.faceBrightness
+        o.faceWarmth = s.faceWarmth
+        o.blendStrength = s.blendStrength
+        o.maxDimension = CGFloat(s.maxDimension)
+        o.faceEditor = FaceEditorParams(
+            enabled: s.editorEnabled,
+            smile: s.editorSmile,
+            eyeOpen: s.editorEyeOpen,
+            lipOpen: s.editorLipOpen,
+            headYawDeg: s.editorHeadYaw,
+            headPitchDeg: s.editorHeadPitch
+        )
+
+        options = o
+        if let preset = CinemaPreset(rawValue: s.activePresetRaw) {
+            activePreset = preset
+        }
+        autoAITuning = s.autoAITuning
+        backgroundEnabled = s.backgroundEnabled
     }
 }
