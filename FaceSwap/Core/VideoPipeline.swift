@@ -522,6 +522,7 @@ final class VideoPipeline {
 
         // FaceFusion Composable Mask Engine (Box Mask + XSeg Occluder + BiSeNet 19-Class Parser)
         let masker = FaceFusionMasker()
+        let matAnyoneMasker = TemporalMatAnyoneMasker()
         let landmarker68: DenseFaceLandmarker? = options.dense68Landmarks ? DenseFaceLandmarker() : nil
         let expressionRestorer: ExpressionRestorer? = options.expressionRestorer ? ExpressionRestorer() : nil
         let frameEnhancer: FrameEnhancer? = (options.frameEnhancer && options.frameEnhancerBlend > 0.01) ? FrameEnhancer() : nil
@@ -678,6 +679,7 @@ final class VideoPipeline {
                                 prevFaceCache.removeAll()
                                 prevOrigCache.removeAll()
                                 prevMaskCache.removeAll()
+                                matAnyoneMasker.reset()
                                 metalProcessor.resetColorTemporalState()
                             }
                         }
@@ -702,6 +704,9 @@ final class VideoPipeline {
                         }
                         // v9.5 Back-to-Front Depth Ordering: paste smaller (farther) faces first, larger (closer) faces on top!
                         let matches = rawMatches.sorted { $0.face.area < $1.face.area }
+                        if !matches.isEmpty && options.xsegOcclusion {
+                            matAnyoneMasker.processFrame(dst)
+                        }
 
                         for m in matches {
                             swappedFaceBoxes.append(m.face.box)
@@ -744,6 +749,12 @@ final class VideoPipeline {
                                         }
                                         if options.xsegOcclusion, let xm = masker.createOcclusionMask(origPlanarRGB: orig512, size: 512) {
                                             for i in 0..<mask.count { mask[i] = min(mask[i], xm[i]) }
+                                        }
+                                        if options.xsegOcclusion, let sm = masker.createSelfieMulticlassMask(origPlanarRGB: orig512, size: 512) {
+                                            for i in 0..<mask.count { mask[i] = min(mask[i], sm[i]) }
+                                        }
+                                        if options.xsegOcclusion {
+                                            matAnyoneMasker.applyTemporalHairMatte(mask: &mask, toFace: to512, frameWidth: outW, frameHeight: outH, size: 512)
                                         }
                                         if options.contourMask, let cm = FaceFusionMasker.createLandmarkContourMask(contourPoints: m.face.contourPoints, toFace: to512, size: 512, blur: options.maskBlur) {
                                             for i in 0..<mask.count { mask[i] = min(mask[i], cm[i]) }
@@ -912,6 +923,12 @@ final class VideoPipeline {
                                         }
                                         if options.xsegOcclusion, let xm = masker.createOcclusionMask(origPlanarRGB: orig256, size: 256) {
                                             for i in 0..<mask.count { mask[i] = min(mask[i], xm[i]) }
+                                        }
+                                        if options.xsegOcclusion, let sm = masker.createSelfieMulticlassMask(origPlanarRGB: orig256, size: 256) {
+                                            for i in 0..<mask.count { mask[i] = min(mask[i], sm[i]) }
+                                        }
+                                        if options.xsegOcclusion {
+                                            matAnyoneMasker.applyTemporalHairMatte(mask: &mask, toFace: to256, frameWidth: outW, frameHeight: outH, size: 256)
                                         }
                                         if options.contourMask, let cm = FaceFusionMasker.createLandmarkContourMask(contourPoints: m.face.contourPoints, toFace: to256, size: 256, blur: options.maskBlur) {
                                             for i in 0..<mask.count { mask[i] = min(mask[i], cm[i]) }
@@ -1161,6 +1178,12 @@ final class VideoPipeline {
                                     var cMask = ellipse128
                                     if options.xsegOcclusion, let xm = masker.createOcclusionMask(origPlanarRGB: orig128, size: 128) {
                                         for i in 0..<cMask.count { cMask[i] = min(cMask[i], xm[i]) }
+                                    }
+                                    if options.xsegOcclusion, let sm = masker.createSelfieMulticlassMask(origPlanarRGB: orig128, size: 128) {
+                                        for i in 0..<cMask.count { cMask[i] = min(cMask[i], sm[i]) }
+                                    }
+                                    if options.xsegOcclusion {
+                                        matAnyoneMasker.applyTemporalHairMatte(mask: &cMask, toFace: to128, frameWidth: outW, frameHeight: outH, size: 128)
                                     }
                                     if options.bisenetRegion, let rm = masker.createRegionMask(origPlanarRGB: orig128, size: 128, preserveInnerMouth: options.preserveInnerMouth) {
                                         for i in 0..<cMask.count { cMask[i] = min(cMask[i], rm[i]) }

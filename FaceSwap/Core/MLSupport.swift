@@ -35,6 +35,8 @@ enum FaceModels {
     static var occluder: URL? { url("xseg_1") }
     static var occluderExtra: URL? { url("xseg_3") }
     static var faceParser: URL? { url("bisenet_18") }
+    static var selfieMulticlass: URL? { url("selfie_multiclass") }
+    static var hasSelfieMulticlass: Bool { selfieMulticlass != nil }
     static var landmarker68: URL? { url("fan68") }
     static var lpFeature: URL? { url("lp_feature") }
     static var lpMotion: URL? { url("lp_motion") }

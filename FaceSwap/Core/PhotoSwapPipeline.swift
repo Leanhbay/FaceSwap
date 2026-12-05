@@ -63,6 +63,9 @@ final class PhotoSwapPipeline {
                     if options.xsegOcclusion, let xm = masker.createOcclusionMask(origPlanarRGB: orig256, size: 256) {
                         for i in 0..<mask.count { mask[i] = min(mask[i], xm[i]) }
                     }
+                    if options.xsegOcclusion, let sm = masker.createSelfieMulticlassMask(origPlanarRGB: orig256, size: 256) {
+                        for i in 0..<mask.count { mask[i] = min(mask[i], sm[i]) }
+                    }
                     if options.contourMask, let cm = FaceFusionMasker.createLandmarkContourMask(contourPoints: face.contourPoints, toFace: to256, size: 256, blur: options.maskBlur) {
                         for i in 0..<mask.count { mask[i] = min(mask[i], cm[i]) }
                     }

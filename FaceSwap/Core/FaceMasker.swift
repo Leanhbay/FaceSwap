@@ -1,6 +1,10 @@
 import Foundation
 import CoreML
 import CoreGraphics
+import CoreVideo
+#if canImport(MatAnyoneKitCoreML)
+import MatAnyoneKitCoreML
+#endif
 
 /// Exact iOS Core ML port of `facefusion/face_masker.py`:
 /// 1) Box Mask (blur + padding)
@@ -23,6 +27,26 @@ final class FaceFusionMasker {
     private let bisenetInName: String?
     private let bisenetOutName: String?
     private var bisenetInput: MLMultiArray?
+
+    // v13.0: MediaPipe Selfie Multiclass 256 (6-class: 0=bg, 1=hair, 2=body-skin/HANDS, 3=face-skin, 4=clothes, 5=accessories)
+    private let selfieModel: MLModel?
+    private var selfieCPUModel: MLModel?
+    private let selfieInName: String?
+    private let selfieOutName: String?
+    private let selfieNHWC: Bool
+    private var selfieInput: MLMultiArray?
+
+    private func activeSelfieMulticlass() -> MLModel? {
+        guard let m = selfieModel else { return nil }
+        if BackgroundRenderManager.shared.isInBackground {
+            if selfieCPUModel == nil, let url = FaceModels.selfieMulticlass {
+                let c = MLModelConfiguration(); c.computeUnits = .cpuOnly
+                selfieCPUModel = try? MLModel(contentsOf: url, configuration: c)
+            }
+            return selfieCPUModel ?? m
+        }
+        return m
+    }
 
     private func activeXSeg() -> MLModel? {
         guard let m = xsegModel else { return nil }
@@ -62,6 +86,7 @@ final class FaceFusionMasker {
 
     var hasXSeg: Bool { xsegModel != nil }
     var hasBiSeNet: Bool { bisenetModel != nil }
+    var hasSelfieMulticlass: Bool { selfieModel != nil }
 
     init() {
         let cfg = MLModelConfiguration()
@@ -108,6 +133,22 @@ final class FaceFusionMasker {
             self.bisenetInput = try? MLUtil.makeInput(shape: [1, 3, 512, 512])
         } else {
             self.bisenetModel = nil; self.bisenetInName = nil; self.bisenetOutName = nil; self.bisenetInput = nil
+        }
+
+        // v13.0: Load MediaPipe Selfie Multiclass 256 (runs on Apple Neural Engine .all ~3ms, .cpuOnly in background)
+        if let sURL = FaceModels.selfieMulticlass,
+           let sm = try? MLModel(contentsOf: sURL, configuration: cfg),
+           let sInp = sm.modelDescription.inputDescriptionsByName.first,
+           let sOut = sm.modelDescription.outputDescriptionsByName.keys.sorted().first {
+            let sShape = sInp.value.multiArrayConstraint?.shape.map { $0.intValue } ?? [1, 256, 256, 3]
+            let isNHWC = (sShape.count == 4 && sShape[3] == 3)
+            self.selfieModel = sm
+            self.selfieInName = sInp.key
+            self.selfieOutName = sOut
+            self.selfieNHWC = isNHWC
+            self.selfieInput = try? MLUtil.makeInput(shape: isNHWC ? [1, 256, 256, 3] : [1, 3, 256, 256])
+        } else {
+            self.selfieModel = nil; self.selfieInName = nil; self.selfieOutName = nil; self.selfieNHWC = true; self.selfieInput = nil
         }
     }
 
@@ -534,5 +575,193 @@ final class FaceFusionMasker {
             out[i] = v * v * (3.0 - 2.0 * v)
         }
         return out
+    }
+
+    /// v13.0 MediaPipe Selfie Multiclass 256 Hand/Hair/Accessory Occlusion Mask:
+    /// Separates `face-skin` (class 3) from `body-skin` (hands/fingers crossing face!), `hair` (class 1),
+    /// `clothes` (masks/collars, class 4), and `others` (glasses/mics/cups, class 5).
+    func createSelfieMulticlassMask(origPlanarRGB: [Float], size: Int) -> [Float]? {
+        guard let sm = activeSelfieMulticlass(),
+              let inName = selfieInName,
+              let outName = selfieOutName,
+              let inArr = selfieInput else { return nil }
+
+        let s = 256
+        let plane = s * s
+        var crop = origPlanarRGB
+        if size != s {
+            ImageOps.upscaleBicubic(src: origPlanarRGB, fromSize: size, toSize: s, out: &crop)
+        }
+        guard crop.count >= plane * 3 else { return nil }
+
+        if selfieNHWC {
+            var nhwc = [Float](repeating: 0, count: plane * 3)
+            for i in 0..<plane {
+                nhwc[i * 3 + 0] = crop[i]
+                nhwc[i * 3 + 1] = crop[plane + i]
+                nhwc[i * 3 + 2] = crop[plane * 2 + i]
+            }
+            MLUtil.fill(inArr, with: nhwc)
+        } else {
+            MLUtil.fill(inArr, with: crop)
+        }
+
+        guard let prov = try? MLDictionaryFeatureProvider(dictionary: [inName: MLFeatureValue(multiArray: inArr)]),
+              let res = try? sm.prediction(from: prov),
+              let outArr = res.featureValue(for: outName)?.multiArrayValue else { return nil }
+
+        let raw = MLUtil.readFloats(outArr)
+        let dims = outArr.shape.map { $0.intValue }
+        guard raw.count >= plane * 6 else { return nil }
+        let isOutNHWC = (dims.count == 4 && dims[3] == 6)
+
+        var mask256 = [Float](repeating: 1.0, count: plane)
+        var sumMask: Float = 0
+        for i in 0..<plane {
+            var c0: Float, c1: Float, c2: Float, c3: Float, c4: Float, c5: Float
+            if isOutNHWC {
+                let b = i * 6
+                c0 = raw[b + 0]; c1 = raw[b + 1]; c2 = raw[b + 2]
+                c3 = raw[b + 3]; c4 = raw[b + 4]; c5 = raw[b + 5]
+            } else {
+                c0 = raw[0 * plane + i]; c1 = raw[1 * plane + i]; c2 = raw[2 * plane + i]
+                c3 = raw[3 * plane + i]; c4 = raw[4 * plane + i]; c5 = raw[5 * plane + i]
+            }
+            // Convert logits to probabilities via stable softmax if outside [0..1]
+            let mVal = max(max(c0, c1), max(max(c2, c3), max(c4, c5)))
+            let e0 = exp(c0 - mVal), e1 = exp(c1 - mVal), e2 = exp(c2 - mVal)
+            let e3 = exp(c3 - mVal), e4 = exp(c4 - mVal), e5 = exp(c5 - mVal)
+            let invSum = 1.0 / max(1e-6, e0 + e1 + e2 + e3 + e4 + e5)
+            let pFace = e3 * invSum
+            let pHandBody = e2 * invSum
+            let pHair = e1 * invSum
+            let pCloth = e4 * invSum
+            let pAccessory = e5 * invSum
+
+            // Strong suppression when hands (body-skin), held objects/glasses (others), clothes, or dense hair occlude face!
+            let occluderProb = pHandBody * 1.15 + pAccessory * 1.10 + pCloth * 1.05 + pHair * 0.90
+            let keep: Float
+            if occluderProb > 0.52 && occluderProb > pFace * 1.15 {
+                keep = max(0.0, min(1.0, 1.0 - (occluderProb - 0.45) * 1.85))
+            } else {
+                keep = 1.0
+            }
+            mask256[i] = keep
+            sumMask += keep
+        }
+
+        // Anti-collapse guard: never wipe out the whole face on extreme lighting
+        let meanVis = sumMask / Float(plane)
+        if meanVis < 0.22 { return nil }
+
+        // Soft 3x3 feathering to prevent harsh pixel staircase around fingers/hair
+        var smooth256 = mask256
+        for y in 1..<(s - 1) {
+            let r = y * s
+            for x in 1..<(s - 1) {
+                let idx = r + x
+                smooth256[idx] = (mask256[idx] * 4.0 + mask256[idx - 1] + mask256[idx + 1]
+                                + mask256[idx - s] + mask256[idx + s]) * 0.125
+            }
+        }
+        return size == s ? smooth256 : Self.resizeMask(smooth256, from: s, to: size)
+    }
+}
+
+// MARK: - v13.0 MatAnyone 2 Temporal Video Alpha Matting Wrapper (Apple Neural Engine 30fps, iOS 17+)
+
+/// Wraps `MatAnyone2Kit` (`MatAnyoneKitCoreML`) for flicker-free temporal human/hair alpha matting
+/// across video frames. Automatically skips in background mode so `.cpuOnly` rendering stays crash-free.
+final class TemporalMatAnyoneMasker {
+    #if canImport(MatAnyoneKitCoreML)
+    private var engine: MatAnyoneMatte?
+    #endif
+    private var latestAlpha: CVPixelBuffer?
+
+    var isAvailable: Bool {
+        #if canImport(MatAnyoneKitCoreML)
+        return engine != nil
+        #else
+        return false
+        #endif
+    }
+
+    init() {
+        #if canImport(MatAnyoneKitCoreML)
+        self.engine = MatAnyoneMatte()
+        #endif
+    }
+
+    func reset() {
+        latestAlpha = nil
+        #if canImport(MatAnyoneKitCoreML)
+        self.engine = MatAnyoneMatte()
+        #endif
+    }
+
+    /// Processes the current upright BGRA frame synchronously on ANE (foreground only).
+    func processFrame(_ pixelBuffer: CVPixelBuffer) {
+        latestAlpha = nil
+        guard !BackgroundRenderManager.shared.isInBackground else { return }
+        #if canImport(MatAnyoneKitCoreML)
+        guard let eng = engine else { return }
+        eng.matte(pixelBuffer) { [weak self] frame in
+            self?.latestAlpha = frame.alpha
+        }
+        #endif
+    }
+
+    /// Samples the temporal person/hair alpha matte into aligned face space (`size x size`) via `toFace.inverse()`.
+    /// Softly clips swapped pixels that spill outside the person's temporal silhouette or wispy hair boundary.
+    func applyTemporalHairMatte(mask: inout [Float], toFace: Similarity, frameWidth: Int, frameHeight: Int, size: Int) {
+        guard let alphaPB = latestAlpha, frameWidth > 0, frameHeight > 0 else { return }
+        let aw = CVPixelBufferGetWidth(alphaPB)
+        let ah = CVPixelBufferGetHeight(alphaPB)
+        guard aw > 0, ah > 0 else { return }
+
+        CVPixelBufferLockBaseAddress(alphaPB, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(alphaPB, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(alphaPB) else { return }
+        let bpr = CVPixelBufferGetBytesPerRow(alphaPB)
+        let ptr = base.assumingMemoryBound(to: UInt8.self)
+
+        let inv = toFace.inverse()
+        let scaleX = Double(aw) / Double(frameWidth)
+        let scaleY = Double(ah) / Double(frameHeight)
+
+        // First measure average foreground visibility inside the central face to guard against tracking seed loss
+        var centerSum: Float = 0
+        var centerCnt = 0
+        let cLo = size / 4, cHi = (size * 3) / 4
+        for y in stride(from: cLo, to: cHi, by: 4) {
+            for x in stride(from: cLo, to: cHi, by: 4) {
+                let (fx, fy) = inv.apply(Double(x), Double(y))
+                let ax = Int((fx * scaleX).rounded())
+                let ay = Int((fy * scaleY).rounded())
+                if ax >= 0 && ax < aw && ay >= 0 && ay < ah {
+                    centerSum += Float(ptr[ay * bpr + ax]) / 255.0
+                    centerCnt += 1
+                }
+            }
+        }
+        guard centerCnt > 0, (centerSum / Float(centerCnt)) > 0.35 else { return }
+
+        // Modulate face mask cleanly with MatAnyone 2's temporal alpha (prevents background/hair-edge bleed)
+        for y in 0..<size {
+            let rowOff = y * size
+            for x in 0..<size {
+                let idx = rowOff + x
+                if mask[idx] <= 0.005 { continue }
+                let (fx, fy) = inv.apply(Double(x), Double(y))
+                let ax = Int((fx * scaleX).rounded())
+                let ay = Int((fy * scaleY).rounded())
+                if ax >= 0 && ax < aw && ay >= 0 && ay < ah {
+                    let a = Float(ptr[ay * bpr + ax]) / 255.0
+                    // Keep core face solid; smoothly attenuate wispy outer/hair/silhouette boundaries
+                    let softA = min(1.0, a * 1.12)
+                    mask[idx] = min(mask[idx], softA)
+                }
+            }
+        }
     }
 }
