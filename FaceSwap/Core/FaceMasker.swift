@@ -2,9 +2,6 @@ import Foundation
 import CoreML
 import CoreGraphics
 import CoreVideo
-#if canImport(MatAnyoneKitCoreML)
-import MatAnyoneKitCoreML
-#endif
 
 /// Exact iOS Core ML port of `facefusion/face_masker.py`:
 /// 1) Box Mask (blur + padding)
@@ -706,103 +703,5 @@ final class FaceFusionMasker {
             }
         }
         return size == s ? smooth256 : Self.resizeMask(smooth256, fromSize: s, toSize: size)
-    }
-}
-
-// MARK: - v13.0 MatAnyone 2 Temporal Video Alpha Matting Wrapper (Apple Neural Engine 30fps, iOS 17+)
-
-/// Wraps `MatAnyone2Kit` (`MatAnyoneKitCoreML`) for flicker-free temporal human/hair alpha matting
-/// across video frames. Automatically skips in background mode so `.cpuOnly` rendering stays crash-free.
-final class TemporalMatAnyoneMasker {
-    #if canImport(MatAnyoneKitCoreML)
-    private var engine: MatAnyoneMatte?
-    #endif
-    private var latestAlpha: CVPixelBuffer?
-
-    var isAvailable: Bool {
-        #if canImport(MatAnyoneKitCoreML)
-        return engine != nil
-        #else
-        return false
-        #endif
-    }
-
-    init() {
-        #if canImport(MatAnyoneKitCoreML)
-        self.engine = MatAnyoneMatte()
-        #endif
-    }
-
-    func reset() {
-        latestAlpha = nil
-        #if canImport(MatAnyoneKitCoreML)
-        self.engine = MatAnyoneMatte()
-        #endif
-    }
-
-    /// Processes the current upright BGRA frame synchronously on ANE (foreground only).
-    func processFrame(_ pixelBuffer: CVPixelBuffer) {
-        latestAlpha = nil
-        guard !BackgroundRenderManager.shared.isInBackground else { return }
-        #if canImport(MatAnyoneKitCoreML)
-        guard let eng = engine else { return }
-        eng.matte(pixelBuffer) { [weak self] frame in
-            self?.latestAlpha = frame.alpha
-        }
-        #endif
-    }
-
-    /// Samples the temporal person/hair alpha matte into aligned face space (`size x size`) via `toFace.inverse()`.
-    /// Softly clips swapped pixels that spill outside the person's temporal silhouette or wispy hair boundary.
-    func applyTemporalHairMatte(mask: inout [Float], toFace: Similarity, frameWidth: Int, frameHeight: Int, size: Int) {
-        guard let alphaPB = latestAlpha, frameWidth > 0, frameHeight > 0 else { return }
-        let aw = CVPixelBufferGetWidth(alphaPB)
-        let ah = CVPixelBufferGetHeight(alphaPB)
-        guard aw > 0, ah > 0 else { return }
-
-        CVPixelBufferLockBaseAddress(alphaPB, .readOnly)
-        defer { CVPixelBufferUnlockBaseAddress(alphaPB, .readOnly) }
-        guard let base = CVPixelBufferGetBaseAddress(alphaPB) else { return }
-        let bpr = CVPixelBufferGetBytesPerRow(alphaPB)
-        let ptr = base.assumingMemoryBound(to: UInt8.self)
-
-        let inv = toFace.inverse()
-        let scaleX = Double(aw) / Double(frameWidth)
-        let scaleY = Double(ah) / Double(frameHeight)
-
-        // First measure average foreground visibility inside the central face to guard against tracking seed loss
-        var centerSum: Float = 0
-        var centerCnt = 0
-        let cLo = size / 4, cHi = (size * 3) / 4
-        for y in stride(from: cLo, to: cHi, by: 4) {
-            for x in stride(from: cLo, to: cHi, by: 4) {
-                let (fx, fy) = inv.apply(Double(x), Double(y))
-                let ax = Int((fx * scaleX).rounded())
-                let ay = Int((fy * scaleY).rounded())
-                if ax >= 0 && ax < aw && ay >= 0 && ay < ah {
-                    centerSum += Float(ptr[ay * bpr + ax]) / 255.0
-                    centerCnt += 1
-                }
-            }
-        }
-        guard centerCnt > 0, (centerSum / Float(centerCnt)) > 0.35 else { return }
-
-        // Modulate face mask cleanly with MatAnyone 2's temporal alpha (prevents background/hair-edge bleed)
-        for y in 0..<size {
-            let rowOff = y * size
-            for x in 0..<size {
-                let idx = rowOff + x
-                if mask[idx] <= 0.005 { continue }
-                let (fx, fy) = inv.apply(Double(x), Double(y))
-                let ax = Int((fx * scaleX).rounded())
-                let ay = Int((fy * scaleY).rounded())
-                if ax >= 0 && ax < aw && ay >= 0 && ay < ah {
-                    let a = Float(ptr[ay * bpr + ax]) / 255.0
-                    // Keep core face solid; smoothly attenuate wispy outer/hair/silhouette boundaries
-                    let softA = min(1.0, a * 1.12)
-                    mask[idx] = min(mask[idx], softA)
-                }
-            }
-        }
     }
 }
