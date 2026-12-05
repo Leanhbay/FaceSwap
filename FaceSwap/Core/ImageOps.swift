@@ -966,6 +966,12 @@ enum ImageOps {
                 let sy = min(max(y - Int(flowY[gi].rounded()), 0), size - 1)
                 let srcI = sy * size + sx
                 let dstI = row + x
+                // v16.1 High-Motion Guard: if original video pixel changed rapidly (fast blink/laugh/shake),
+                // release temporal hold immediately (alpha -> 0.94) so rapid expressions NEVER ghost!
+                let origDeltaR: Float = abs(currOrig[dstI] - prevOrig[srcI])
+                let origDeltaG: Float = abs(currOrig[plane + dstI] - prevOrig[plane + srcI])
+                let origMove: Float = (origDeltaR + origDeltaG) * 0.5
+                let effInvA: Float = origMove > 0.055 ? 0.06 : invA
                 for c in 0..<3 {
                     let off = c * plane
                     let cv = current[off + dstI]
@@ -975,7 +981,7 @@ enum ImageOps {
                     if diff < 0.085 {
                         let t = 1.0 - (diff / 0.085)
                         let smoothT = t * t * (3.0 - 2.0 * t)
-                        let blend = 1.0 - invA * smoothT
+                        let blend = 1.0 - effInvA * smoothT
                         current[off + dstI] = cv * blend + pv * (1.0 - blend)
                     }
                 }

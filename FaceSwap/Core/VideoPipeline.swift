@@ -134,7 +134,7 @@ final class TargetTracker {
         lastRollRad = targets.map { _ -> CGFloat? in nil }
         kalmanBoxes = targets.map { _ in KalmanBox2D() }
         // Tighter One-Euro cutoff eliminates micro-jitter while keeping fast head turns responsive
-        euroFilters = targets.map { _ in FSOneEuroFilterBridge(pointCount: 5, minCutoff: 1.15, beta: 0.035) }
+        euroFilters = targets.map { _ in FSOneEuroFilterBridge(pointCount: 5, minCutoff: 1.15, beta: 0.12) }
         misses = targets.map { _ in 0 }
         embeddings = targets.map { $0.embedding }
         trackletEmbeddings = targets.map { $0.embedding }
@@ -1504,6 +1504,8 @@ final class VideoPipeline {
         var rawFrames: [[PreScannedTargetMatch]] = []
         rawFrames.reserveCapacity(totalFrames + 16)
         var prevLuma: [Float] = []
+        var lastScanBox: CGRect? = nil
+        var lastMoveRatio: CGFloat = 1.0
         var sceneId = 0
         var idx = 0
 
@@ -1514,9 +1516,9 @@ final class VideoPipeline {
             }
             guard let sample = out1.copyNextSampleBuffer() else { break }
 
-            // v15.3 Turbo Zero-Loss: skip odd frames in Pass 1 when actively locked on face;
-            // TwoPassBidirectionalSmoother interpolates the 1-frame gap with zero-phase accuracy (2x faster Pass 1!).
-            if idx > 1 && (idx & 1) == 1 && !rawFrames.isEmpty && !rawFrames[rawFrames.count - 1].isEmpty {
+            // v16.1 Velocity-Adaptive Pass 1 Stride: skip odd frames ONLY when head is calm (move < 5.5%);
+            // automatically switches to 100% full-frame scanning during fast head shakes/actions!
+            if idx > 1 && (idx & 1) == 1 && lastMoveRatio < 0.055 && !rawFrames.isEmpty && !rawFrames[rawFrames.count - 1].isEmpty {
                 rawFrames.append([])
                 idx += 1
                 continue
@@ -1571,6 +1573,18 @@ final class VideoPipeline {
                         vx: 0, vy: 0
                     )
                 }
+            }
+            if let firstBox = frameMatches.first?.face.box {
+                if let prevB = lastScanBox {
+                    let mv = hypot(firstBox.midX - prevB.midX, firstBox.midY - prevB.midY)
+                    lastMoveRatio = mv / max(32.0, max(prevB.width, prevB.height))
+                } else {
+                    lastMoveRatio = 1.0
+                }
+                lastScanBox = firstBox
+            } else {
+                lastMoveRatio = 1.0
+                lastScanBox = nil
             }
             rawFrames.append(frameMatches)
             idx += 1

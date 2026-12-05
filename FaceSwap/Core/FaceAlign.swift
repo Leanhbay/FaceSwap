@@ -108,7 +108,7 @@ enum FaceAlign {
             return similarity(from: src, to: dst)
         }
         let open = Double(min(max(mouthOpenRatio, 0.0), 1.0))
-        let mouthW = max(0.18, 0.55 - open * 0.35)
+        let mouthW = max(0.08, 0.48 - open * 0.42)
         let baseWeights: [Double] = [1.0, 1.0, 0.95, mouthW, mouthW]
         var weights = baseWeights
 
