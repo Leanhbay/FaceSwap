@@ -1,6 +1,7 @@
 import SwiftUI
 import UIKit
 import AVKit
+import AVFoundation
 
 private enum GlassTab: Int, CaseIterable, Identifiable {
     case create = 0
@@ -916,6 +917,23 @@ struct RootView: View {
                 .buttonStyle(LiquidGlassPressStyle())
 
                 if showAdvancedTuning {
+                    advancedTuningSection
+                }
+
+                Picker("Xuất", selection: $vm.options.maxDimension) {
+                    Text("720p").tag(CGFloat(1280))
+                    Text("1080p").tag(CGFloat(1920))
+                    Text("Gốc 4K").tag(CGFloat(0))
+                }
+                .pickerStyle(.segmented)
+            }
+        }
+    }
+
+    /// v14.6: Extracted from `tuningCard` so SwiftUI type-checks instantaneously on Xcode 16/26!
+    private var advancedTuningSection: some View {
+        VStack(spacing: 10) {
+            Group {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack {
                         Text("Mờ viền mặt nạ").font(.caption2).foregroundStyle(.white.opacity(0.7))
@@ -964,7 +982,8 @@ struct RootView: View {
                     glassToggle("Khung Debug", icon: .create, isOn: $vm.options.faceDebugger)
                     glassToggle("Chạy nền", icon: .background, isOn: $vm.backgroundEnabled)
                 }
-
+            }
+            Group {
                 if vm.options.restoreEyes {
                     VStack(alignment: .leading, spacing: 2) {
                         HStack {
@@ -1096,15 +1115,6 @@ struct RootView: View {
                     .background(Color.white.opacity(0.04))
                     .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                 }
-
-                }
-
-                Picker("Xuất", selection: $vm.options.maxDimension) {
-                    Text("720p").tag(CGFloat(1280))
-                    Text("1080p").tag(CGFloat(1920))
-                    Text("Gốc 4K").tag(CGFloat(0))
-                }
-                .pickerStyle(.segmented)
             }
         }
     }
