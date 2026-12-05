@@ -727,9 +727,9 @@ def main():
     # 3a. MediaPipe Selfie Multiclass 256 (6-class: hair / body-skin hands / face-skin / clothes / accessories, ~8 MB FP16 ANE!)
     try_optional_model(SELFIE_MULTICLASS_URLS, work / "selfie_multiclass.onnx", out / "selfie_multiclass.mlpackage", size=256, min_bytes=5_000_000, out_root=out)
 
-    # 3. Dual-XSeg Ensemble: XSeg-1 (~35 MB FP16 ANE) + XSeg-3 (~18 MB FP16 ANE) for razor-sharp hand/glasses/hair/mic separation!
-    try_optional_model(XSEG1_URLS, work / "xseg_1.onnx", out / "xseg_1.mlpackage", size=256, min_bytes=40_000_000, out_root=out, allow_fp32_fallback=False)
-    try_optional_model(XSEG3_URLS, work / "xseg_3.onnx", out / "xseg_3.mlpackage", size=256, min_bytes=15_000_000, out_root=out, allow_fp32_fallback=False)
+    # 3. Dual-XSeg Ensemble: XSeg-1 + XSeg-3 (allow FP32 fallback on ARM64 macos-15 so XSeg is NEVER missing!)
+    try_optional_model(XSEG1_URLS, work / "xseg_1.onnx", out / "xseg_1.mlpackage", size=256, min_bytes=40_000_000, out_root=out, allow_fp32_fallback=True)
+    try_optional_model(XSEG3_URLS, work / "xseg_3.onnx", out / "xseg_3.mlpackage", size=256, min_bytes=15_000_000, out_root=out, allow_fp32_fallback=True)
 
     # 4. BiSeNet ResNet-34/18 19-Class Face Parser (~45 MB FP16 ANE)
     try_optional_model(BISENET_URLS, work / "bisenet.onnx", out / "bisenet_18.mlpackage", size=512, min_bytes=30_000_000, out_root=out)
@@ -740,18 +740,25 @@ def main():
     # 5. SPAN Kendata x4 (~1 MB FP16 ANE — used for still photos & optional manual super-res)
     try_optional_model(SPAN_X4_URLS, work / "span_kendata_x4.onnx", out / "span_x4.mlpackage", size=128, min_bytes=500_000, out_root=out, expect_non_black=True)
 
-    # 6. Optional RestoreFormer++ 512px (Mixed-FP16 ~147 MB)
+    # 6. RestoreFormer++ 512px (with FP32 fallback & GPEN-256 backup so enhancer is NEVER missing!)
     if args.with_enhancer:
-        try_optional_model(
+        rf_ok = try_optional_model(
             RESTOREFORMER_PP_URLS, work / "restoreformer_pp.onnx", out / "restoreformer_pp.mlpackage",
-            size=512, min_bytes=150_000_000, out_root=out, expect_non_black=True, allow_fp32_fallback=False
+            size=512, min_bytes=150_000_000, out_root=out, expect_non_black=True, allow_fp32_fallback=True
         )
+        if not rf_ok:
+            log("RestoreFormer++ chưa đạt -> dự phòng sang GPEN-BFR-256...")
+            try_optional_model(
+                GPEN256_URLS, work / "gpen_256.onnx", out / "gpen_256.mlpackage",
+                size=256, min_bytes=50_000_000, out_root=out, expect_non_black=True, allow_fp32_fallback=True
+            )
 
     # 7. v16.8 LivePortrait 3-Model Neural Expression Restorer (~110 MB FP16 total, all-or-nothing so zero dead weight!)
     lp_f_pkg = out / "lp_feature.mlpackage"
     lp_m_pkg = out / "lp_motion.mlpackage"
     lp_g_pkg = out / "lp_generator.mlpackage"
-    lp_ok = try_optional_model(LP_FEATURE_URLS, work / "lp_feature.onnx", lp_f_pkg, size=256, min_bytes=5_000_000, out_root=out, allow_fp32_fallback=False)
+    # v16.9 Fix: lp_feature.onnx is 3.2 MB (was wrongly rejected by min_bytes=5_000_000!)
+    lp_ok = try_optional_model(LP_FEATURE_URLS, work / "lp_feature.onnx", lp_f_pkg, size=256, min_bytes=1_000_000, out_root=out, allow_fp32_fallback=True)
     if lp_ok:
         lp_ok = try_optional_model(LP_MOTION_URLS, work / "lp_motion.onnx", lp_m_pkg, size=256, min_bytes=20_000_000, out_root=out, allow_fp32_fallback=False)
     if lp_ok:
