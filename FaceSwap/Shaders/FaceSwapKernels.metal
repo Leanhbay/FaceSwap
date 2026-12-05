@@ -139,7 +139,7 @@ kernel void liveFacePostProcessKernel(
         float3 lab = rgbToLab(gen);
         float3 origLab = rgbToLab(orig);
         if (p.colorMatchEnabled > 0.5f) {
-            float3 ratio = clamp(p.origLabStd / max(p.genLabStd, float3(1.5f)), float3(0.80f), float3(1.22f));
+            float3 ratio = clamp(p.origLabStd / max(p.genLabStd, float3(2.0f)), float3(0.86f), float3(1.14f));
             float3 delta = clamp(p.origLabMean - p.genLabMean, float3(-26.0f, -15.0f, -15.0f), float3(26.0f, 15.0f, 15.0f));
             lab = (lab - p.genLabMean) * ratio + (p.genLabMean + delta);
 
@@ -151,7 +151,7 @@ kernel void liveFacePostProcessKernel(
                     illumBuf[2 * plane + idx]
                 );
                 if (isfinite(iDelta.x) && isfinite(iDelta.y) && isfinite(iDelta.z)) {
-                    lab.x += clamp(iDelta.x, -18.0f, 18.0f) * p.illumStrength;
+                    lab.x += clamp(iDelta.x, -8.0f, 8.0f) * p.illumStrength;
                     lab.y += clamp(iDelta.y, -8.0f, 8.0f) * (p.illumStrength * 0.65f);
                     lab.z += clamp(iDelta.z, -8.0f, 8.0f) * (p.illumStrength * 0.65f);
                 }
