@@ -92,7 +92,7 @@ struct SwapOptions {
     var faceEditor = FaceEditorParams()  // [20] Manual LivePortrait Face Editor controls
     var faceDebugger: Bool = false       // FaceFusion Face Debugger overlay (boxes + landmarks)
     var expressionRestorer: Bool = false // v16.5 Pure Identity: OFF when LivePortrait lp_* is not bundled (zero target-shadow bleed!)
-    var expressionFactor: Float = 0.88   // v12.1 Full AI Max: LivePortrait 6-model expression transfer
+    var expressionFactor: Float = 0.65   // v16.8 LivePortrait 3-model sweet spot (natural 1:1 micro-expressions, zero warp!)
     var expressionUpperFace: Bool = true // Restore eyes & brows
     var expressionLowerFace: Bool = true // Restore mouth & chin
     var frameEnhancer: Bool = false      // v14.0 Lean Pro: OFF by default for fast video (use for still photos or manual toggle)
@@ -1226,7 +1226,7 @@ final class VideoPipeline {
                                                 activeToFace = FaceAlign.weightedSimilarity(from: m.smoothPoints, to: FaceAlign.template(size: 512), mouthOpenRatio: mouthOpenRatio5) ?? to256
                                             }
                                         }
-                                        if let expRestorer = expressionRestorer, (expRestorer.isNeuralReady || options.faceEditor.isActive) {
+                                        if speedMode != .turbo, let expRestorer = expressionRestorer, (expRestorer.isNeuralReady || options.faceEditor.isActive) {
                                             face = expRestorer.restore(origPlanarRGB: activeOrig,
                                                                        swappedPlanarRGB: face,
                                                                        size: outSize,
