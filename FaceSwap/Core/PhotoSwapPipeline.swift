@@ -173,7 +173,7 @@ final class PhotoSwapPipeline {
 
         if options.frameEnhancer && options.frameEnhancerBlend > 0.01 {
             let frameEnh = FrameEnhancer()
-            frameEnh.enhanceInPlace(frame: ptr, width: w, height: h, bpr: bpr, blend: options.frameEnhancerBlend)
+            frameEnh.enhanceInPlace(frame: ptr, width: w, height: h, bpr: bpr, blend: options.frameEnhancerBlend, faceRegions: faces.map { $0.box })
         }
 
         guard let outUI = FrameImage.uiImage(from: buffer) else { throw ModelError.badIO("render output photo") }

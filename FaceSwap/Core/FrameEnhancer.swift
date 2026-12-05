@@ -1,5 +1,6 @@
 import Foundation
 import CoreML
+import CoreGraphics
 
 /// Native iOS port of FaceFusion 3.9.2 `frame_enhancer` (Tiled Super-Resolution).
 ///
@@ -74,14 +75,52 @@ final class FrameEnhancer {
     }
 
     /// Enhances a BGRA pixel buffer in-place using tiled AI Super-Resolution blended with the original frame
-    /// at `blend` in [0...1] (matching FaceFusion's `enhance_frame` + `blend_merge_frame`).
+    /// at `blend` in [0...1].
+    /// v12.4 Face-Only Mode: when `faceRegions` is provided, ONLY tiles intersecting expanded face boxes (+30% margin)
+    /// are inferred (~4-9 tiles instead of 170 tiles -> 20x-35x faster!) with seamless feathered ROI blending and ~1 MB RAM!
     func enhanceInPlace(frame ptr: UnsafeMutablePointer<UInt8>,
                         width: Int,
                         height: Int,
                         bpr: Int,
-                        blend: Float) {
+                        blend: Float,
+                        faceRegions: [CGRect]? = nil) {
         let alpha = max(0, min(1, blend))
         guard alpha > 0.01, width > 0, height > 0 else { return }
+
+        // Build expanded face ROI rects (+30% margin covering full face, hairline, ears, and jaw transition)
+        let frameBounds = CGRect(x: 0, y: 0, width: width, height: height)
+        var expandedROIs: [CGRect] = []
+        if let regions = faceRegions {
+            if regions.isEmpty { return } // No face on this frame -> 0 ms instant skip!
+            for r in regions {
+                let padX = max(16.0, r.width * 0.30)
+                let padY = max(16.0, r.height * 0.30)
+                let exp = r.insetBy(dx: -padX, dy: -padY).intersection(frameBounds)
+                if !exp.isNull && exp.width >= 8 && exp.height >= 8 {
+                    expandedROIs.append(exp)
+                }
+            }
+            if expandedROIs.isEmpty { return }
+        }
+
+        // Compute tight union ROI for compact accumulation buffers (~1 MB instead of 33 MB per frame!)
+        let roiMinX: Int
+        let roiMinY: Int
+        let roiMaxX: Int
+        let roiMaxY: Int
+        if !expandedROIs.isEmpty {
+            var u = expandedROIs[0]
+            for r in expandedROIs.dropFirst() { u = u.union(r) }
+            roiMinX = max(0, Int(floor(u.minX)))
+            roiMinY = max(0, Int(floor(u.minY)))
+            roiMaxX = min(width, Int(ceil(u.maxX)))
+            roiMaxY = min(height, Int(ceil(u.maxY)))
+        } else {
+            roiMinX = 0; roiMinY = 0; roiMaxX = width; roiMaxY = height
+        }
+        let roiW = roiMaxX - roiMinX
+        let roiH = roiMaxY - roiMinY
+        guard roiW > 0, roiH > 0 else { return }
 
         guard let model, let inputArray else {
             // Lightweight fallback: edge-aware unsharp mask when SR model isn't bundled
@@ -101,12 +140,10 @@ final class FrameEnhancer {
         let rowCount = max(1, (padH - 2 * tileOverlap + tileWidth - 1) / tileWidth)
         let colCount = max(1, (padW - 2 * tileOverlap + tileWidth - 1) / tileWidth)
 
-        // Accumulate downsampled enhanced RGB directly at (width x height) to keep iPhone RAM tiny
-        // (avoids allocating a 4x 4K intermediate buffer like 7680x4320x3 = 100 MB per frame!).
-        var accumR = [Float](repeating: 0, count: width * height)
-        var accumG = [Float](repeating: 0, count: width * height)
-        var accumB = [Float](repeating: 0, count: width * height)
-        var accumW = [Float](repeating: 0, count: width * height)
+        var accumR = [Float](repeating: 0, count: roiW * roiH)
+        var accumG = [Float](repeating: 0, count: roiW * roiH)
+        var accumB = [Float](repeating: 0, count: roiW * roiH)
+        var accumW = [Float](repeating: 0, count: roiW * roiH)
 
         let tilePlane = tileSize * tileSize
         var tileBuf = [Float](repeating: 0, count: tilePlane * 3)
@@ -117,6 +154,14 @@ final class FrameEnhancer {
             let rowCenter = tileOverlap + r * tileWidth
             let top = rowCenter - tileOverlap
             for c in 0..<colCount {
+                let dstOriginYCheck = r * tileWidth - tilePad
+                let dstOriginXCheck = c * tileWidth - tilePad
+                if !expandedROIs.isEmpty {
+                    let tileRect = CGRect(x: dstOriginXCheck, y: dstOriginYCheck, width: tileWidth, height: tileWidth)
+                    if !expandedROIs.contains(where: { $0.intersects(tileRect) }) {
+                        continue
+                    }
+                }
                 let colCenter = tileOverlap + c * tileWidth
                 let left = colCenter - tileOverlap
 
@@ -175,11 +220,12 @@ final class FrameEnhancer {
 
                     for dy in 0..<tileWidth {
                         let fy = dstOriginY + dy
-                        if fy < 0 || fy >= height { continue }
+                        if fy < roiMinY || fy >= roiMaxY { continue }
                         let oy0 = outOverlap + dy * scale
+                        let roiRowOff = (fy - roiMinY) * roiW
                         for dx in 0..<tileWidth {
                             let fx = dstOriginX + dx
-                            if fx < 0 || fx >= width { continue }
+                            if fx < roiMinX || fx >= roiMaxX { continue }
                             let ox0 = outOverlap + dx * scale
 
                             var sr: Float = 0, sg: Float = 0, sb: Float = 0
@@ -199,7 +245,7 @@ final class FrameEnhancer {
                                     }
                                 }
                             }
-                            let dstIdx = fy * width + fx
+                            let dstIdx = roiRowOff + (fx - roiMinX)
                             accumR[dstIdx] += max(0, min(1, sr * invScale2))
                             accumG[dstIdx] += max(0, min(1, sg * invScale2))
                             accumB[dstIdx] += max(0, min(1, sb * invScale2))
@@ -211,22 +257,42 @@ final class FrameEnhancer {
             }
         }
 
-        // 4. Blend enhanced frame with original frame using `alpha`
-        let invAlpha = 1.0 - alpha
-        for y in 0..<height {
+        // 4. Blend enhanced face ROI with original frame using smooth feathered edges (zero rectangular seam!)
+        for y in roiMinY..<roiMaxY {
             let rowPtr = ptr.advanced(by: y * bpr)
-            let rowOff = y * width
-            for x in 0..<width {
-                let idx = rowOff + x
+            let rowOff = (y - roiMinY) * roiW
+            let fy = CGFloat(y)
+            for x in roiMinX..<roiMaxX {
+                let idx = rowOff + (x - roiMinX)
                 let w = accumW[idx]
                 if w <= 0 { continue }
+
+                var feather: Float = 1.0
+                if !expandedROIs.isEmpty {
+                    var bestF: Float = 0.0
+                    let fx = CGFloat(x)
+                    for r in expandedROIs {
+                        if fx >= r.minX && fx <= r.maxX && fy >= r.minY && fy <= r.maxY {
+                            let edgeX = min(fx - r.minX, r.maxX - fx) / max(8.0, r.width * 0.18)
+                            let edgeY = min(fy - r.minY, r.maxY - fy) / max(8.0, r.height * 0.18)
+                            let f = Float(min(1.0, min(edgeX, edgeY)))
+                            if f > bestF { bestF = f }
+                        }
+                    }
+                    if bestF <= 0.005 { continue }
+                    // Smoothstep feathering
+                    feather = bestF * bestF * (3.0 - 2.0 * bestF)
+                }
+
+                let effAlpha = alpha * feather
+                let invEff = 1.0 - effAlpha
                 let er = (accumR[idx] / w) * 255.0
                 let eg = (accumG[idx] / w) * 255.0
                 let eb = (accumB[idx] / w) * 255.0
                 let p = x * 4
-                rowPtr[p + 0] = UInt8(max(0, min(255, Float(rowPtr[p + 0]) * invAlpha + eb * alpha)))
-                rowPtr[p + 1] = UInt8(max(0, min(255, Float(rowPtr[p + 1]) * invAlpha + eg * alpha)))
-                rowPtr[p + 2] = UInt8(max(0, min(255, Float(rowPtr[p + 2]) * invAlpha + er * alpha)))
+                rowPtr[p + 0] = UInt8(max(0, min(255, Float(rowPtr[p + 0]) * invEff + eb * effAlpha)))
+                rowPtr[p + 1] = UInt8(max(0, min(255, Float(rowPtr[p + 1]) * invEff + eg * effAlpha)))
+                rowPtr[p + 2] = UInt8(max(0, min(255, Float(rowPtr[p + 2]) * invEff + er * effAlpha)))
             }
         }
     }

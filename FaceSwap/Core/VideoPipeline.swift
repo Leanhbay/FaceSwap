@@ -635,6 +635,7 @@ final class VideoPipeline {
                 let hasWork = (preMatches != nil) || !faces.isEmpty || tracker.hasCoastableTargets
                 if hasWork {
                     CVPixelBufferLockBaseAddress(dst, [])
+                    var swappedFaceBoxes: [CGRect] = []
                     if let base = CVPixelBufferGetBaseAddress(dst) {
                         let bpr = CVPixelBufferGetBytesPerRow(dst)
                         let ptr = base.bindMemory(to: UInt8.self, capacity: bpr * outH)
@@ -688,6 +689,7 @@ final class VideoPipeline {
                         let matches = rawMatches.sorted { $0.face.area < $1.face.area }
 
                         for m in matches {
+                            swappedFaceBoxes.append(m.face.box)
                             // Collect closer/larger foreground heads for Mutual Inter-Face Occlusion Exclusion (#5)
                             let frontHeads = matches.filter { $0.targetIndex != m.targetIndex && $0.face.area > m.face.area * 1.05 }.map { $0.face.box }
                             let srcInfo = targetSources[m.targetIndex]
@@ -1165,7 +1167,7 @@ final class VideoPipeline {
                     if let fEnh = frameEnhancer,
                        let fBase = CVPixelBufferGetBaseAddress(dst) {
                         let fPtr = fBase.bindMemory(to: UInt8.self, capacity: CVPixelBufferGetBytesPerRow(dst) * outH)
-                        fEnh.enhanceInPlace(frame: fPtr, width: outW, height: outH, bpr: CVPixelBufferGetBytesPerRow(dst), blend: options.frameEnhancerBlend)
+                        fEnh.enhanceInPlace(frame: fPtr, width: outW, height: outH, bpr: CVPixelBufferGetBytesPerRow(dst), blend: options.frameEnhancerBlend, faceRegions: swappedFaceBoxes)
                     }
                     CVPixelBufferUnlockBaseAddress(dst, [])
                 }
