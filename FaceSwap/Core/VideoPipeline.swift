@@ -441,6 +441,14 @@ final class VideoPipeline {
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false, .cacheIntermediates: false])
     private let cpuCIContext = CIContext(options: [.useSoftwareRenderer: true, .cacheIntermediates: false])
 
+    private func renderCI(_ image: CIImage, to dst: CVPixelBuffer, bounds: CGRect) {
+        let cs = CGColorSpaceCreateDeviceRGB()
+        let _: Void = BackgroundRenderManager.shared.runWithGPUCheck(
+            gpu: { self.ciContext.render(image, to: dst, bounds: bounds, colorSpace: cs) },
+            cpu: { self.cpuCIContext.render(image, to: dst, bounds: bounds, colorSpace: cs) }
+        )
+    }
+
     private let cancelLock = NSLock()
     private var _isCancelled = false
     var isCancelled: Bool {
@@ -657,10 +665,7 @@ final class VideoPipeline {
                 let extent = ci.extent
                 let shifted = ci.transformed(by: CGAffineTransform(translationX: -extent.origin.x, y: -extent.origin.y))
                 let scaled = shifted.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-                BackgroundRenderManager.shared.runWithGPUCheck(
-                    gpu: { self.ciContext.render(scaled, to: dst, bounds: bounds, colorSpace: CGColorSpaceCreateDeviceRGB()) },
-                    cpu: { self.cpuCIContext.render(scaled, to: dst, bounds: bounds, colorSpace: CGColorSpaceCreateDeviceRGB()) }
-                )
+                self.renderCI(scaled, to: dst, bounds: bounds)
 
                 let rawPre: [PreScannedTargetMatch]? = (preScannedFrames != nil && frameIndex < preScannedFrames!.count)
                     ? preScannedFrames![frameIndex] : nil
@@ -1396,10 +1401,7 @@ final class VideoPipeline {
                 let extent = ci.extent
                 let shifted = ci.transformed(by: CGAffineTransform(translationX: -extent.origin.x, y: -extent.origin.y))
                 let scaled = shifted.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-                BackgroundRenderManager.shared.runWithGPUCheck(
-                    gpu: { self.ciContext.render(scaled, to: workBuf, bounds: bounds, colorSpace: CGColorSpaceCreateDeviceRGB()) },
-                    cpu: { self.cpuCIContext.render(scaled, to: workBuf, bounds: bounds, colorSpace: CGColorSpaceCreateDeviceRGB()) }
-                )
+                self.renderCI(scaled, to: workBuf, bounds: bounds)
 
                 let faces = (try? scanDetector.detectWithAutoRotation(
                     in: workBuf, tracked: true, allowRotation: options.autoRotation, hintBoxes: scanTracker.predictedBoxes, expectedCount: max(1, targets.count)

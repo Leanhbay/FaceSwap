@@ -253,7 +253,7 @@ final class FaceFusionMasker {
         guard classes >= 14, logits.count >= classes * outPlane else { return (nil, nil) }
 
         // Bitmask for classes {1,2,3,4,5,10,11,12,13} -> 10x faster than Set<Int>.contains in 5M-iter loop!
-        let allowedBits: UInt32 = (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5) | (1 << 10) | (1 << 11) | (1 << 12) | (1 << 13)
+        let allowedBits: UInt32 = 0x3C3E // bits {1,2,3,4,5,10,11,12,13}
         var rawMask = [Float](repeating: 0, count: outPlane)
         var rawMouth = preserveInnerMouth ? [Float](repeating: 0, count: outPlane) : []
         var mouthCount = 0
