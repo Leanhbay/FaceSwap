@@ -1,5 +1,6 @@
 import Foundation
 import CoreML
+import CoreGraphics
 
 /// Exact iOS Core ML port of `facefusion/face_masker.py`:
 /// 1) Box Mask (blur + padding)
