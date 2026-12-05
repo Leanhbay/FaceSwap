@@ -63,6 +63,3 @@ targets:
         ITSAppUsesNonExemptEncryption: false
         UIBackgroundModes:
           - audio
-          - processing
-        BGTaskSchedulerPermittedIdentifiers:
-          - com.leanhbay.faceswap.pro.render
