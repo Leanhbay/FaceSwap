@@ -18,7 +18,7 @@ NS_ASSUME_NONNULL_BEGIN
 @end
 
 @interface FSSafeObjC : NSObject
-+ (BOOL)tryBlock:(void (^)(void))block;
++ (BOOL)execute:(void (^)(void))block;
 @end
 
 NS_ASSUME_NONNULL_END

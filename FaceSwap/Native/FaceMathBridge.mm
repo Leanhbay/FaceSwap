@@ -74,7 +74,7 @@
 @end
 
 @implementation FSSafeObjC
-+ (BOOL)tryBlock:(void (^)(void))block {
++ (BOOL)execute:(void (^)(void))block {
     @try {
         if (block) { block(); }
         return YES;
