@@ -470,9 +470,12 @@ enum TwoPassBidirectionalSmoother {
                     let rightIdx = f
                     if leftIdx >= 0, rightIdx < n,
                        let L = track[leftIdx], let R = track[rightIdx],
-                       L.sceneId == R.sceneId,
-                       (rightIdx - leftIdx) <= 76,
                        L.smoothPoints.count == R.smoothPoints.count {
+                        let gapLen = rightIdx - leftIdx
+                        let sameScene = (L.sceneId == R.sceneId)
+                        let flashBridge = (!sameScene && gapLen <= 12 &&
+                                           hypot(L.face.center.x - R.face.center.x, L.face.center.y - R.face.center.y) < max(L.face.box.width, L.face.box.height) * 1.1)
+                        if (sameScene && gapLen <= 120) || flashBridge {
                         let span = Double(rightIdx - leftIdx)
                         for k in gapStart...gapEnd {
                             let u = Double(k - leftIdx) / span
@@ -515,6 +518,7 @@ enum TwoPassBidirectionalSmoother {
                                 vx: 0, vy: 0
                             )
                         }
+                        }
                     }
                 } else {
                     f += 1
@@ -526,7 +530,7 @@ enum TwoPassBidirectionalSmoother {
             for i in 0..<n {
                 if track[i]?.isRealDetection == true { firstReal = i; break }
             }
-            if firstReal > 0 && firstReal <= 15, let anchor = track[firstReal] {
+            if firstReal > 0 && firstReal <= 30, let anchor = track[firstReal] {
                 for k in 0..<firstReal where track[k] == nil {
                     track[k] = PreScannedTargetMatch(
                         targetIndex: t, face: anchor.face, smoothPoints: anchor.smoothPoints,
@@ -538,7 +542,7 @@ enum TwoPassBidirectionalSmoother {
             for i in stride(from: n - 1, through: 0, by: -1) {
                 if track[i]?.isRealDetection == true { lastReal = i; break }
             }
-            if lastReal >= 0 && (n - 1 - lastReal) > 0 && (n - 1 - lastReal) <= 15, let anchor = track[lastReal] {
+            if lastReal >= 0 && (n - 1 - lastReal) > 0 && (n - 1 - lastReal) <= 30, let anchor = track[lastReal] {
                 for k in (lastReal + 1)..<n where track[k] == nil {
                     track[k] = PreScannedTargetMatch(
                         targetIndex: t, face: anchor.face, smoothPoints: anchor.smoothPoints,

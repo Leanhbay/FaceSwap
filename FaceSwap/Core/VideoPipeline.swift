@@ -143,7 +143,7 @@ final class TargetTracker {
     /// True when at least one tracked target can safely coast across a 1-10 frame detection drop.
     var hasCoastableTargets: Bool {
         for t in 0..<boxes.count {
-            if misses[t] < 10, lastFaces[t] != nil, lastSmoothPoints[t] != nil { return true }
+            if misses[t] < 24, lastFaces[t] != nil, lastSmoothPoints[t] != nil { return true }
         }
         return false
     }
@@ -163,6 +163,20 @@ final class TargetTracker {
             misses[t] = 0
             kalmanBoxes[t].reset()
             euroFilters[t].reset()
+        }
+    }
+
+    /// v12.5: Keeps Pass-2 live tracker warm from Two-Pass preMatches so if a gap ever falls through,
+    /// tracker immediately coasts seamlessly instead of dropping the swapped face for 1-N frames!
+    func syncFromPreScan(_ preMatches: [PreScannedTargetMatch]) {
+        for pm in preMatches {
+            let t = pm.targetIndex
+            guard t >= 0, t < boxes.count else { continue }
+            boxes[t] = pm.face.box
+            lastSeenBoxes[t] = pm.face.box
+            lastFaces[t] = pm.face
+            lastSmoothPoints[t] = pm.smoothPoints
+            misses[t] = 0
         }
     }
 
@@ -371,8 +385,8 @@ final class TargetTracker {
                 result.append((targetIndex: t, face: f, smoothPoints: filtered, coastFade: 1.0, isRealDetection: true))
             } else {
                 misses[t] += 1
-                // v9.3: Kalman-Predicted Velocity Coasting (up to 10 frames) eliminates all on/off face flashing!
-                if misses[t] <= 16, let lf = lastFaces[t], let lp = lastSmoothPoints[t] {
+                // v12.5: Extended 24-frame Kalman-Predicted Velocity Coasting eliminates on/off face flashing!
+                if misses[t] <= 24, let lf = lastFaces[t], let lp = lastSmoothPoints[t] {
                     let prevBox = boxes[t] ?? lf.box
                     let predBox = kalmanBoxes[t].predict() ?? prevBox
                     let dx = predBox.midX - prevBox.midX
@@ -395,9 +409,9 @@ final class TargetTracker {
                     boxes[t] = predBox
                     lastFaces[t] = shiftedFace
                     lastSmoothPoints[t] = shiftedPts
-                    let fade = misses[t] <= 12 ? 1.0 : max(0.55, 1.0 - Double(misses[t] - 12) * 0.11)
+                    let fade = misses[t] <= 18 ? 1.0 : max(0.60, 1.0 - Double(misses[t] - 18) * 0.065)
                     result.append((targetIndex: t, face: shiftedFace, smoothPoints: shiftedPts, coastFade: fade, isRealDetection: false))
-                } else if misses[t] > 22 {
+                } else if misses[t] > 32 {
                     boxes[t] = nil; lastFaces[t] = nil; lastSmoothPoints[t] = nil; lastEyeDist[t] = nil
                     kalmanBoxes[t].reset()
                     euroFilters[t].reset()
@@ -657,7 +671,7 @@ final class VideoPipeline {
                         if prevFrameLumaSample.count == curLuma.count {
                             var mad: Float = 0
                             for i in 0..<curLuma.count { mad += abs(curLuma[i] - prevFrameLumaSample[i]) }
-                            if (mad / Float(curLuma.count)) > 0.38 {
+                            if (mad / Float(curLuma.count)) > 0.48 {
                                 tracker.resetAll()
                                 lightingStabilizer.reset()
                                 cameraMotion.reset()
@@ -672,6 +686,7 @@ final class VideoPipeline {
                         let camShift = cameraMotion.estimateShift(framePtr: UnsafePointer(ptr), width: outW, height: outH, bpr: bpr)
                         let rawMatches: [(targetIndex: Int, face: DetectedFace, smoothPoints: [CGPoint], coastFade: Double, vx: CGFloat, vy: CGFloat)]
                         if let pm = preMatches {
+                            tracker.syncFromPreScan(pm)
                             rawMatches = pm.map { ($0.targetIndex, $0.face, $0.smoothPoints, $0.coastFade, $0.vx, $0.vy) }
                         } else {
                             rawMatches = tracker.update(
@@ -1137,7 +1152,12 @@ final class VideoPipeline {
                                 guard let to128 = FaceAlign.similarity(from: m.smoothPoints, to: FaceAlign.template(size: 128)) else { continue }
                                 ImageOps.warpToFace(base: UnsafePointer(ptr), srcWidth: outW, srcHeight: outH, srcBPR: bpr,
                                                     dstToSrc: to128.inverse(), size: 128, out: &orig128)
-                                if var face = try? cSwap.swap(target: orig128) {
+                                if var face = (try? cSwap.swap(target: orig128))
+                                    ?? prevFaceCache[m.targetIndex].flatMap({ $0.count == 128 * 128 * 3 ? $0 : nil }) {
+                                    if options.temporalSmooth, let prev = prevFaceCache[m.targetIndex], prev.count == face.count {
+                                        for i in 0..<face.count { face[i] = 0.72 * face[i] + 0.28 * prev[i] }
+                                    }
+                                    prevFaceCache[m.targetIndex] = face
                                     var cMask = ellipse128
                                     if options.xsegOcclusion, let xm = masker.createOcclusionMask(origPlanarRGB: orig128, size: 128) {
                                         for i in 0..<cMask.count { cMask[i] = min(cMask[i], xm[i]) }
@@ -1304,7 +1324,7 @@ final class VideoPipeline {
                 if prevLuma.count == curLuma.count {
                     var mad: Float = 0
                     for i in 0..<curLuma.count { mad += abs(curLuma[i] - prevLuma[i]) }
-                    if (mad / Float(curLuma.count)) > 0.38 {
+                    if (mad / Float(curLuma.count)) > 0.48 {
                         sceneId += 1
                         scanTracker.resetAll()
                         scanCam.reset()
@@ -1365,9 +1385,13 @@ final class VideoPipeline {
                         }
                     }
                 }
-                let tileRes = try? swapper.swap(targetPlanarRGB: tile)
-                let swappedTile = tileRes?.face ?? tile
-                let maskTile = tileRes?.aiMask
+                guard let tileRes = try? swapper.swap(targetPlanarRGB: tile) else {
+                    // v12.5 Anti-Flash Fix: NEVER paste raw unswapped `tile` back into 512px output!
+                    // Returning nil triggers clean `prevFaceCache` hold so swapped face never flashes back to original.
+                    return nil
+                }
+                let swappedTile = tileRes.face
+                let maskTile = tileRes.aiMask
                 for c in 0..<3 {
                     let sOff = c * sPlane, bOff = c * bPlane
                     for y in 0..<s {
