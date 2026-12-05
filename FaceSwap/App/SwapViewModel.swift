@@ -513,6 +513,17 @@ final class SwapViewModel: ObservableObject {
         }
     }
 
+    private static let photoRecLock = NSLock()
+    private static var _cachedPhotoRec: ArcFace?
+    private static func sharedPhotoRecognizer(url: URL) throws -> ArcFace {
+        photoRecLock.lock()
+        defer { photoRecLock.unlock() }
+        if let existing = _cachedPhotoRec { return existing }
+        let rec = try ArcFace(url: url)
+        _cachedPhotoRec = rec
+        return rec
+    }
+
     static func extractAllSources(from image: UIImage) async throws -> [ExtractedPhotoFace] {
         guard let cg = normalizedUpCGImage(from: image) else { throw ModelError.badIO("source image") }
         guard let recognizerURL = FaceModels.recognizer else { throw ModelError.missing("w600k_r50") }
