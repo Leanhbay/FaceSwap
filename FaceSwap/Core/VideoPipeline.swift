@@ -959,7 +959,7 @@ final class VideoPipeline {
                                             let curVis = mask.reduce(Float(0), +) / Float(max(1, mask.count))
                                             let prevVis = prevM.reduce(Float(0), +) / Float(max(1, prevM.count))
                                             let relSpeed = Float(hypot(m.vx, m.vy) / max(32.0, max(m.face.box.width, m.face.box.height)))
-                                            let baseAlpha: Float = min(0.68, max(0.28, 0.28 + relSpeed * 12.0))
+                                            let baseAlpha: Float = min(0.95, max(0.82, 0.82 + relSpeed * 8.0))
                                             let prevOrig512 = prevOrigCache[m.targetIndex]
                                             let hasMotionRef512 = (prevOrig512 != nil && prevOrig512!.count == orig512.count)
                                             let mPlane512 = 512 * 512
@@ -993,7 +993,7 @@ final class VideoPipeline {
                                                         let pixDelta: Float = (dr512 + dg512 + db512) * 0.3333
                                                         if pixDelta > 0.11 { isMovingObstacle = true }
                                                     }
-                                                    let a: Float = isMovingObstacle ? 0.88 : ((cur < 0.08 && prv > 0.55) ? 0.65 : (diff < 0.16 ? min(baseAlpha, 0.18) : baseAlpha))
+                                                    let a: Float = isMovingObstacle ? 0.96 : (diff > 0.08 ? 0.92 : baseAlpha)
                                                     mask[i] = a * cur + (1.0 - a) * prv
                                                 }
                                             }
@@ -1105,7 +1105,7 @@ final class VideoPipeline {
                                     let runXSeg = options.xsegOcclusion
                                     let speedMode = options.speedMode
                                     let motionMag = hypot(m.vx, m.vy)
-                                    let canReuseBi = (speedMode != .ultraQuality) && (frameIndex % 2 == 1) && (motionMag < 3.2) && (prevBiRegionCache[m.targetIndex] != nil)
+                                    let canReuseBi = false // v17.5: Always run BiSeNet every frame in parallel on ANE (eliminates odd-frame cheek/chin seam!)
                                     let runBi = options.bisenetRegion && !canReuseBi
                                     let keepMouth = options.preserveInnerMouth
                                     let runMesh478 = (landmarker68 != nil) && (speedMode != .turbo)
@@ -1183,17 +1183,8 @@ final class VideoPipeline {
                                             }
                                         }
                                         Self.updateCleanOrigCache(cache: &cleanOrigCache, targetIndex: m.targetIndex, orig: orig256, mask: mask, size: 256)
-                                        // v16.4 Anti-Disappear Guard: only apply 478-Mesh contour when polygon coverage is valid (>= 58% of core face)
+                                        // v17.5: Keep parLM68 for eye landmarks ONLY — never slice cheek/jaw with rigid 478-mesh polygon (eliminates 00:03.39 diagonal cheek cut!)
                                         let lm68 = parLM68
-                                        if let lm68, options.contourMask,
-                                           let cm68 = FaceFusionMasker.createLandmarkContourMask(contourPoints: lm68.jawContour, toFace: .identity, size: 256, blur: options.maskBlur) {
-                                            let beforeSum = mask.reduce(Float(0), +)
-                                            var afterSum: Float = 0
-                                            for i in 0..<mask.count { afterSum += min(mask[i], cm68[i]) }
-                                            if beforeSum > 1.0 && (afterSum / beforeSum) >= 0.58 {
-                                                for i in 0..<mask.count { mask[i] = min(mask[i], cm68[i]) }
-                                            }
-                                        }
 
                                         let preVis = mask.reduce(Float(0), +) / Float(max(1, mask.count))
                                         let faceMaxDim = max(m.face.box.width, m.face.box.height)
@@ -1327,7 +1318,7 @@ final class VideoPipeline {
                                             let curVis = activeMask.reduce(Float(0), +) / Float(max(1, activeMask.count))
                                             let prevVis = prevM.reduce(Float(0), +) / Float(max(1, prevM.count))
                                             let relSpeed = Float(hypot(m.vx, m.vy) / max(32.0, max(m.face.box.width, m.face.box.height)))
-                                            let baseAlpha: Float = min(0.68, max(0.28, 0.28 + relSpeed * 12.0))
+                                            let baseAlpha: Float = min(0.95, max(0.82, 0.82 + relSpeed * 8.0))
                                             let prevOrig = prevOrigCache[m.targetIndex]
                                             let hasMotionRef = (prevOrig != nil && prevOrig!.count == activeOrig.count)
                                             let mPlane = outSize * outSize
@@ -1365,16 +1356,17 @@ final class VideoPipeline {
                                                         let pixDelta: Float = (dr256 + dg256 + db256) * 0.3333
                                                         if pixDelta > 0.11 { isMovingObstacle = true }
                                                     }
-                                                    let a: Float = isMovingObstacle ? 0.88 : ((cur < 0.08 && prv > 0.55) ? 0.65 : (diff < 0.16 ? min(baseAlpha, 0.18) : baseAlpha))
+                                                    let a: Float = isMovingObstacle ? 0.96 : (diff > 0.08 ? 0.92 : baseAlpha)
                                                     activeMask[i] = a * cur + (1.0 - a) * prv
                                                 }
                                             }
                                         }
                                         prevMaskCache[m.targetIndex] = activeMask
-                                        // v16.6 Edge-Aware Guided Filter: snaps mask boundary cleanly to real finger/hair/glasses/mic edges!
+                                        // v17.5 Tear-Free Guided Filter + Final Smooth Feather (guarantees invisible cheek/chin transition!)
                                         if speedMode != .turbo {
-                                            FaceFusionMasker.applyGuidedEdgeRefine(mask: &activeMask, orig: activeOrig, size: outSize, radius: outSize >= 512 ? 5 : 3, eps: 0.008)
+                                            FaceFusionMasker.applyGuidedEdgeRefine(mask: &activeMask, orig: activeOrig, size: outSize, radius: outSize >= 512 ? 5 : 3, eps: 0.015)
                                         }
+                                        activeMask = FaceFusionMasker.boxBlurMask(activeMask, size: outSize, radius: outSize >= 512 ? 5 : 3)
                                         // [02] Lens Defocus / Depth-of-Field Sharpness Match
                                         if options.defocusMatch && speedMode != .turbo && m.face.box.width >= 100.0 {
                                             CinemaVFXEngine.applyDefocusMatch(orig: activeOrig, gen: &face, mask: activeMask, size: outSize)

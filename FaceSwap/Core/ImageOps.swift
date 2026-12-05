@@ -1126,21 +1126,14 @@ enum ImageOps {
             return dst
         }
 
-        // v17.3 Bidirectional Anti-Bleed Laplacian PasteBack:
-        // 1. Tighter rLow (<= 14px) prevents dark neck/hair shadows from bleeding 35px into the chin & cheeks.
-        // 2. Outer gate clamps m1/m2 strictly inside m0 so bright skin NEVER bleeds outward onto dark side hair!
-        // 3. Contrast-adaptive edge guard crossfades to clean direct alpha blend at high-contrast skin-to-hair/neck borders!
-        let rMed = min(6, max(2, min(rw, rh) / 48))
-        let rLow = min(14, max(4, min(rw, rh) / 28))
-        var m1 = blurRect(m0, radius: rMed)
-        var m2 = blurRect(m1, radius: rLow)
-        for i in 0..<n {
-            let outerGate = min(Float(1.0), m0[i] / 0.08)
-            m1[i] *= outerGate
-            m2[i] *= outerGate
-        }
+        // v17.4 Seamless Zero-Crease Laplacian PasteBack:
+        // Compact radii (rMed <= 4px, rLow <= 8px) + NO hard outerGate step (eliminates thin dark jawline/cheek crease!)
+        // + smooth contrast-aware crossfade so dark hair/neck never bleeds into bright chin/cheek skin.
+        let rMed = min(4, max(2, min(rw, rh) / 64))
+        let rLow = min(8, max(3, min(rw, rh) / 40))
+        let m1 = blurRect(m0, radius: rMed)
+        let m2 = blurRect(m1, radius: rLow)
 
-        // Blend each RGB channel across 3 Laplacian bands with high-contrast boundary bleed protection
         var outROI = [Float](repeating: 0, count: n * 3)
         for c in 0..<3 {
             let off = c * n
@@ -1152,6 +1145,10 @@ enum ImageOps {
             let fG2 = blurRect(fG1, radius: rLow)
             for i in 0..<n {
                 let mm0 = m0[i]
+                if mm0 <= 0.001 {
+                    outROI[off + i] = oC[i]
+                    continue
+                }
                 let direct = oC[i] * (1 - mm0) + fC[i] * mm0
                 let oL0 = oC[i] - oG1[i], fL0 = fC[i] - fG1[i]
                 let oL1 = oG1[i] - oG2[i], fL1 = fG1[i] - fG2[i]
@@ -1159,11 +1156,9 @@ enum ImageOps {
                 let b1 = oL1 * (1 - m1[i]) + fL1 * m1[i]
                 let b2 = oG2[i] * (1 - m2[i]) + fG2[i] * m2[i]
                 let lap = b0 + b1 + b2
-                // High contrast between blurred orig & face means hair/neck-shadow boundary -> use clean direct alpha!
                 let bgDiff = abs(oG2[i] - fG2[i])
-                let directW = min(max((bgDiff - 0.10) / 0.14, 0.0), 1.0)
-                let finalVal = lap * (1.0 - directW) + direct * directW
-                outROI[off + i] = min(max(finalVal, 0.0), 1.0)
+                let directW = min(max((bgDiff - 0.12) / 0.16, 0.0), 1.0)
+                outROI[off + i] = min(max(lap * (1.0 - directW) + direct * directW, 0.0), 1.0)
             }
         }
 

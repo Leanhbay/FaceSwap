@@ -760,46 +760,14 @@ final class FaceFusionMasker {
         let meanA = Self.boxBlurMask(aBuf, size: size, radius: radius)
         let meanB = Self.boxBlurMask(bBuf, size: size, radius: radius)
 
-        // v17.2 Hair-Strand Cutout + Edge-Aware Guided Snap:
-        // Estimate core cheek/nose skin luminance so dark hair strands over forehead/cheeks are cleanly preserved!
-        var skinSum: Float = 0, skinCnt: Float = 0
-        let sy0 = Int(Float(size) * 0.44), sy1 = Int(Float(size) * 0.70)
-        let sx0 = Int(Float(size) * 0.30), sx1 = Int(Float(size) * 0.70)
-        for y in stride(from: sy0, to: sy1, by: 2) {
-            let row = y * size
-            for x in stride(from: sx0, to: sx1, by: 2) {
-                let i = row + x
-                if mask[i] > 0.75 && guide[i] > 0.25 {
-                    skinSum += guide[i]; skinCnt += 1.0
-                }
-            }
-        }
-        let skinLuma: Float = skinCnt > 16.0 ? (skinSum / skinCnt) : 0.62
-        let hairLumaCut: Float = max(0.16, skinLuma - 0.24)
-        let invS = 1.0 / Float(size)
-
-        for y in 0..<size {
-            let yn = Float(y) * invS
-            let row = y * size
-            for x in 0..<size {
-                let i = row + x
-                var m = mask[i]
-                if m > 0.03 && m < 0.97 {
-                    let q = min(max(meanA[i] * guide[i] + meanB[i], 0.0), 1.0)
-                    m = m * 0.30 + q * 0.70
-                }
-                // v17.3: Crisp hair cutout on forehead (y < 0.30) AND widened side-cheek margins (x < 0.25 or x > 0.75)
-                let xn = Float(x) * invS
-                let inForeheadHair = (yn < 0.30)
-                let inSideHair = (xn < 0.25) || (xn > 0.75)
-                if (inForeheadHair || inSideHair) && m > 0.02 {
-                    let localCut = inSideHair ? max(0.18, skinLuma - 0.19) : hairLumaCut
-                    if guide[i] < localCut {
-                        let darkness = min(max((localCut - guide[i]) / 0.12, 0.0), 1.0)
-                        m *= (1.0 - darkness * 0.94)
-                    }
-                }
-                mask[i] = m
+        // v17.4 Tear-Free Edge-Aware Guided Filter:
+        // Snaps boundary cleanly to real hair/jawline edges WITHOUT hard luminance hole-punching
+        // (eliminates black triangular cheek tears when hair/shadow crosses the cheek!).
+        for i in 0..<plane {
+            let m = mask[i]
+            if m > 0.02 && m < 0.98 {
+                let q = min(max(meanA[i] * guide[i] + meanB[i], 0.0), 1.0)
+                mask[i] = m * 0.45 + q * 0.55
             }
         }
     }
