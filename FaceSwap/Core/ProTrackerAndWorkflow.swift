@@ -547,37 +547,90 @@ enum TwoPassBidirectionalSmoother {
                 }
             }
 
-            // Step 2: Zero-Phase Symmetric 5-Frame Bidirectional Smoothing ([0.10, 0.22, 0.36, 0.22, 0.10])
-            let kernel: [CGFloat] = [0.10, 0.22, 0.36, 0.22, 0.10]
-            var smoothed = track
+            // Step 2a (v12.3): Hampel Temporal Median Outlier Gate per Landmark!
+            // Eliminates single-frame landmark spikes caused by glasses rims, sunglasses, hair clips, masks, or mics.
+            var despiked = track
             for i in 0..<n {
                 guard var cur = track[i], cur.smoothPoints.count == 5 else { continue }
                 let sid = cur.sceneId
+                let faceScale = max(24.0, max(cur.face.box.width, cur.face.box.height))
+                var fixedPts = cur.smoothPoints
+                for p in 0..<5 {
+                    var xs: [CGFloat] = []
+                    var ys: [CGFloat] = []
+                    for off in -2...2 {
+                        let j = i + off
+                        guard j >= 0, j < n, let nb = track[j], nb.sceneId == sid, nb.smoothPoints.count == 5 else { continue }
+                        let dCenter = hypot(nb.face.center.x - cur.face.center.x, nb.face.center.y - cur.face.center.y)
+                        if off != 0 && dCenter > faceScale * CGFloat(abs(off)) * 0.55 { continue }
+                        xs.append(nb.smoothPoints[p].x)
+                        ys.append(nb.smoothPoints[p].y)
+                    }
+                    if xs.count >= 3 {
+                        xs.sort(); ys.sort()
+                        let medX = xs[xs.count / 2]
+                        let medY = ys[ys.count / 2]
+                        let dev = hypot(fixedPts[p].x - medX, fixedPts[p].y - medY)
+                        var devs = zip(xs, ys).map { hypot($0 - medX, $1 - medY) }
+                        devs.sort()
+                        let mad = devs[devs.count / 2]
+                        let spikeThresh = max(faceScale * 0.012, mad * 2.6)
+                        if dev > spikeThresh {
+                            // Pull occluded impulse spike strongly back to temporal median
+                            fixedPts[p] = CGPoint(x: medX * 0.82 + fixedPts[p].x * 0.18,
+                                                  y: medY * 0.82 + fixedPts[p].y * 0.18)
+                        }
+                    }
+                }
+                cur.smoothPoints = fixedPts
+                despiked[i] = cur
+            }
+
+            // Step 2b (v12.3): Zero-Phase Symmetric 7-Frame Bilateral Bidirectional Smoothing
+            // Strong static anti-jitter on accessory-occluded faces while keeping zero lag on fast head turns!
+            let kernel: [CGFloat] = [0.06, 0.12, 0.20, 0.24, 0.20, 0.12, 0.06]
+            var smoothed = despiked
+            for i in 0..<n {
+                guard var cur = despiked[i], cur.smoothPoints.count == 5 else { continue }
+                let sid = cur.sceneId
+                let faceScale = max(24.0, max(cur.face.box.width, cur.face.box.height))
                 var sumPts = [CGPoint](repeating: .zero, count: 5)
+                var wPts = [CGFloat](repeating: 0, count: 5)
                 var sumYaw: Double = 0
                 var sumPitch: Double = 0
                 var wTotal: CGFloat = 0
 
-                for (kIdx, offset) in (-2...2).enumerated() {
+                for (kIdx, offset) in (-3...3).enumerated() {
                     let j = i + offset
-                    guard j >= 0, j < n, let nb = track[j], nb.sceneId == sid, nb.smoothPoints.count == 5 else { continue }
-                    // Guard against sudden large jumps within same scene
+                    guard j >= 0, j < n, let nb = despiked[j], nb.sceneId == sid, nb.smoothPoints.count == 5 else { continue }
                     let dist = hypot(nb.face.center.x - cur.face.center.x, nb.face.center.y - cur.face.center.y)
-                    let maxJump = max(cur.face.box.width, cur.face.box.height) * CGFloat(max(1, abs(offset))) * 0.65
+                    let maxJump = faceScale * CGFloat(max(1, abs(offset))) * 0.60
                     if offset != 0 && dist > maxJump { continue }
-                    let w = kernel[kIdx]
+                    let baseW = kernel[kIdx]
                     for p in 0..<5 {
+                        let pDiff = hypot(nb.smoothPoints[p].x - cur.smoothPoints[p].x, nb.smoothPoints[p].y - cur.smoothPoints[p].y)
+                        // Bilateral range attenuation: preserves real fast turns, suppresses micro-jitter
+                        let sigma = max(3.5, faceScale * 0.035 * CGFloat(max(1, abs(offset))))
+                        let rangeW = exp(-0.5 * (pDiff * pDiff) / (sigma * sigma))
+                        let w = baseW * max(0.25, rangeW)
                         sumPts[p].x += nb.smoothPoints[p].x * w
                         sumPts[p].y += nb.smoothPoints[p].y * w
+                        wPts[p] += w
                     }
-                    sumYaw += nb.face.yawDeg * Double(w)
-                    sumPitch += nb.face.pitchDeg * Double(w)
-                    wTotal += w
+                    sumYaw += nb.face.yawDeg * Double(baseW)
+                    sumPitch += nb.face.pitchDeg * Double(baseW)
+                    wTotal += baseW
                 }
 
                 if wTotal > 0.01 {
                     let invW = 1.0 / wTotal
-                    cur.smoothPoints = sumPts.map { CGPoint(x: $0.x * invW, y: $0.y * invW) }
+                    var avgPts: [CGPoint] = []
+                    avgPts.reserveCapacity(5)
+                    for p in 0..<5 {
+                        let pw = wPts[p] > 1e-5 ? (1.0 / wPts[p]) : invW
+                        avgPts.append(CGPoint(x: sumPts[p].x * pw, y: sumPts[p].y * pw))
+                    }
+                    cur.smoothPoints = avgPts
                     let smYaw = sumYaw * Double(invW)
                     let smPitch = sumPitch * Double(invW)
                     cur.face = DetectedFace(
@@ -819,10 +872,13 @@ enum AutoSceneCalibrator {
 
         let gen = AVAssetImageGenerator(asset: asset)
         gen.appliesPreferredTrackTransform = true
-        gen.maximumSize = CGSize(width: 960, height: 960)
+        let tol = CMTime(seconds: min(0.85, max(0.25, dur * 0.04)), preferredTimescale: 600)
+        gen.requestedTimeToleranceBefore = tol
+        gen.requestedTimeToleranceAfter = tol
+        gen.maximumSize = CGSize(width: 640, height: 640)
 
         let detector = FaceDetector()
-        let samples = 8
+        let samples = 5
         var widths: [CGFloat] = []
         var sharpVals: [Float] = []
         var lumaVals: [Float] = []

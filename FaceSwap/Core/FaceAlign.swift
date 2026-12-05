@@ -99,46 +99,68 @@ enum FaceAlign {
         return Similarity(a: a, b: b, tx: tx, ty: ty)
     }
 
-    /// Rigid Upper-Face Weighted Umeyama 2D similarity:
-    /// Anchors heavily on rigid skull landmarks (eyes + nose bridge) and down-weights mouth corners
-    /// during wide smiles, talking, or tongue-out so eyes, forehead, and glasses NEVER shift or stretch!
+    /// v12.3 Huber-IRLS Robust Rigid Upper-Face Weighted Umeyama 2D similarity:
+    /// Runs 3-iteration Iteratively Reweighted Least Squares (Huber M-estimator) so a single occluded
+    /// landmark (glasses rim, sunglasses, mask, mic, hair strand, hand) CANNOT pull, rotate, or shake
+    /// the aligned face transform!
     static func weightedSimilarity(from src: [CGPoint], to dst: [CGPoint], mouthOpenRatio: Float = 0.0) -> Similarity? {
         guard src.count == dst.count, src.count == 5 else {
             return similarity(from: src, to: dst)
         }
         let open = Double(min(max(mouthOpenRatio, 0.0), 1.0))
         let mouthW = max(0.18, 0.55 - open * 0.35)
-        let weights: [Double] = [1.0, 1.0, 0.95, mouthW, mouthW]
+        let baseWeights: [Double] = [1.0, 1.0, 0.95, mouthW, mouthW]
+        var weights = baseWeights
 
-        var wSum = 0.0, sx = 0.0, sy = 0.0, dx = 0.0, dy = 0.0
-        for i in 0..<5 {
-            let w = weights[i]
-            wSum += w
-            sx += Double(src[i].x) * w; sy += Double(src[i].y) * w
-            dx += Double(dst[i].x) * w; dy += Double(dst[i].y) * w
-        }
-        sx /= wSum; sy /= wSum; dx /= wSum; dy /= wSum
+        // Huber residual threshold in destination template pixels (~2.4% of inter-ocular distance)
+        let dstEyeDist = max(12.0, hypot(Double(dst[1].x - dst[0].x), Double(dst[1].y - dst[0].y)))
+        let huberDelta = dstEyeDist * 0.024
 
-        var numA = 0.0, numB = 0.0, den = 0.0
-        for i in 0..<5 {
-            let w = weights[i]
-            let px = Double(src[i].x) - sx
-            let py = Double(src[i].y) - sy
-            let qx = Double(dst[i].x) - dx
-            let qy = Double(dst[i].y) - dy
-            numA += w * (px * qx + py * qy)
-            numB += w * (px * qy - py * qx)
-            den  += w * (px * px + py * py)
+        var bestSim: Similarity? = nil
+        for iter in 0..<3 {
+            var wSum = 0.0, sx = 0.0, sy = 0.0, dx = 0.0, dy = 0.0
+            for i in 0..<5 {
+                let w = weights[i]
+                wSum += w
+                sx += Double(src[i].x) * w; sy += Double(src[i].y) * w
+                dx += Double(dst[i].x) * w; dy += Double(dst[i].y) * w
+            }
+            guard wSum > 1e-6 else { break }
+            sx /= wSum; sy /= wSum; dx /= wSum; dy /= wSum
+
+            var numA = 0.0, numB = 0.0, den = 0.0
+            for i in 0..<5 {
+                let w = weights[i]
+                let px = Double(src[i].x) - sx
+                let py = Double(src[i].y) - sy
+                let qx = Double(dst[i].x) - dx
+                let qy = Double(dst[i].y) - dy
+                numA += w * (px * qx + py * qy)
+                numB += w * (px * qy - py * qx)
+                den  += w * (px * px + py * py)
+            }
+            guard den > 1e-9 else { break }
+            let a = numA / den
+            let b = numB / den
+            let tx = dx - (a * sx - b * sy)
+            let ty = dy - (b * sx + a * sy)
+            guard a.isFinite, b.isFinite, tx.isFinite, ty.isFinite else { break }
+            let s = (a * a + b * b).squareRoot()
+            guard s > 1e-4 && s < 1e4 else { break }
+            let sim = Similarity(a: a, b: b, tx: tx, ty: ty)
+            bestSim = sim
+
+            if iter < 2 {
+                // Reweight each landmark with Huber M-estimator to suppress accessory-occluded outliers
+                for i in 0..<5 {
+                    let (px, py) = sim.apply(Double(src[i].x), Double(src[i].y))
+                    let err = hypot(px - Double(dst[i].x), py - Double(dst[i].y))
+                    let hW = (err <= huberDelta) ? 1.0 : max(0.12, huberDelta / err)
+                    weights[i] = baseWeights[i] * hW
+                }
+            }
         }
-        guard den > 1e-9 else { return similarity(from: src, to: dst) }
-        let a = numA / den
-        let b = numB / den
-        let tx = dx - (a * sx - b * sy)
-        let ty = dy - (b * sx + a * sy)
-        guard a.isFinite, b.isFinite, tx.isFinite, ty.isFinite else { return similarity(from: src, to: dst) }
-        let s = (a * a + b * b).squareRoot()
-        guard s > 1e-4 && s < 1e4 else { return similarity(from: src, to: dst) }
-        return Similarity(a: a, b: b, tx: tx, ty: ty)
+        return bestSim ?? similarity(from: src, to: dst)
     }
 }
 

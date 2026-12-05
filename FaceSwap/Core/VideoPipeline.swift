@@ -800,15 +800,20 @@ final class VideoPipeline {
                                             CinemaVFXEngine.applyThinEyewearEdgeLock(orig: orig512, gen: face, mask: &mask, size: 512)
                                         }
                                         if options.temporalSmooth, let prevM = prevMaskCache[m.targetIndex], prevM.count == mask.count {
+                                            // v12.3 Velocity-Adaptive Hysteresis Mask Filter: stops glasses/hair/accessory edges from boiling/vibrating!
                                             let curVis = mask.reduce(Float(0), +) / Float(max(1, mask.count))
                                             let prevVis = prevM.reduce(Float(0), +) / Float(max(1, prevM.count))
+                                            let relSpeed = Float(hypot(m.vx, m.vy) / max(32.0, max(m.face.box.width, m.face.box.height)))
+                                            let baseAlpha: Float = min(0.68, max(0.28, 0.28 + relSpeed * 12.0))
                                             if (prevVis > 0.14 && curVis < prevVis * 0.65) || curVis < 0.16 {
-                                                for i in 0..<mask.count { mask[i] = 0.20 * mask[i] + 0.80 * prevM[i] }
+                                                for i in 0..<mask.count { mask[i] = 0.18 * mask[i] + 0.82 * prevM[i] }
                                             } else {
                                                 for i in 0..<mask.count {
                                                     let cur = mask[i]
-                                                    let ema = 0.65 * cur + 0.35 * prevM[i]
-                                                    mask[i] = cur < 0.25 ? min(cur, ema) : ema
+                                                    let prv = prevM[i]
+                                                    let diff = abs(cur - prv)
+                                                    let a: Float = (cur < 0.08 && prv > 0.55) ? 0.62 : (diff < 0.16 ? min(baseAlpha, 0.20) : baseAlpha)
+                                                    mask[i] = a * cur + (1.0 - a) * prv
                                                 }
                                             }
                                         }
@@ -1021,18 +1026,22 @@ final class VideoPipeline {
                                         }
                                         // v9.3: Temporal Mask EMA + Anti-Collapse Guard (prevents sudden mask dropout flashing!)
                                         if options.temporalSmooth, let prevM = prevMaskCache[m.targetIndex], prevM.count == activeMask.count {
+                                            // v12.3 Velocity-Adaptive Hysteresis Mask Filter: stops glasses/hair/accessory edges from boiling/vibrating!
                                             let curVis = activeMask.reduce(Float(0), +) / Float(max(1, activeMask.count))
                                             let prevVis = prevM.reduce(Float(0), +) / Float(max(1, prevM.count))
+                                            let relSpeed = Float(hypot(m.vx, m.vy) / max(32.0, max(m.face.box.width, m.face.box.height)))
+                                            let baseAlpha: Float = min(0.68, max(0.28, 0.28 + relSpeed * 12.0))
                                             if (prevVis > 0.14 && curVis < prevVis * 0.65) || curVis < 0.16 {
-                                                // Sudden single-frame mask collapse (e.g., BiSeNet/XSeg glitch): cushion with prevM
                                                 for i in 0..<activeMask.count {
-                                                    activeMask[i] = 0.20 * activeMask[i] + 0.80 * prevM[i]
+                                                    activeMask[i] = 0.18 * activeMask[i] + 0.82 * prevM[i]
                                                 }
                                             } else {
                                                 for i in 0..<activeMask.count {
                                                     let cur = activeMask[i]
-                                                    let ema = 0.65 * cur + 0.35 * prevM[i]
-                                                    activeMask[i] = cur < 0.25 ? min(cur, ema) : ema
+                                                    let prv = prevM[i]
+                                                    let diff = abs(cur - prv)
+                                                    let a: Float = (cur < 0.08 && prv > 0.55) ? 0.62 : (diff < 0.16 ? min(baseAlpha, 0.20) : baseAlpha)
+                                                    activeMask[i] = a * cur + (1.0 - a) * prv
                                                 }
                                             }
                                         }
