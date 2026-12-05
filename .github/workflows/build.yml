@@ -42,7 +42,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: FaceSwap/Resources/Models
-          key: coreml-facefusion-v13_0-${{ inputs.include_enhancer || 'true' }}-${{ hashFiles('tools/convert_models.py', 'tools/requirements.txt') }}
+          key: coreml-facefusion-v13_5-${{ inputs.include_enhancer || 'true' }}-${{ hashFiles('tools/convert_models.py', 'tools/requirements.txt') }}
 
       - name: Download ONNX & Convert ALL Models to Core ML (.mlpackage)
         run: |
