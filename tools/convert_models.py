@@ -547,7 +547,7 @@ def run_isolated_convert(onnx_path: Path, out_pkg: Path, size=None, fp32=False, 
     if expect_non_black:
         cmd += ["--single-nonblack"]
     try:
-        res = subprocess.run(cmd, timeout=900)
+        res = subprocess.run(cmd, timeout=600)
         return res.returncode == 0 and out_pkg.exists()
     except subprocess.TimeoutExpired:
         log(f"  [TIMEOUT] {out_pkg.name} vượt quá 15 phút -> bỏ qua an toàn")
@@ -690,7 +690,7 @@ def main():
     try_optional_model(SELFIE_MULTICLASS_URLS, work / "selfie_multiclass.onnx", out / "selfie_multiclass.mlpackage", size=256, min_bytes=5_000_000, out_root=out)
 
     # 3. XSeg-1 Occluder (DirectOnnxModule -> ~35 MB FP16 ANE)
-    try_optional_model(XSEG1_URLS, work / "xseg_1.onnx", out / "xseg_1.mlpackage", size=256, min_bytes=40_000_000, out_root=out)
+    try_optional_model(XSEG1_URLS, work / "xseg_1.onnx", out / "xseg_1.mlpackage", size=256, min_bytes=40_000_000, out_root=out, allow_fp32_fallback=False)
 
     # 4. BiSeNet ResNet-34/18 19-Class Face Parser (~45 MB FP16 ANE)
     try_optional_model(BISENET_URLS, work / "bisenet.onnx", out / "bisenet_18.mlpackage", size=512, min_bytes=30_000_000, out_root=out)
