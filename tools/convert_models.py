@@ -563,7 +563,7 @@ def run_isolated_convert(onnx_path: Path, out_pkg: Path, size=None, fp32=False, 
         return False
 
 
-def extract_emap(swapper_path: Path, out_bin: Path):
+def extract_emap(swapper_path: Path, out_bin: Path) -> bool:
     model = onnx.load(str(swapper_path))
     used = {name for node in model.graph.node for name in node.input}
     external = None
@@ -572,8 +572,13 @@ def extract_emap(swapper_path: Path, out_bin: Path):
         if len(dims) == 2 and dims[0] == 512 and dims[1] == 512 and init.name not in used:
             external = init
             break
-    arr = numpy_helper.to_array(external).astype("<f4") if external is not None else np.eye(512, dtype="<f4")
+    if external is None:
+        log(f"  [WARN] Không tìm thấy ma trận emap 512x512 trong {swapper_path.name}!")
+        return False
+    arr = numpy_helper.to_array(external).astype("<f4")
     arr.tofile(str(out_bin))
+    log(f"  [OK] Đã trích xuất emap.bin ({external.name}, norm={float(np.linalg.norm(arr)):.2f})")
+    return True
 
 
 def try_optional_model(urls, onnx_path: Path, out_pkg: Path, size, min_bytes: int,
@@ -685,12 +690,16 @@ def main():
                 break
         if reswap_onnx.exists():
             log("Trích xuất emap.bin (512x512) từ reswapper_256.onnx...")
-            extract_emap(reswap_onnx, emap_bin)
-            if run_isolated_convert(reswap_onnx, reswap_pkg, size=256, fp32=False, expect_non_black=True):
-                reswap_ok = True
+            if extract_emap(reswap_onnx, emap_bin):
+                if run_isolated_convert(reswap_onnx, reswap_pkg, size=256, fp32=False, expect_non_black=True):
+                    reswap_ok = True
+                else:
+                    log("ReSwapper 256 FP16 không đạt -> thử dự phòng sang HyperSwap 1A 256...")
+                    shutil.rmtree(reswap_pkg, ignore_errors=True)
+                    emap_bin.unlink(missing_ok=True)
             else:
-                log("ReSwapper 256 FP16 không đạt -> thử dự phòng sang HyperSwap 1A 256...")
-                shutil.rmtree(reswap_pkg, ignore_errors=True)
+                log("Thiếu emap hợp lệ trong reswapper_256.onnx -> dự phòng sang HyperSwap 1A 256...")
+                emap_bin.unlink(missing_ok=True)
             reswap_onnx.unlink(missing_ok=True)
 
     # 2b. Fallback: HyperSwap 1A 256px (used only if ReSwapper 256 fails)
