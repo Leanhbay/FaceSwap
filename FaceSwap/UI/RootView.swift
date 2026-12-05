@@ -772,7 +772,7 @@ struct RootView: View {
 
     private var tuningCard: some View {
         glassSection(title: "LiveFaceCam AI",
-                     badge: vm.hasHyperSwap ? "HyperSwap 256" : "InSwapper 128",
+                     badge: vm.activeSwapperName,
                      badgeColor: .cyan) {
             VStack(spacing: 11) {
                 // v10.9: AI Auto-Calibration Bar (automatically measures video face size, sharpness, lighting & eyewear!)
@@ -806,6 +806,17 @@ struct RootView: View {
                                 .stroke(Color.cyan.opacity(vm.autoAITuning ? 0.28 : 0.10), lineWidth: 1)
                         )
                 )
+
+                // v16.4: 3-Level Render Speed Selector (Siêu tốc 3.5× · Cân bằng 2× · Siêu nét 512)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Tốc độ ghép video").font(.caption2).foregroundStyle(.white.opacity(0.75))
+                    Picker("Tốc độ", selection: $vm.options.speedMode) {
+                        ForEach(RenderSpeedMode.allCases) { mode in
+                            Text(mode.shortTitle).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                }
 
                 // v16.3: Static 2x2 VStack/HStack (zero LazyVGrid inside ScrollView/glassCard!)
                 VStack(spacing: 6) {
