@@ -179,57 +179,64 @@ def freeze_dynamic_inputs(model_onnx, size_override=None):
     return specs, input_shapes
 
 
-def sanitize_onnx_for_torch(model_onnx, size_override=None):
-    """Prepare ONNX graph so onnx2torch + torch.jit.trace succeed across diverse FaceFusion/InsightFace opsets."""
-    model_onnx = cast_onnx_fp16_to_fp32(model_onnx)
-    specs, input_shapes = freeze_dynamic_inputs(model_onnx, size_override=size_override)
+def build_onnx_candidates(raw_onnx, size_override=None):
+    """Build ordered candidate graphs: raw FP32 first (proven on HyperSwap 256/BiSeNet/ArcFace),
+    then frozen+onnxsim (proven on SCRFD-10GF/SPAN/LivePortrait), then opset 17/13 conversions."""
+    import copy
+    raw_fp32 = cast_onnx_fp16_to_fp32(raw_onnx)
+    specs, input_shapes = freeze_dynamic_inputs(copy.deepcopy(raw_fp32), size_override=size_override)
 
-    # Run ONNX shape inference safely
-    try:
-        model_onnx = shape_inference.infer_shapes(model_onnx)
-    except Exception as e:
-        log(f"  [info] infer_shapes skipped: {e}")
+    candidates = [("raw-fp32", raw_fp32)]
 
-    # Run onnxsim with frozen concrete shapes (eliminates dynamic Reshape/Shape/ConstantOfShape chains!)
+    # Candidate 2: frozen static shapes + onnxsim (great for SCRFD dynamic shapes & small CNNs)
     try:
+        frozen = copy.deepcopy(raw_fp32)
+        freeze_dynamic_inputs(frozen, size_override=size_override)
+        try:
+            frozen = shape_inference.infer_shapes(frozen)
+        except Exception:
+            pass
         import onnxsim
         sim_model, ok_sim = onnxsim.simplify(
-            model_onnx,
+            frozen,
             overwrite_input_shapes=input_shapes,
             perform_optimization=True,
         )
         if ok_sim:
-            model_onnx = sim_model
-            log("  onnxsim simplified graph cleanly")
+            candidates.append(("onnxsim-frozen", sim_model))
     except Exception as e:
         log(f"  [info] onnxsim skipped: {e}")
 
-    return model_onnx, specs
-
-
-def onnx_to_torch_with_retry(model_onnx):
-    """Try onnx2torch directly; if opset/op mismatch occurs, retry after converting to opset 17 or 13."""
-    from onnx2torch import convert as onnx2torch
-
-    last_err = None
-    candidates = [("original", model_onnx)]
+    # Candidate 3 & 4: opset 17 and opset 13 conversions on raw_fp32
     for target_opset in (17, 13):
         try:
-            converted = version_converter.convert_version(model_onnx, target_opset)
+            converted = version_converter.convert_version(raw_fp32, target_opset)
             candidates.append((f"opset-{target_opset}", converted))
         except Exception:
             pass
 
+    return candidates, specs
+
+
+def trace_onnx_candidates(candidates, specs):
+    """Try onnx2torch + torch.jit.trace across all candidates until one traces cleanly."""
+    import torch
+    from onnx2torch import convert as onnx2torch
+
+    dummies = tuple(torch.randn(*s["shape"], dtype=torch.float32) for s in specs)
+    last_err = None
     for label, candidate in candidates:
         try:
             tm = onnx2torch(candidate)
-            if label != "original":
-                log(f"  onnx2torch succeeded via {label}")
-            return tm
+            tm.eval()
+            with torch.no_grad():
+                traced = torch.jit.trace(tm, dummies, strict=False)
+            log(f"  traced cleanly via {label}")
+            return traced
         except Exception as e:
             last_err = e
-            log(f"  onnx2torch ({label}) failed: {e}")
-    raise RuntimeError(f"onnx2torch failed on all opset variants: {last_err}")
+            log(f"  candidate ({label}) failed: {e}")
+    raise RuntimeError(f"all ONNX->Torch trace candidates failed: {last_err}")
 
 
 def verify_coreml_numerical(out_pkg: Path, specs, expect_non_black=False):
@@ -273,15 +280,10 @@ def convert_single(onnx_path: Path, out_pkg: Path, size_override=None, fp32=Fals
     prec_label = "FP32" if fp32 else "FP16"
     log(f"chuyển {onnx_path.name} ({onnx_path.stat().st_size/1e6:.1f} MB) -> {out_pkg.name} ({prec_label})")
     model_onnx = onnx.load(str(onnx_path))
-    model_onnx, specs = sanitize_onnx_for_torch(model_onnx, size_override=size_override)
-    torch_model = onnx_to_torch_with_retry(model_onnx)
-    torch_model.eval()
+    candidates, specs = build_onnx_candidates(model_onnx, size_override=size_override)
     del model_onnx
-
-    dummies = tuple(torch.randn(*s["shape"], dtype=torch.float32) for s in specs)
-    with torch.no_grad():
-        traced = torch.jit.trace(torch_model, dummies, strict=False)
-    del torch_model
+    traced = trace_onnx_candidates(candidates, specs)
+    del candidates
 
     ct_inputs = [ct.TensorType(name=s["name"], shape=s["shape"], dtype=np.float32) for s in specs]
     mlmodel = ct.convert(
@@ -311,8 +313,13 @@ def run_isolated_convert(onnx_path: Path, out_pkg: Path, size=None, fp32=False, 
         cmd += ["--single-fp32"]
     if expect_non_black:
         cmd += ["--single-nonblack"]
-    res = subprocess.run(cmd)
-    return res.returncode == 0 and out_pkg.exists()
+    try:
+        res = subprocess.run(cmd, timeout=900)
+        return res.returncode == 0 and out_pkg.exists()
+    except subprocess.TimeoutExpired:
+        log(f"  [TIMEOUT] {out_pkg.name} vượt quá 15 phút -> bỏ qua an toàn")
+        shutil.rmtree(out_pkg, ignore_errors=True)
+        return False
 
 
 def extract_emap(swapper_path: Path, out_bin: Path):
