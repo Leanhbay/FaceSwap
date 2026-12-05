@@ -224,7 +224,10 @@ final class SwapViewModel: ObservableObject {
 
     init() {
         reloadVault()
-        BackgroundRenderManager.shared.requestNotificationPermission()
+        // v15.4: Defer notification prompt until after UIWindow is live (prevents early launch crash on sideloaded IPAs)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+            BackgroundRenderManager.shared.requestNotificationPermission()
+        }
     }
 
     func reloadVault() {
