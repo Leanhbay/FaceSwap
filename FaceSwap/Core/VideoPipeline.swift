@@ -449,6 +449,26 @@ final class VideoPipeline {
         )
     }
 
+    private static func sampleFrameLuma(ptr: UnsafePointer<UInt8>, outW: Int, outH: Int, bpr: Int) -> [Float] {
+        var curLuma = [Float]()
+        curLuma.reserveCapacity(256)
+        let stepX = max(1, outW / 16)
+        let stepY = max(1, outH / 16)
+        let inv255: Float = 1.0 / 255.0
+        for sy in 0..<16 {
+            let py = min(outH - 1, sy * stepY)
+            let row = py * bpr
+            for sx in 0..<16 {
+                let px = min(outW - 1, sx * stepX) * 4
+                let bVal: Float = Float(ptr[row + px]) * 0.114
+                let gVal: Float = Float(ptr[row + px + 1]) * 0.587
+                let rVal: Float = Float(ptr[row + px + 2]) * 0.299
+                curLuma.append((bVal + gVal + rVal) * inv255)
+            }
+        }
+        return curLuma
+    }
+
     private let cancelLock = NSLock()
     private var _isCancelled = false
     var isCancelled: Bool {
@@ -654,12 +674,13 @@ final class VideoPipeline {
             let thermal = ProcessInfo.processInfo.thermalState
             if thermal == .critical { try await Task.sleep(nanoseconds: 25_000_000) }
 
-            let dstBuffer = autoreleasepool { () -> CVPixelBuffer? in
+            var dstBuffer: CVPixelBuffer? = nil
+            autoreleasepool {
                 guard let srcBuffer = CMSampleBufferGetImageBuffer(sample),
-                      let pool = adaptor.pixelBufferPool else { return nil }
+                      let pool = adaptor.pixelBufferPool else { return }
                 var dstOut: CVPixelBuffer?
                 guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &dstOut) == kCVReturnSuccess,
-                      let dst = dstOut else { return nil }
+                      let dst = dstOut else { return }
 
                 let ci = CIImage(cvPixelBuffer: srcBuffer).oriented(exif)
                 let extent = ci.extent
@@ -682,20 +703,8 @@ final class VideoPipeline {
                         let bpr = CVPixelBufferGetBytesPerRow(dst)
                         let ptr = base.bindMemory(to: UInt8.self, capacity: bpr * outH)
 
-                        // v9.4: Scene-Cut Auto-Reset (16x16 luma MAD > 0.22 resets tracker + lighting + all temporal caches)
-                        var curLuma = [Float]()
-                        curLuma.reserveCapacity(256)
-                        let stepX = max(1, outW / 16)
-                        let stepY = max(1, outH / 16)
-                        for sy in 0..<16 {
-                            let py = min(outH - 1, sy * stepY)
-                            let row = py * bpr
-                            for sx in 0..<16 {
-                                let px = min(outW - 1, sx * stepX) * 4
-                                let l = (0.114 * Float(ptr[row + px]) + 0.587 * Float(ptr[row + px + 1]) + 0.299 * Float(ptr[row + px + 2])) / 255.0
-                                curLuma.append(l)
-                            }
-                        }
+                        // v9.4: Scene-Cut Auto-Reset (16x16 luma MAD > 0.48 resets tracker + lighting + all temporal caches)
+                        let curLuma = Self.sampleFrameLuma(ptr: UnsafePointer(ptr), outW: outW, outH: outH, bpr: bpr)
                         if prevFrameLumaSample.count == curLuma.count {
                             var mad: Float = 0
                             for i in 0..<curLuma.count { mad += abs(curLuma[i] - prevFrameLumaSample[i]) }
@@ -871,7 +880,10 @@ final class VideoPipeline {
                                                     let diff = abs(cur - prv)
                                                     var isMovingObstacle = false
                                                     if hasMotionRef512, let po = prevOrig512, diff > 0.12 {
-                                                        let pixDelta = (abs(orig512[i] - po[i]) + abs(orig512[mPlane512 + i] - po[mPlane512 + i]) + abs(orig512[2 * mPlane512 + i] - po[2 * mPlane512 + i])) * 0.3333
+                                                        let dr512: Float = abs(orig512[i] - po[i])
+                                                        let dg512: Float = abs(orig512[mPlane512 + i] - po[mPlane512 + i])
+                                                        let db512: Float = abs(orig512[2 * mPlane512 + i] - po[2 * mPlane512 + i])
+                                                        let pixDelta: Float = (dr512 + dg512 + db512) * 0.3333
                                                         if pixDelta > 0.11 { isMovingObstacle = true }
                                                     }
                                                     let a: Float = isMovingObstacle ? 0.88 : ((cur < 0.08 && prv > 0.55) ? 0.65 : (diff < 0.16 ? min(baseAlpha, 0.18) : baseAlpha))
@@ -1143,7 +1155,10 @@ final class VideoPipeline {
                                                     let diff = abs(cur - prv)
                                                     var isMovingObstacle = false
                                                     if hasMotionRef, let po = prevOrig, diff > 0.12 {
-                                                        let pixDelta = (abs(activeOrig[i] - po[i]) + abs(activeOrig[mPlane + i] - po[mPlane + i]) + abs(activeOrig[2 * mPlane + i] - po[2 * mPlane + i])) * 0.3333
+                                                        let dr256: Float = abs(activeOrig[i] - po[i])
+                                                        let dg256: Float = abs(activeOrig[mPlane + i] - po[mPlane + i])
+                                                        let db256: Float = abs(activeOrig[2 * mPlane + i] - po[2 * mPlane + i])
+                                                        let pixDelta: Float = (dr256 + dg256 + db256) * 0.3333
                                                         if pixDelta > 0.11 { isMovingObstacle = true }
                                                     }
                                                     let a: Float = isMovingObstacle ? 0.88 : ((cur < 0.08 && prv > 0.55) ? 0.65 : (diff < 0.16 ? min(baseAlpha, 0.18) : baseAlpha))
@@ -1278,7 +1293,7 @@ final class VideoPipeline {
                     }
                     CVPixelBufferUnlockBaseAddress(dst, [])
                 }
-                return dst
+                dstBuffer = dst
             }
 
             guard let dst = dstBuffer else { throw PipelineError.writerFailed("pool exhausted") }
@@ -1395,8 +1410,9 @@ final class VideoPipeline {
             }
             guard let sample = out1.copyNextSampleBuffer() else { break }
 
-            let frameMatches: [PreScannedTargetMatch] = autoreleasepool {
-                guard let srcBuf = CMSampleBufferGetImageBuffer(sample) else { return [] }
+            var frameMatches: [PreScannedTargetMatch] = []
+            autoreleasepool {
+                guard let srcBuf = CMSampleBufferGetImageBuffer(sample) else { return }
                 let ci = CIImage(cvPixelBuffer: srcBuf).oriented(exif)
                 let extent = ci.extent
                 let shifted = ci.transformed(by: CGAffineTransform(translationX: -extent.origin.x, y: -extent.origin.y))
@@ -1409,23 +1425,10 @@ final class VideoPipeline {
 
                 CVPixelBufferLockBaseAddress(workBuf, .readOnly)
                 defer { CVPixelBufferUnlockBaseAddress(workBuf, .readOnly) }
-                guard let base = CVPixelBufferGetBaseAddress(workBuf) else { return [] }
+                guard let base = CVPixelBufferGetBaseAddress(workBuf) else { return }
                 let bpr = CVPixelBufferGetBytesPerRow(workBuf)
                 let ptr = base.bindMemory(to: UInt8.self, capacity: bpr * outH)
-
-                var curLuma = [Float]()
-                curLuma.reserveCapacity(256)
-                let stepX = max(1, outW / 16)
-                let stepY = max(1, outH / 16)
-                for sy in 0..<16 {
-                    let py = min(outH - 1, sy * stepY)
-                    let row = py * bpr
-                    for sx in 0..<16 {
-                        let px = min(outW - 1, sx * stepX) * 4
-                        let l = (0.114 * Float(ptr[row + px]) + 0.587 * Float(ptr[row + px + 1]) + 0.299 * Float(ptr[row + px + 2])) / 255.0
-                        curLuma.append(l)
-                    }
-                }
+                let curLuma = Self.sampleFrameLuma(ptr: UnsafePointer(ptr), outW: outW, outH: outH, bpr: bpr)
                 if prevLuma.count == curLuma.count {
                     var mad: Float = 0
                     for i in 0..<curLuma.count { mad += abs(curLuma[i] - prevLuma[i]) }
@@ -1445,14 +1448,13 @@ final class VideoPipeline {
                     recognizer: recognizer,
                     camDx: p1Cam.dx, camDy: p1Cam.dy
                 )
-                return updated.map { m in
-                    let isReal = m.isRealDetection
-                    return PreScannedTargetMatch(
+                frameMatches = updated.map { m in
+                    PreScannedTargetMatch(
                         targetIndex: m.targetIndex,
                         face: m.face,
                         smoothPoints: m.smoothPoints,
                         coastFade: m.coastFade,
-                        isRealDetection: isReal,
+                        isRealDetection: m.isRealDetection,
                         sceneId: sceneId,
                         vx: 0, vy: 0
                     )
