@@ -1060,7 +1060,9 @@ final class VideoPipeline {
                                         }
 
                                         let preVis = mask.reduce(Float(0), +) / Float(max(1, mask.count))
-                                        let effectiveGpenWeight: Float = preVis < 0.18 ? 0.0 : options.enhancerBlend
+                                        let faceMaxDim = max(m.face.box.width, m.face.box.height)
+                                        let allow512Enhancer = (enhancer?.inputSize ?? 256) <= 256 || faceMaxDim >= 260.0
+                                        let effectiveGpenWeight: Float = (preVis < 0.18 || !allow512Enhancer) ? 0.0 : options.enhancerBlend
                                         var activeOrig = orig256
                                         var activeMask = mask
                                         var activeToFace = to256
@@ -1220,7 +1222,7 @@ final class VideoPipeline {
                                         }
                                         prevMaskCache[m.targetIndex] = activeMask
                                         // [02] Lens Defocus / Depth-of-Field Sharpness Match
-                                        if options.defocusMatch {
+                                        if options.defocusMatch && m.face.box.width >= 100.0 {
                                             CinemaVFXEngine.applyDefocusMatch(orig: activeOrig, gen: &face, mask: activeMask, size: outSize)
                                         }
                                         // v9.4: Sliding-Window Temporal Lighting & Local-Contrast Lock
@@ -1456,6 +1458,14 @@ final class VideoPipeline {
                 throw PipelineError.cancelled
             }
             guard let sample = out1.copyNextSampleBuffer() else { break }
+
+            // v15.3 Turbo Zero-Loss: skip odd frames in Pass 1 when actively locked on face;
+            // TwoPassBidirectionalSmoother interpolates the 1-frame gap with zero-phase accuracy (2x faster Pass 1!).
+            if idx > 1 && (idx & 1) == 1 && !rawFrames.isEmpty && !rawFrames[rawFrames.count - 1].isEmpty {
+                rawFrames.append([])
+                idx += 1
+                continue
+            }
 
             var frameMatches: [PreScannedTargetMatch] = []
             autoreleasepool {
