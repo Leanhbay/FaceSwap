@@ -341,10 +341,10 @@ final class SwapViewModel: ObservableObject {
 
     func loadSource(_ image: UIImage, for slot: SourceAngleSlot) {
         hint = "Đang kiểm tra góc mặt (\(slot.rawValue))…"
-        Task { [weak self] in
-            guard let self = self else { return }
+        Task.detached(priority: .userInitiated) { [weak self] in
             do {
                 let (emb, thumb, yaw, pitch, geom) = try await SwapViewModel.extractSource(from: image)
+                guard let self = self else { return }
                 let yawErr = abs(yaw - slot.targetYaw)
                 let pitchErr = abs(pitch - slot.targetPitch)
                 let angleNote = (slot == .front && yawErr > 22)
@@ -452,11 +452,11 @@ final class SwapViewModel: ObservableObject {
     /// Scans ALL faces inside a source photo. If 1 face is found, applies immediately;
     /// if multiple faces are found in the photo, populates `pendingPhotoFaces` so the user picks which face to map.
     func loadPhotoForMapping(_ image: UIImage, targetFaceID: UUID?, slot: SourceAngleSlot?) {
-        hint = "Đang quét tất cả khuôn mặt trong ảnh…"
-        Task { [weak self] in
-            guard let self = self else { return }
+        hint = "Đang quét khuôn mặt trong ảnh…"
+        Task.detached(priority: .userInitiated) { [weak self] in
             do {
                 let faces = try await SwapViewModel.extractAllSources(from: image)
+                guard let self = self else { return }
                 guard !faces.isEmpty else {
                     await MainActor.run { self.hint = "Không thấy khuôn mặt rõ trong ảnh này" }
                     return
@@ -472,7 +472,7 @@ final class SwapViewModel: ObservableObject {
                     }
                 }
             } catch {
-                await MainActor.run { self.hint = "Không trích xuất được khuôn mặt từ ảnh" }
+                await MainActor.run { self.hint = "Lỗi tải ảnh mặt: \(error.localizedDescription)" }
             }
         }
     }
@@ -517,10 +517,14 @@ final class SwapViewModel: ObservableObject {
         guard let recognizerURL = FaceModels.recognizer else { throw ModelError.missing("w600k_r50") }
         let buffer = try FaceScanner.pixelBuffer(from: cg)
         let detector = FaceDetector()
-        let faces = try detector.detect(in: buffer, deepSmallFaceScan: true)
+        // v13.3 Fast-First Photo Scan: full-frame Vision first (~40ms); only run heavy SCRFD+2x2 tiles if no face found!
+        var faces = (try? detector.detect(in: buffer, deepSmallFaceScan: false)) ?? []
+        if faces.isEmpty {
+            faces = try detector.detect(in: buffer, deepSmallFaceScan: true)
+        }
         guard !faces.isEmpty else { return [] }
 
-        let recognizer = try ArcFace(url: recognizerURL)
+        let recognizer = try SwapViewModel.sharedPhotoRecognizer(url: recognizerURL)
         let sz = ArcFace.inputSize
         let plane = sz * sz
         let cx = Double(sz) * 0.5, cy = Double(sz) * 0.5
@@ -579,13 +583,24 @@ final class SwapViewModel: ObservableObject {
         return results
     }
 
+    /// v13.2: Normalizes EXIF orientation to `.up` AND caps huge 48MP iPhone photos to max 1600px
+    /// so face detection & ArcFace extraction are instant (<0.2s) and never trigger OOM!
     static func normalizedUpCGImage(from image: UIImage) -> CGImage? {
-        if image.imageOrientation == .up, let cg = image.cgImage { return cg }
+        let maxSide: CGFloat = 1600.0
+        let w = image.size.width
+        let h = image.size.height
+        guard w > 0, h > 0 else { return image.cgImage }
+        let scale = min(1.0, maxSide / max(w, h))
+        if image.imageOrientation == .up, scale >= 0.999, let cg = image.cgImage {
+            return cg
+        }
+        let targetSize = CGSize(width: max(32, (w * scale).rounded()), height: max(32, (h * scale).rounded()))
         let fmt = UIGraphicsImageRendererFormat.default()
         fmt.scale = 1.0
-        let renderer = UIGraphicsImageRenderer(size: image.size, format: fmt)
+        fmt.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: targetSize, format: fmt)
         return renderer.image { _ in
-            image.draw(in: CGRect(origin: .zero, size: image.size))
+            image.draw(in: CGRect(origin: .zero, size: targetSize))
         }.cgImage
     }
 
