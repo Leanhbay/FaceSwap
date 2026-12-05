@@ -367,6 +367,7 @@ final class SwapViewModel: ObservableObject {
                 }
             } catch {
                 await MainActor.run {
+                    guard let self else { return }
                     self.slots[slot] = SourceSlotState(
                         thumb: nil,
                         embedding: nil,
@@ -472,7 +473,7 @@ final class SwapViewModel: ObservableObject {
                     }
                 }
             } catch {
-                await MainActor.run { self.hint = "Lỗi tải ảnh mặt: \(error.localizedDescription)" }
+                await MainActor.run { self?.hint = "Lỗi tải ảnh mặt: \(error.localizedDescription)" }
             }
         }
     }
