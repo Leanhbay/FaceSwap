@@ -1204,4 +1204,77 @@ extension CinemaVFXEngine {
             }
         }
     }
+
+    /// v16.6 Ultra-Detail Pure-Source Micro-Contrast & Feature Clarity:
+    /// Enhances iris catchlights, eyelashes, brow hairs, lip micro-texture, and natural skin pores
+    /// strictly from the SWAPPED SOURCE FACE (`gen`) with halo-clamped local contrast — ZERO target-person pixel ghosting!
+    static func applyPureSourceMicroDetail(gen: inout [Float], mask: [Float], size: Int, strength: Float = 0.42) {
+        let plane = size * size
+        guard gen.count >= plane * 3, mask.count == plane, strength > 0.01 else { return }
+
+        // Compute luma channel of swapped face
+        var luma = [Float](repeating: 0, count: plane)
+        for i in 0..<plane {
+            luma[i] = 0.299 * gen[i] + 0.587 * gen[plane + i] + 0.114 * gen[2 * plane + i]
+        }
+
+        // Fast 3x3 fine blur (radius 1) for micro-pores & lash/lip edges
+        var blurFine = [Float](repeating: 0, count: plane)
+        for y in 0..<size {
+            let ym = max(0, y - 1) * size
+            let y0 = y * size
+            let yp = min(size - 1, y + 1) * size
+            for x in 0..<size {
+                let xm = max(0, x - 1)
+                let xp = min(size - 1, x + 1)
+                let s = luma[ym + xm] + luma[ym + x] + luma[ym + xp]
+                      + luma[y0 + xm] + luma[y0 + x] + luma[y0 + xp]
+                      + luma[yp + xm] + luma[yp + x] + luma[yp + xp]
+                blurFine[y0 + x] = s * (1.0 / 9.0)
+            }
+        }
+
+        // Second pass over blurFine approximates radius-2 medium local contrast (eye/brow/lip definition)
+        var blurMed = [Float](repeating: 0, count: plane)
+        for y in 0..<size {
+            let ym = max(0, y - 1) * size
+            let y0 = y * size
+            let yp = min(size - 1, y + 1) * size
+            for x in 0..<size {
+                let xm = max(0, x - 1)
+                let xp = min(size - 1, x + 1)
+                let s = blurFine[ym + xm] + blurFine[ym + x] + blurFine[ym + xp]
+                      + blurFine[y0 + xm] + blurFine[y0 + x] + blurFine[y0 + xp]
+                      + blurFine[yp + xm] + blurFine[yp + x] + blurFine[yp + xp]
+                blurMed[y0 + x] = s * (1.0 / 9.0)
+            }
+        }
+
+        let invS = 1.0 / Float(size)
+        for y in 0..<size {
+            let yn = Float(y) * invS
+            let isEyeBrowBand = (yn >= 0.26 && yn <= 0.48)
+            let isLipBand = (yn >= 0.62 && yn <= 0.80)
+            let row = y * size
+            for x in 0..<size {
+                let i = row + x
+                let m = mask[i]
+                if m <= 0.08 { continue }
+                let xn = Float(x) * invS
+                let inCenter = (xn >= 0.18 && xn <= 0.82)
+                // Boost extra clarity on eyes/brows & lips while keeping cheeks smooth & natural
+                let regionBoost: Float = (inCenter && isEyeBrowBand) ? 1.38 : ((inCenter && isLipBand) ? 1.22 : 0.85)
+                let fineDetail = luma[i] - blurFine[i]
+                let medDetail = blurFine[i] - blurMed[i]
+                // Coring threshold suppresses sensor noise (< 0.004) while sharpening real eyelashes/pores/lips
+                let fineCored: Float = abs(fineDetail) > 0.004 ? fineDetail : 0.0
+                let rawDelta = (fineCored * 0.72 + medDetail * 0.36) * strength * regionBoost * m
+                // Strict halo clamp (+-0.085) prevents any ringing around eyelashes or specular catchlights
+                let delta = min(max(rawDelta, -0.085), 0.085)
+                gen[i]             = min(max(gen[i]             + delta, 0.0), 1.0)
+                gen[plane + i]     = min(max(gen[plane + i]     + delta, 0.0), 1.0)
+                gen[2 * plane + i] = min(max(gen[2 * plane + i] + delta, 0.0), 1.0)
+            }
+        }
+    }
 }

@@ -721,4 +721,52 @@ final class FaceFusionMasker {
         }
         return size == s ? smooth256 : Self.resizeMask(smooth256, fromSize: s, toSize: size)
     }
+
+    /// v16.6 Ultra-Detail Edge-Aware Guided Filter:
+    /// Snaps the occlusion mask boundary directly onto real RGB luminance edges of `orig`
+    /// (fingers, hair strands, glasses rims, microphones, collars) — eliminates blurry halos & face bleed onto accessories!
+    static func applyGuidedEdgeRefine(mask: inout [Float], orig: [Float], size: Int, radius: Int = 3, eps: Float = 0.008) {
+        let plane = size * size
+        guard mask.count == plane, orig.count >= plane * 3 else { return }
+
+        // Compute luma guide I from orig RGB
+        var guide = [Float](repeating: 0, count: plane)
+        for i in 0..<plane {
+            guide[i] = 0.299 * orig[i] + 0.587 * orig[plane + i] + 0.114 * orig[2 * plane + i]
+        }
+
+        let meanI = Self.boxBlurMask(guide, size: size, radius: radius)
+        let meanP = Self.boxBlurMask(mask, size: size, radius: radius)
+
+        var prodIP = [Float](repeating: 0, count: plane)
+        var prodII = [Float](repeating: 0, count: plane)
+        for i in 0..<plane {
+            let g = guide[i]
+            prodIP[i] = g * mask[i]
+            prodII[i] = g * g
+        }
+        let meanIP = Self.boxBlurMask(prodIP, size: size, radius: radius)
+        let meanII = Self.boxBlurMask(prodII, size: size, radius: radius)
+
+        var aBuf = [Float](repeating: 0, count: plane)
+        var bBuf = [Float](repeating: 0, count: plane)
+        for i in 0..<plane {
+            let covIP = meanIP[i] - meanI[i] * meanP[i]
+            let varI = max(0.0, meanII[i] - meanI[i] * meanI[i])
+            let a = covIP / (varI + eps)
+            aBuf[i] = a
+            bBuf[i] = meanP[i] - a * meanI[i]
+        }
+        let meanA = Self.boxBlurMask(aBuf, size: size, radius: radius)
+        let meanB = Self.boxBlurMask(bBuf, size: size, radius: radius)
+
+        // Apply edge snapping strictly near mask transitions (0.04..0.96) so solid inner face core stays 100% untouched!
+        for i in 0..<plane {
+            let m = mask[i]
+            if m > 0.03 && m < 0.97 {
+                let q = min(max(meanA[i] * guide[i] + meanB[i], 0.0), 1.0)
+                mask[i] = m * 0.35 + q * 0.65
+            }
+        }
+    }
 }

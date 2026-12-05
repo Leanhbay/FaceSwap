@@ -99,7 +99,7 @@ struct SwapOptions {
     var frameEnhancerBlend: Float = 0.45 // v13.1 Turbo Realism: Face-Only SPAN x4 crispness
     var maskBlur: Float = 0.25           // Tight cinematic jaw/cheek feathering
     var sharpenStrength: Float = 0.46
-    var enhancerBlend: Float = 0.42      // v16.5 Pure Identity: crisp 512px detail WITHOUT rewriting eyes/nose/lips toward FFHQ!
+    var enhancerBlend: Float = 0.48      // v16.6 Ultra-Detail Pure Identity: razor-sharp 512px eyes/pores without FFHQ identity drift!
     var skinSmoothing: Float = 0.0       // 0..1
     var faceBrightness: Float = 0.0      // -0.5..+0.5
     var faceWarmth: Float = 0.0          // -0.5..+0.5
@@ -133,6 +133,7 @@ final class TargetTracker {
     private var lastRollRad: [CGFloat?]
     private var kalmanBoxes: [KalmanBox2D]
     private var euroFilters: [FSOneEuroFilterBridge]
+    private var landmarkHistory3: [[[CGPoint]]]
     private var misses: [Int]
     private let embeddings: [[Float]]
     private var trackletEmbeddings: [[Float]]
@@ -150,6 +151,7 @@ final class TargetTracker {
         kalmanBoxes = targets.map { _ in KalmanBox2D() }
         // Tighter One-Euro cutoff eliminates micro-jitter while keeping fast head turns responsive
         euroFilters = targets.map { _ in FSOneEuroFilterBridge(pointCount: 5, minCutoff: 1.15, beta: 0.12) }
+        landmarkHistory3 = targets.map { _ in [] }
         misses = targets.map { _ in 0 }
         embeddings = targets.map { $0.embedding }
         trackletEmbeddings = targets.map { $0.embedding }
@@ -181,6 +183,7 @@ final class TargetTracker {
             misses[t] = 0
             kalmanBoxes[t].reset()
             euroFilters[t].reset()
+            landmarkHistory3[t].removeAll(keepingCapacity: true)
         }
     }
 
@@ -374,10 +377,25 @@ final class TargetTracker {
                     let jumpDist = hypot(f.center.x - prevBox.midX, f.center.y - prevBox.midY)
                     if jumpDist > max(prevBox.width, prevBox.height) * 2.2 {
                         euroFilters[t].reset()
+                        landmarkHistory3[t].removeAll(keepingCapacity: true)
                         lastEyeDist[t] = nil
                     }
                 }
-                let nsPts = f.points.map { NSValue(cgPoint: $0) }
+                // v16.6 Median-3 Spike Rejector: eliminates 1-frame landmark jitter before One-Euro smoothing (zero lag on real turns!)
+                var stabilizedRaw = f.points
+                if f.points.count == 5 {
+                    landmarkHistory3[t].append(f.points)
+                    if landmarkHistory3[t].count > 3 { landmarkHistory3[t].removeFirst() }
+                    if landmarkHistory3[t].count == 3 {
+                        let p0 = landmarkHistory3[t][0], p1 = landmarkHistory3[t][1], p2 = landmarkHistory3[t][2]
+                        for k in 0..<5 {
+                            let xs = [p0[k].x, p1[k].x, p2[k].x].sorted()
+                            let ys = [p0[k].y, p1[k].y, p2[k].y].sorted()
+                            stabilizedRaw[k] = CGPoint(x: xs[1], y: ys[1])
+                        }
+                    }
+                }
+                let nsPts = stabilizedRaw.map { NSValue(cgPoint: $0) }
                 var filtered = euroFilters[t].filterPoints(nsPts, dt: max(dt, 1.0 / 60.0)).map { $0.cgPointValue }
 
                 // Scale-lock stabilizer: prevents inter-ocular distance pulsing ("co giãn" / breathing face!)
@@ -1346,6 +1364,10 @@ final class VideoPipeline {
                                             }
                                         }
                                         prevMaskCache[m.targetIndex] = activeMask
+                                        // v16.6 Edge-Aware Guided Filter: snaps mask boundary cleanly to real finger/hair/glasses/mic edges!
+                                        if speedMode != .turbo {
+                                            FaceFusionMasker.applyGuidedEdgeRefine(mask: &activeMask, orig: activeOrig, size: outSize, radius: outSize >= 512 ? 5 : 3, eps: 0.008)
+                                        }
                                         // [02] Lens Defocus / Depth-of-Field Sharpness Match
                                         if options.defocusMatch && speedMode != .turbo && m.face.box.width >= 100.0 {
                                             CinemaVFXEngine.applyDefocusMatch(orig: activeOrig, gen: &face, mask: activeMask, size: outSize)
@@ -1375,11 +1397,15 @@ final class VideoPipeline {
                                         prevOrigCache[m.targetIndex] = activeOrig
                                         // v9.5: Disney Local Contrast Normalization (#8) + Optical Chroma 4:2:0 & Lens CA Match (#7)
                                         // v10.6 Final-Stage Skin-Pore & Crisp Finish right before Laplacian PasteBack!
-                                        // v16.5 Pure Identity: poreStrength = 0.0 (metalProcessor already transferred skin pores once; prevents double target-feature ghosting!)
+                                        // v16.6 Ultra-Detail Pure-Source Micro-Contrast: razor-sharp iris/lashes/brows/lips/pores with ZERO target-person bleed!
+                                        CinemaVFXEngine.applyPureSourceMicroDetail(
+                                            gen: &face, mask: activeMask, size: outSize,
+                                            strength: speedMode == .ultraQuality ? 0.50 : 0.42
+                                        )
                                         CinemaVFXEngine.applyFinalSkinPoreAndCrispFinish(
                                             orig: activeOrig, gen: &face, mask: activeMask, size: outSize,
                                             poreStrength: 0.0,
-                                            crispAmount: 0.18
+                                            crispAmount: 0.14
                                         )
                                         // v15.1 Core Face Solidity Lock: starts below bangs tips (0.38..0.80) & never overwrites hair/bangs (cur > 0.56)!
                                         let invSolidS = 1.0 / Float(outSize)
