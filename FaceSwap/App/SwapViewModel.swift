@@ -240,6 +240,7 @@ final class SwapViewModel: ObservableObject {
     var hasExpressionRestorer: Bool { FaceModels.hasExpressionRestorer }
     var hasFrameEnhancer: Bool { FaceModels.hasFrameEnhancer }
     var hasHyperSwap: Bool { FaceModels.hasHyperSwap }
+    var activeSwapperName: String { FaceModels.hasReSwapper ? "ReSwapper 256" : (FaceModels.hyperSwapper != nil ? "HyperSwap 1A" : "InSwapper 128") }
     var hasXSeg: Bool { FaceModels.occluder != nil }
     var hasBiSeNet: Bool { FaceModels.faceParser != nil }
     var missingModels: [String] { FaceModels.missingList }
