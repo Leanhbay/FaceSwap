@@ -42,7 +42,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: FaceSwap/Resources/Models
-          key: coreml-facefusion-v16_9-fullmodels-arm64-${{ inputs.include_enhancer || 'true' }}-${{ hashFiles('tools/convert_models.py', 'tools/requirements.txt') }}
+          key: coreml-facefusion-v17_4-complete-arm64-${{ inputs.include_enhancer || 'true' }}-${{ hashFiles('tools/convert_models.py', 'tools/requirements.txt') }}
 
       - name: Download ONNX & Convert ALL Models to Core ML (.mlpackage)
         run: |
@@ -54,6 +54,8 @@ jobs:
           fi
           if [ -f FaceSwap/Resources/Models/w600k_r50.mlpackage/Manifest.json ] && \
              [ -f FaceSwap/Resources/Models/scrfd_10g.mlpackage/Manifest.json ] && \
+             [ -f FaceSwap/Resources/Models/xseg_1.mlpackage/Manifest.json ] && \
+             ( [ -f FaceSwap/Resources/Models/restoreformer_pp.mlpackage/Manifest.json ] || [ -f FaceSwap/Resources/Models/gpen_256.mlpackage/Manifest.json ] ) && \
              ( [ -f FaceSwap/Resources/Models/reswapper_256.mlpackage/Manifest.json ] || [ -f FaceSwap/Resources/Models/hyperswap_256.mlpackage/Manifest.json ] || [ -f FaceSwap/Resources/Models/inswapper.mlpackage/Manifest.json ] ); then
             echo "== Full Core ML v12.0 model bundle loaded from cache =="
           else
