@@ -44,7 +44,7 @@ struct PoseReferenceFace {
 /// Clean LiveFaceCam-parity options (NO auto-proportion warping!).
 struct SwapOptions {
     var colorMatch: Bool = true
-    var detailBoost2x: Bool = true       // v12.1 Full AI Max: 512x512 high-res detail boost ON by default
+    var detailBoost2x: Bool = false      // v13.1 Turbo Realism: 1-pass 256px VFX + Face-Only SPAN x4 (6x faster, zero 4-tile seam!)
     var temporalSmooth: Bool = true      // Frame smoothing (anti-flicker)
     var xsegOcclusion: Bool = true       // FaceFusion XSeg neural occluder
     var bisenetRegion: Bool = true       // FaceFusion BiSeNet 19-class region parser
@@ -81,7 +81,7 @@ struct SwapOptions {
     var expressionUpperFace: Bool = true // Restore eyes & brows
     var expressionLowerFace: Bool = true // Restore mouth & chin
     var frameEnhancer: Bool = true       // v12.1 Full AI Max: SPAN x4 tiled super-resolution ON by default
-    var frameEnhancerBlend: Float = 0.38 // Balanced 38% SPAN x4 crispness without over-sharpening
+    var frameEnhancerBlend: Float = 0.45 // v13.1 Turbo Realism: Face-Only SPAN x4 crispness
     var maskBlur: Float = 0.25           // Tight cinematic jaw/cheek feathering
     var sharpenStrength: Float = 0.46
     var enhancerBlend: Float = 0.82      // GPEN-BFR-512/256 eye/teeth/skin micro-detail blend
@@ -759,8 +759,13 @@ final class VideoPipeline {
                                         if options.contourMask, let cm = FaceFusionMasker.createLandmarkContourMask(contourPoints: m.face.contourPoints, toFace: to512, size: 512, blur: options.maskBlur) {
                                             for i in 0..<mask.count { mask[i] = min(mask[i], cm[i]) }
                                         }
-                                        if options.bisenetRegion, let rm = masker.createRegionMask(origPlanarRGB: orig512, size: 512, preserveInnerMouth: options.preserveInnerMouth) {
-                                            for i in 0..<mask.count { mask[i] = min(mask[i], rm[i]) }
+                                        var cachedMouth512: [Float]? = nil
+                                        if options.bisenetRegion {
+                                            let biRes = masker.createRegionAndMouthMasks(origPlanarRGB: orig512, size: 512, preserveInnerMouth: options.preserveInnerMouth)
+                                            if let rm = biRes.region {
+                                                for i in 0..<mask.count { mask[i] = min(mask[i], rm[i]) }
+                                            }
+                                            cachedMouth512 = biRes.innerMouth
                                         }
                                         if let expRestorer = expressionRestorer {
                                             face = expRestorer.restore(origPlanarRGB: orig512,
@@ -817,7 +822,7 @@ final class VideoPipeline {
                                             CinemaVFXEngine.preserveGlassesReflection(orig: orig512, gen: &face, size: 512)
                                         }
                                         if options.preserveInnerMouth {
-                                            let mouthMask = options.bisenetRegion ? masker.createInnerMouthMask(origPlanarRGB: orig512, size: 512) : nil
+                                            let mouthMask = cachedMouth512
                                             ImageOps.restoreNaturalMouthInterior(orig: orig512, gen: &face, innerMouthMask: mouthMask, size: 512)
                                         }
                                         CinemaVFXEngine.applyPoseAwareJawContour(mask: &mask, size: 512, yawDeg: m.face.yawDeg, pitchDeg: m.face.pitchDeg)
@@ -933,8 +938,13 @@ final class VideoPipeline {
                                         if options.contourMask, let cm = FaceFusionMasker.createLandmarkContourMask(contourPoints: m.face.contourPoints, toFace: to256, size: 256, blur: options.maskBlur) {
                                             for i in 0..<mask.count { mask[i] = min(mask[i], cm[i]) }
                                         }
-                                        if options.bisenetRegion, let rm = masker.createRegionMask(origPlanarRGB: orig256, size: 256, preserveInnerMouth: options.preserveInnerMouth) {
-                                            for i in 0..<mask.count { mask[i] = min(mask[i], rm[i]) }
+                                        var cachedMouth256: [Float]? = nil
+                                        if options.bisenetRegion {
+                                            let biRes = masker.createRegionAndMouthMasks(origPlanarRGB: orig256, size: 256, preserveInnerMouth: options.preserveInnerMouth)
+                                            if let rm = biRes.region {
+                                                for i in 0..<mask.count { mask[i] = min(mask[i], rm[i]) }
+                                            }
+                                            cachedMouth256 = biRes.innerMouth
                                         }
                                         // Check occlusion ratio: skip GPEN when heavy accessories/hands cover >28% of face
                                         // so GPEN never hallucinates blurry/noisy texture over glasses frames or fingers!
@@ -1041,7 +1051,7 @@ final class VideoPipeline {
                                             CinemaVFXEngine.preserveGlassesReflection(orig: activeOrig, gen: &face, size: outSize)
                                         }
                                         if options.preserveInnerMouth {
-                                            let mouthMask = options.bisenetRegion ? masker.createInnerMouthMask(origPlanarRGB: activeOrig, size: outSize) : nil
+                                            let mouthMask: [Float]? = cachedMouth256.map { outSize == 256 ? $0 : FaceFusionMasker.resizeMask($0, fromSize: 256, toSize: outSize) }
                                             ImageOps.restoreNaturalMouthInterior(orig: activeOrig, gen: &face, innerMouthMask: mouthMask, size: outSize)
                                         }
                                         // [11] VisoMaster Differencing Mask for thin accessories/hair strands

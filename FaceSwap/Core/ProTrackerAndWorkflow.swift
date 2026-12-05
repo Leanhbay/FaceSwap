@@ -949,16 +949,16 @@ enum AutoSceneCalibrator {
         var tags: [String] = []
         var presetLabel = "Siêu thực"
 
-        // 1. Face Size Calibration (v12.1: Aggressive 512px Full AI Max for any medium/close face >= 140px)
+        // 1. Face Size Calibration (v13.1 Turbo Realism: 1-pass 256px + Face-Only SPAN x4 for crisp speed; 4-tile 512px only if macro >= 320px)
         if avgPx >= 140 {
-            opts.detailBoost2x = true
+            opts.detailBoost2x = (avgPx >= 320)
             opts.sharpenStrength = 0.48
             opts.textureTransfer = 0.38
             opts.maskBlur = 0.25
             opts.enhancerBlend = 0.84
-            opts.frameEnhancer = (avgSharp < 0.032)
-            opts.frameEnhancerBlend = (avgSharp < 0.022) ? 0.48 : 0.36
-            tags.append("Full AI Max \(Int(avgPx))px · 512px")
+            opts.frameEnhancer = true
+            opts.frameEnhancerBlend = (avgSharp < 0.025) ? 0.50 : 0.42
+            tags.append(avgPx >= 320 ? "Macro \(Int(avgPx))px · 512px" : "Turbo Siêu Thực \(Int(avgPx))px")
             presetLabel = "AI Tối Đa"
         } else if avgPx < 105 {
             opts.detailBoost2x = false

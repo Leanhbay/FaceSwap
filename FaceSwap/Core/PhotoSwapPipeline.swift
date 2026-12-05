@@ -69,8 +69,13 @@ final class PhotoSwapPipeline {
                     if options.contourMask, let cm = FaceFusionMasker.createLandmarkContourMask(contourPoints: face.contourPoints, toFace: to256, size: 256, blur: options.maskBlur) {
                         for i in 0..<mask.count { mask[i] = min(mask[i], cm[i]) }
                     }
-                    if options.bisenetRegion, let rm = masker.createRegionMask(origPlanarRGB: orig256, size: 256, preserveInnerMouth: options.preserveInnerMouth) {
-                        for i in 0..<mask.count { mask[i] = min(mask[i], rm[i]) }
+                    var cachedPhotoMouth: [Float]? = nil
+                    if options.bisenetRegion {
+                        let biRes = masker.createRegionAndMouthMasks(origPlanarRGB: orig256, size: 256, preserveInnerMouth: options.preserveInnerMouth)
+                        if let rm = biRes.region {
+                            for i in 0..<mask.count { mask[i] = min(mask[i], rm[i]) }
+                        }
+                        cachedPhotoMouth = biRes.innerMouth
                     }
                     if let enh = enhancer, let res = try? enh.enhance(face: faceOut, srcSize: 256, weight: options.enhancerBlend), res.size == 256 {
                         faceOut = res.pixels
@@ -113,7 +118,7 @@ final class PhotoSwapPipeline {
                         CinemaVFXEngine.preserveGlassesReflection(orig: orig256, gen: &faceOut, size: 256)
                     }
                     if options.preserveInnerMouth {
-                        let mouthMask = options.bisenetRegion ? masker.createInnerMouthMask(origPlanarRGB: orig256, size: 256) : nil
+                        let mouthMask = cachedPhotoMouth
                         ImageOps.restoreNaturalMouthInterior(orig: orig256, gen: &faceOut, innerMouthMask: mouthMask, size: 256)
                     }
                     if options.differencingMask {

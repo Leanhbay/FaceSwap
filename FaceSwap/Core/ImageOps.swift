@@ -870,10 +870,11 @@ enum ImageOps {
             let row = y * size
             for x in 0..<size {
                 let xn = Float(x) * invS
-                let dLE = hypot((xn - 0.34) / 0.11, (yn - 0.40) / 0.07)
-                let dRE = hypot((xn - 0.66) / 0.11, (yn - 0.40) / 0.07)
-                let dMO = hypot((xn - 0.50) / 0.22, (yn - 0.76) / 0.14)
-                let minD = min(min(dLE, dRE), dMO)
+                let lex = (xn - 0.34) * 9.0909, ley = (yn - 0.40) * 14.2857
+                let rex = (xn - 0.66) * 9.0909, rey = ley
+                let mox = (xn - 0.50) * 4.5455, moy = (yn - 0.76) * 7.1429
+                let minD2 = min(min(lex * lex + ley * ley, rex * rex + rey * rey), mox * mox + moy * moy)
+                let minD = minD2.squareRoot()
                 // Smooth transition: 0.88 inside dynamic eyes/mouth, 0.60 on static skin
                 let skinFactor = min(1.0, max(0.0, (minD - 0.75) / 0.55))
                 let localAlpha: Float = 0.88 - 0.28 * skinFactor
