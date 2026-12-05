@@ -126,7 +126,7 @@ final class BackgroundRenderManager {
     }
 
     @objc private func handleWillEnterForeground() {
-        UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [progressNotifID])
+        FSSafeObjC.tryBlock { UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [self.progressNotifID]) }
     }
 
     @objc private func handleDidBecomeActive() {
@@ -181,7 +181,9 @@ final class BackgroundRenderManager {
         guard Bundle.main.bundleIdentifier != nil else { return }
         DispatchQueue.main.async {
             guard UIApplication.shared.applicationState == .active else { return }
-            UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
+            FSSafeObjC.tryBlock {
+                UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
+            }
         }
     }
 
@@ -243,7 +245,7 @@ final class BackgroundRenderManager {
                 self.bgRenewTimer = nil
                 self.endBackgroundTaskOnly()
             }
-            UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [self.progressNotifID])
+            FSSafeObjC.tryBlock { UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [self.progressNotifID]) }
 
             if notifySuccess && UIApplication.shared.applicationState != .active {
                 self.sendCompletionNotification()
@@ -316,7 +318,7 @@ final class BackgroundRenderManager {
         }
 
         let req = UNNotificationRequest(identifier: progressNotifID, content: content, trigger: nil)
-        UNUserNotificationCenter.current().add(req, withCompletionHandler: nil)
+        FSSafeObjC.tryBlock { UNUserNotificationCenter.current().add(req, withCompletionHandler: nil) }
     }
 
     private func startSilentAudioKeepAlive() {
@@ -366,7 +368,7 @@ final class BackgroundRenderManager {
             content.interruptionLevel = .timeSensitive
         }
         let req = UNNotificationRequest(identifier: "faceswap.bg.done", content: content, trigger: nil)
-        UNUserNotificationCenter.current().add(req, withCompletionHandler: nil)
+        FSSafeObjC.tryBlock { UNUserNotificationCenter.current().add(req, withCompletionHandler: nil) }
     }
 
     private static func appIconImage() -> UIImage? {

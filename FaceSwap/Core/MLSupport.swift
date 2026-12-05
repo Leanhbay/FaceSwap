@@ -38,6 +38,8 @@ enum FaceModels {
     static var faceParser: URL? { url("bisenet_18") }
     static var selfieMulticlass: URL? { url("selfie_multiclass") }
     static var hasSelfieMulticlass: Bool { selfieMulticlass != nil }
+    static var faceMesh478: URL? { url("face_mesh_478") }
+    static var hasFaceMesh478: Bool { faceMesh478 != nil }
     static var landmarker68: URL? { url("fan68") }
     static var lpFeature: URL? { url("lp_feature") }
     static var lpMotion: URL? { url("lp_motion") }
