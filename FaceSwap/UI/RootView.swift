@@ -121,6 +121,9 @@ struct RootView: View {
         .sheet(isPresented: $showTargetPhotoPicker) {
             ImagePicker { img in vm.loadTargetPhoto(img) }.ignoresSafeArea()
         }
+        .sheet(isPresented: $showAdvancedTuning) {
+            advancedTuningSheetView
+        }
     }
 
     // MARK: - Extracted Modal Sheets (Fast SwiftUI Type-Checking)
@@ -804,33 +807,15 @@ struct RootView: View {
                         )
                 )
 
-                // v12.1: 4 One-Tap Cinema Presets (AI Tối Đa · Siêu thực · Cận mặt 512 · Kính / Tóc che)
-                LazyVGrid(columns: [GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6)], spacing: 6) {
-                    ForEach(SwapViewModel.CinemaPreset.allCases) { preset in
-                        let isSel = (vm.activePreset == preset)
-                        let isMax = (preset == .ultraMax)
-                        Button {
-                            vm.applyCinemaPreset(preset)
-                        } label: {
-                            HStack(spacing: 4) {
-                                FSIcon(kind: (isMax || preset == .closeUp512) ? .spark : (preset == .glassesHair ? .shield : .check), size: 11, lineWidth: 1.7)
-                                Text(preset.rawValue)
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .lineLimit(1)
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 7)
-                            .foregroundStyle(isSel ? .black : (isMax ? Color.cyan : .white.opacity(0.86)))
-                            .background(
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .fill(isSel ? Color.cyan : (isMax ? Color.cyan.opacity(0.14) : Color.white.opacity(0.08)))
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                            .stroke(isMax && !isSel ? Color.cyan.opacity(0.45) : Color.clear, lineWidth: 1)
-                                    )
-                            )
-                        }
-                        .buttonStyle(.plain)
+                // v16.3: Static 2x2 VStack/HStack (zero LazyVGrid inside ScrollView/glassCard!)
+                VStack(spacing: 6) {
+                    HStack(spacing: 6) {
+                        presetChip(.ultraMax)
+                        presetChip(.realistic)
+                    }
+                    HStack(spacing: 6) {
+                        presetChip(.closeUp512)
+                        presetChip(.glassesHair)
                     }
                 }
 
@@ -890,33 +875,33 @@ struct RootView: View {
                 .background(Color.white.opacity(0.04))
                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
 
-                // v14.3 Progressive Disclosure: keep everyday controls clean & uncluttered; pro toggles 1 tap away!
+                // v16.3 Anti-Crash: Opens dedicated modal sheet (eliminates giant .ultraThinMaterial + .shadow offscreen crash)
                 Button {
-                    showAdvancedTuning.toggle()
+                    showAdvancedTuning = true
                 } label: {
                     HStack(spacing: 8) {
                         FSIcon(kind: .tune, size: 13, lineWidth: 1.8)
                             .foregroundStyle(.cyan)
-                        Text(showAdvancedTuning ? "Ẩn tùy chỉnh chuyên sâu (AI & VFX)" : "Mở tùy chỉnh chuyên sâu (AI & VFX)")
+                        Text("Tùy chỉnh chuyên sâu (AI & VFX)")
                             .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundStyle(.white.opacity(0.90))
+                            .foregroundStyle(.white.opacity(0.92))
                         Spacer()
-                        Text(showAdvancedTuning ? "Thu gọn" : "Mở rộng")
+                        Text("Mở bảng")
                             .font(.system(size: 10, weight: .bold))
                             .foregroundStyle(.cyan)
-                            .padding(.horizontal, 8)
+                            .padding(.horizontal, 9)
                             .padding(.vertical, 3)
                             .background(Capsule().fill(Color.cyan.opacity(0.16)))
                     }
                     .padding(.horizontal, 11)
                     .padding(.vertical, 9)
-                    .liquidGlassPill(isActive: showAdvancedTuning, accent: .cyan)
+                    .background(
+                        Capsule()
+                            .fill(Color.white.opacity(0.07))
+                            .overlay(Capsule().stroke(Color.cyan.opacity(0.32), lineWidth: 0.8))
+                    )
                 }
-                .buttonStyle(LiquidGlassPressStyle())
-
-                if showAdvancedTuning {
-                    advancedTuningSection
-                }
+                .buttonStyle(.plain)
 
                 Picker("Xuất", selection: $vm.options.maxDimension) {
                     Text("720p").tag(CGFloat(1280))
@@ -926,6 +911,74 @@ struct RootView: View {
                 .pickerStyle(.segmented)
             }
         }
+    }
+
+    private func presetChip(_ preset: SwapViewModel.CinemaPreset) -> some View {
+        let isSel = (vm.activePreset == preset)
+        let isMax = (preset == .ultraMax)
+        return Button {
+            vm.applyCinemaPreset(preset)
+        } label: {
+            HStack(spacing: 4) {
+                FSIcon(kind: (isMax || preset == .closeUp512) ? .spark : (preset == .glassesHair ? .shield : .check), size: 11, lineWidth: 1.7)
+                Text(preset.rawValue)
+                    .font(.system(size: 11, weight: .semibold))
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 7)
+            .foregroundStyle(isSel ? .black : (isMax ? Color.cyan : .white.opacity(0.86)))
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(isSel ? Color.cyan : (isMax ? Color.cyan.opacity(0.14) : Color.white.opacity(0.08)))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .stroke(isMax && !isSel ? Color.cyan.opacity(0.45) : Color.clear, lineWidth: 1)
+                    )
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    /// v16.3: Dedicated modal sheet for Advanced AI & VFX tuning (zero offscreen glass shadow explosion!)
+    private var advancedTuningSheetView: some View {
+        ZStack {
+            Color(red: 0.04, green: 0.055, blue: 0.11).ignoresSafeArea()
+            VStack(spacing: 0) {
+                HStack {
+                    HStack(spacing: 8) {
+                        FSIcon(kind: .tune, size: 15, lineWidth: 1.9)
+                            .foregroundStyle(.cyan)
+                        Text("Tùy chỉnh chuyên sâu (AI & VFX)")
+                            .font(.system(size: 15, weight: .bold, design: .rounded))
+                            .foregroundStyle(.white)
+                    }
+                    Spacer()
+                    Button {
+                        showAdvancedTuning = false
+                    } label: {
+                        Text("Xong")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 6)
+                            .background(Capsule().fill(Color.cyan))
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 14)
+                .background(Color.white.opacity(0.04))
+
+                ScrollView(showsIndicators: false) {
+                    advancedTuningSection
+                        .padding(.horizontal, 14)
+                        .padding(.top, 12)
+                        .padding(.bottom, 28)
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
     }
 
     /// v14.6: Extracted from `tuningCard` so SwiftUI type-checks instantaneously on Xcode 16/26!
@@ -963,7 +1016,7 @@ struct RootView: View {
                         }
                         HStack(spacing: 8) {
                             glassToggle("Viền hàm 76 điểm", icon: .shield, isOn: $vm.options.contourMask)
-                            glassToggle("Lưới 68 điểm AI", icon: .faces, isOn: $vm.options.dense68Landmarks)
+                            glassToggle("Lưới 478 điểm 3D", icon: .faces, isOn: $vm.options.dense68Landmarks)
                         }
                         HStack(spacing: 8) {
                             glassToggle("Hòa trộn 3 tầng", icon: .spark, isOn: $vm.options.laplacianBlend)
@@ -1009,7 +1062,7 @@ struct RootView: View {
                         }
                         HStack(spacing: 8) {
                             glassToggle("Chạy nền", icon: .background, isOn: $vm.backgroundEnabled)
-                            Spacer().frame(maxWidth: .infinity)
+                            Color.clear.frame(maxWidth: .infinity, maxHeight: 1)
                         }
                     }
                 }
