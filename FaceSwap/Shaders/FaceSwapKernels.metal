@@ -314,16 +314,17 @@ kernel void opticalFlowTemporalKernel(
     float3 dG = abs(cg - pg);
     float genMove = (dG.r + dG.g + dG.b) * 0.333333f;
 
-    // Motion-adaptive temporal blend: zero lag on fast smiles/blinks/turns (origMove > 0.055), rock-solid on calm pixels
-    float invA = 1.0f - clamp(p.baseAlpha, 0.20f, 0.85f);
+    // v17.0 Zero-Stiffness Fluid Optical Flow: 0% previous-frame lag on any real expression/head motion (origMove > 0.032),
+    // gentle anti-flicker only on truly static pixels!
+    float invA = 1.0f - clamp(p.baseAlpha, 0.50f, 0.90f);
     float effInvA;
-    if (origMove > 0.055f) {
-        effInvA = 0.06f;
-    } else if (origMove > 0.022f) {
-        float t = (origMove - 0.022f) / (0.055f - 0.022f);
-        effInvA = mix(invA, 0.06f, t);
-    } else if (genMove > 0.14f) {
-        effInvA = invA * 0.35f;
+    if (origMove > 0.032f) {
+        effInvA = 0.0f;
+    } else if (origMove > 0.012f) {
+        float t = (origMove - 0.012f) / (0.032f - 0.012f);
+        effInvA = mix(invA, 0.0f, t);
+    } else if (genMove > 0.10f) {
+        effInvA = invA * 0.25f;
     } else {
         effInvA = invA;
     }
