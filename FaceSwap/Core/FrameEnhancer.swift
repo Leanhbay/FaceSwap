@@ -8,9 +8,7 @@ import CoreGraphics
 /// or `real_esrgan_x2_fp16` (tile 256/16/8, 2x) with exact `create_tile_frames` & `merge_tile_frames`
 /// tiling math and per-tile `autoreleasepool` so iPhone memory stays flat on 1080p/4K frames.
 final class FrameEnhancer {
-    private let model: MLModel?
-    private let modelURL: URL?
-    private var cpuModel: MLModel?
+    private let model: BackgroundSafeMLModel?
     private let inputName: String
     private let outputName: String
     private let tileSize: Int
@@ -23,21 +21,17 @@ final class FrameEnhancer {
     var isNeuralReady: Bool { model != nil }
 
     init() {
-        let cfg = MLModelConfiguration()
-        cfg.computeUnits = .all
-
-        var loaded: MLModel?
-        var loadedURL: URL?
+        var loaded: BackgroundSafeMLModel?
         var tSize = 128
         var tPad = 8
         var tOverlap = 4
         var tScale = 4
 
-        if let spanURL = FaceModels.frameEnhancerSpan, let m = try? MLModel(contentsOf: spanURL, configuration: cfg) {
-            loaded = m; loadedURL = spanURL
+        if let spanURL = FaceModels.frameEnhancerSpan, let m = try? BackgroundSafeMLModel(url: spanURL, foregroundUnits: .all) {
+            loaded = m
             tSize = 128; tPad = 8; tOverlap = 4; tScale = 4
-        } else if let esrURL = FaceModels.frameEnhancerESRGAN, let m = try? MLModel(contentsOf: esrURL, configuration: cfg) {
-            loaded = m; loadedURL = esrURL
+        } else if let esrURL = FaceModels.frameEnhancerESRGAN, let m = try? BackgroundSafeMLModel(url: esrURL, foregroundUnits: .all) {
+            loaded = m
             tSize = 256; tPad = 16; tOverlap = 8; tScale = 2
         }
 
@@ -45,7 +39,6 @@ final class FrameEnhancer {
            let inp = m.modelDescription.inputDescriptionsByName.first,
            let out = m.modelDescription.outputDescriptionsByName.first {
             self.model = m
-            self.modelURL = loadedURL
             self.inputName = inp.key
             self.outputName = out.key
             var shape: [NSNumber] = [1, 3, NSNumber(value: tSize), NSNumber(value: tSize)]
@@ -62,7 +55,6 @@ final class FrameEnhancer {
             self.inputArray = try? MLUtil.makeInput(shape: shape)
         } else {
             self.model = nil
-            self.modelURL = nil
             self.inputName = "input"
             self.outputName = "output"
             self.tileSize = 128
@@ -191,18 +183,8 @@ final class FrameEnhancer {
 
                     // 2. Run Core ML Super-Resolution tile
                     MLUtil.fill(inputArray, with: tileBuf)
-                    let activeSR: MLModel
-                    if BackgroundRenderManager.shared.isInBackground {
-                        if cpuModel == nil, let u = modelURL {
-                            let c = MLModelConfiguration(); c.computeUnits = .cpuOnly
-                            cpuModel = try? MLModel(contentsOf: u, configuration: c)
-                        }
-                        activeSR = cpuModel ?? model
-                    } else {
-                        activeSR = model
-                    }
                     guard let prov = try? MLDictionaryFeatureProvider(dictionary: [inputName: MLFeatureValue(multiArray: inputArray)]),
-                          let res = try? activeSR.prediction(from: prov),
+                          let res = try? model.prediction(from: prov),
                           let outArr = res.featureValue(for: outputName)?.multiArrayValue else {
                         return
                     }

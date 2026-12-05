@@ -22,7 +22,10 @@ final class PhotoSwapPipeline {
 
         let hyperSwapper: HyperSwapper? = FaceModels.hyperSwapper.flatMap { try? HyperSwapper(url: $0) }
         let classicSwapper: FaceSwapper? = (hyperSwapper == nil)
-            ? (try? FaceSwapper(swapperURL: FaceModels.swapper!, emapURL: FaceModels.emap!))
+            ? {
+                guard let sURL = FaceModels.swapper, let eURL = FaceModels.emap else { return nil }
+                return try? FaceSwapper(swapperURL: sURL, emapURL: eURL)
+            }()
             : nil
         guard hyperSwapper != nil || classicSwapper != nil else { throw ModelError.missing("hyperswap_256") }
 

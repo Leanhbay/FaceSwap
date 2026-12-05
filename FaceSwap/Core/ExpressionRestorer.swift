@@ -33,26 +33,10 @@ struct FaceEditorParams: Equatable {
 }
 
 final class ExpressionRestorer {
-    private let featureModel: MLModel?
-    private let motionModel: MLModel?
-    private let generatorModel: MLModel?
-    private let stitcherModel: MLModel?
-    private var featureCPUModel: MLModel?
-    private var motionCPUModel: MLModel?
-    private var generatorCPUModel: MLModel?
-    private var stitcherCPUModel: MLModel?
-
-    private func activeLP(_ fg: MLModel?, cpu: inout MLModel?, url: URL?) -> MLModel? {
-        guard let m = fg else { return nil }
-        if BackgroundRenderManager.shared.isInBackground {
-            if cpu == nil, let u = url {
-                let c = MLModelConfiguration(); c.computeUnits = .cpuOnly
-                cpu = try? MLModel(contentsOf: u, configuration: c)
-            }
-            return cpu ?? m
-        }
-        return m
-    }
+    private let featureModel: BackgroundSafeMLModel?
+    private let motionModel: BackgroundSafeMLModel?
+    private let generatorModel: BackgroundSafeMLModel?
+    private let stitcherModel: BackgroundSafeMLModel?
 
     private let featureInName: String
     private let featureOutName: String
@@ -125,15 +109,12 @@ final class ExpressionRestorer {
     private static let lockedAnchorIndices: Set<Int> = [0, 4, 5, 8, 9]
 
     init() {
-        let cfg = MLModelConfiguration()
-        cfg.computeUnits = .cpuAndGPU
-
-        // v14.0 Anti-OOM Guard: NEVER load partial lp_feature/lp_motion/lp_stitcher into RAM unless lp_generator is also bundled!
+        // v14.0/v14.2 Anti-OOM Guard: NEVER load partial lp_* unless lp_generator is bundled, using single-copy BackgroundSafeMLModel!
         let canRunLP = FaceModels.hasExpressionRestorer
-        let fMod = canRunLP ? FaceModels.lpFeature.flatMap { try? MLModel(contentsOf: $0, configuration: cfg) } : nil
-        let mMod = canRunLP ? FaceModels.lpMotion.flatMap { try? MLModel(contentsOf: $0, configuration: cfg) } : nil
-        let gMod = canRunLP ? FaceModels.lpGenerator.flatMap { try? MLModel(contentsOf: $0, configuration: cfg) } : nil
-        self.stitcherModel = canRunLP ? FaceModels.lpStitcher.flatMap { try? MLModel(contentsOf: $0, configuration: cfg) } : nil
+        let fMod = canRunLP ? FaceModels.lpFeature.flatMap { try? BackgroundSafeMLModel(url: $0, foregroundUnits: .cpuAndGPU) } : nil
+        let mMod = canRunLP ? FaceModels.lpMotion.flatMap { try? BackgroundSafeMLModel(url: $0, foregroundUnits: .cpuAndGPU) } : nil
+        let gMod = canRunLP ? FaceModels.lpGenerator.flatMap { try? BackgroundSafeMLModel(url: $0, foregroundUnits: .cpuAndGPU) } : nil
+        self.stitcherModel = canRunLP ? FaceModels.lpStitcher.flatMap { try? BackgroundSafeMLModel(url: $0, foregroundUnits: .cpuAndGPU) } : nil
 
         if let fMod, let mMod, let gMod,
            let fIn = fMod.modelDescription.inputDescriptionsByName.first?.key,
@@ -244,9 +225,9 @@ final class ExpressionRestorer {
                                  upperFace: Bool,
                                  lowerFace: Bool,
                                  editor: FaceEditorParams) -> [Float]? {
-        guard let fMod = activeLP(featureModel, cpu: &featureCPUModel, url: FaceModels.lpFeature),
-              let mMod = activeLP(motionModel, cpu: &motionCPUModel, url: FaceModels.lpMotion),
-              let gMod = activeLP(generatorModel, cpu: &generatorCPUModel, url: FaceModels.lpGenerator),
+        guard let fMod = featureModel,
+              let mMod = motionModel,
+              let gMod = generatorModel,
               let fArr = featureInArray,
               let mArr = motionInArray else { return nil }
 
@@ -340,7 +321,7 @@ final class ExpressionRestorer {
         MLUtil.fill(dstArr, with: tempPoints)
 
         // 4b. Apply LivePortrait Stitching MLP when bundled (aligns transformed jaw/head seamlessly)
-        if let stMod = activeLP(stitcherModel, cpu: &stitcherCPUModel, url: FaceModels.lpStitcher),
+        if let stMod = stitcherModel,
            let stIn = stMod.modelDescription.inputDescriptionsByName.first?.key,
            let stOut = stMod.modelDescription.outputDescriptionsByName.first?.key,
            let stArr = try? MLUtil.makeInput(shape: [1, 126]) {

@@ -19,6 +19,7 @@ final class LiveCameraSwapEngine: NSObject, ObservableObject, AVCaptureVideoData
     private let session = AVCaptureSession()
     private let videoQueue = DispatchQueue(label: "com.leanhbay.faceswap.livecam", qos: .userInteractive)
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false, .cacheIntermediates: false])
+    private let cpuCIContext = CIContext(options: [.useSoftwareRenderer: true, .cacheIntermediates: false])
     private let detector = FaceDetector()
     private let metalProcessor = MetalFaceProcessor()
     private let euroFilter = FSOneEuroFilterBridge(pointCount: 5, minCutoff: 1.0, beta: 0.018)
@@ -160,7 +161,10 @@ final class LiveCameraSwapEngine: NSObject, ObservableObject, AVCaptureVideoData
         )
         guard writer.canAdd(input) else { return }
         writer.add(input)
-        writer.startWriting()
+        guard writer.startWriting() else {
+            try? FileManager.default.removeItem(at: url)
+            return
+        }
         writer.startSession(atSourceTime: startPTS)
 
         self.assetWriter = writer
@@ -195,6 +199,7 @@ final class LiveCameraSwapEngine: NSObject, ObservableObject, AVCaptureVideoData
             if writer.status == .completed {
                 self.saveVideoToPhotos(url)
             } else {
+                try? FileManager.default.removeItem(at: url)
                 DispatchQueue.main.async {
                     self.statusMessage = "Lỗi lưu video quay Live"
                 }
@@ -205,6 +210,7 @@ final class LiveCameraSwapEngine: NSObject, ObservableObject, AVCaptureVideoData
     private func saveVideoToPhotos(_ url: URL) {
         PHPhotoLibrary.requestAuthorization(for: .addOnly) { [weak self] status in
             guard status == .authorized || status == .limited else {
+                try? FileManager.default.removeItem(at: url)
                 DispatchQueue.main.async { self?.statusMessage = "Chưa cấp quyền lưu Video vào Ảnh" }
                 return
             }
@@ -427,9 +433,14 @@ final class LiveCameraSwapEngine: NSObject, ObservableObject, AVCaptureVideoData
                 }
             }
 
-            // Render live frame to UIImage
+            // Render live frame to UIImage (background-safe via RW GPU gate!)
+            if BackgroundRenderManager.shared.isInBackground { return }
             let ci = CIImage(cvPixelBuffer: pb)
-            if let cg = ciContext.createCGImage(ci, from: ci.extent) {
+            let cgOpt: CGImage? = BackgroundRenderManager.shared.runWithGPUCheck(
+                gpu: { self.ciContext.createCGImage(ci, from: ci.extent) },
+                cpu: { self.cpuCIContext.createCGImage(ci, from: ci.extent) }
+            )
+            if let cg = cgOpt {
                 let uiImg = UIImage(cgImage: cg)
                 fpsCount += 1
                 var updatedFPS: Int? = nil

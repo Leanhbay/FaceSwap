@@ -6,8 +6,7 @@ import CoreGraphics
 /// Extracts exact sub-pixel 68-point jawline (0..16), eyebrows (17..26), nose (27..35),
 /// left/right eyes (36..47), outer lips (48..59), and inner mouth/lips (60..67) in aligned face space.
 final class DenseFaceLandmarker {
-    private let model: MLModel?
-    private var cpuModel: MLModel?
+    private let model: BackgroundSafeMLModel?
     private let inputName: String
     private let outputName: String
     private var inputArray: MLMultiArray?
@@ -15,11 +14,9 @@ final class DenseFaceLandmarker {
     var isReady: Bool { model != nil }
 
     init() {
-        let cfg = MLModelConfiguration()
-        // v12.0: 2DFAN4 hourglass CNN runs 3x faster on Apple Neural Engine (.all); lazy .cpuOnly mirror in background!
-        cfg.computeUnits = .all
+        // v14.2: Single-copy BackgroundSafeMLModel (.all ANE foreground, releases ANE copy before .cpuOnly in background!)
         if let url = FaceModels.landmarker68,
-           let m = try? MLModel(contentsOf: url, configuration: cfg),
+           let m = try? BackgroundSafeMLModel(url: url, foregroundUnits: .all),
            let inp = m.modelDescription.inputDescriptionsByName.first,
            let out = m.modelDescription.outputDescriptionsByName.keys.sorted().first {
             self.model = m
@@ -53,18 +50,8 @@ final class DenseFaceLandmarker {
         guard crop256.count >= 256 * 256 * 3 else { return nil }
         MLUtil.fill(inputArray, with: crop256)
 
-        let activeModel: MLModel
-        if BackgroundRenderManager.shared.isInBackground {
-            if cpuModel == nil, let url = FaceModels.landmarker68 {
-                let c = MLModelConfiguration(); c.computeUnits = .cpuOnly
-                cpuModel = try? MLModel(contentsOf: url, configuration: c)
-            }
-            activeModel = cpuModel ?? model
-        } else {
-            activeModel = model
-        }
         guard let prov = try? MLDictionaryFeatureProvider(dictionary: [inputName: MLFeatureValue(multiArray: inputArray)]),
-              let res = try? activeModel.prediction(from: prov),
+              let res = try? model.prediction(from: prov),
               let outArr = res.featureValue(for: outputName)?.multiArrayValue else { return nil }
 
         let raw = MLUtil.readFloats(outArr)

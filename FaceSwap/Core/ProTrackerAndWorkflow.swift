@@ -237,6 +237,8 @@ final class CameraMotionEstimator {
 // MARK: - [12] Auto Rotation Detector Extension (Handles 90 / 180 / 270 degree tilted/lying faces!)
 
 extension FaceDetector {
+    private static let sharedDiagGPUContext = CIContext(options: [.useSoftwareRenderer: false, .cacheIntermediates: false])
+    private static let sharedDiagCPUContext = CIContext(options: [.useSoftwareRenderer: true, .cacheIntermediates: false])
     /// Automatically retries Vision face detection at 90°, 270°, and 180° when upright detection finds 0 faces
     /// (e.g., actor lying down, leaning sideways, or upside down), mapping all points back to upright coordinates!
     func detectWithAutoRotation(in pixelBuffer: CVPixelBuffer,
@@ -254,8 +256,18 @@ extension FaceDetector {
         req.revision = VNDetectFaceLandmarksRequestRevision3
 
         for (ori, deg) in orientations {
-            let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: ori, options: [:])
-            try? handler.perform([req])
+            try? BackgroundRenderManager.shared.runWithGPUCheck(
+                gpu: {
+                    req.usesCPUOnly = false
+                    let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: ori, options: [:])
+                    try handler.perform([req])
+                },
+                cpu: {
+                    req.usesCPUOnly = true
+                    let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: ori, options: [:])
+                    try handler.perform([req])
+                }
+            )
             guard let results = req.results, !results.isEmpty else { continue }
             let rw = (deg == 90 || deg == 270) ? h : w
             let rh = (deg == 90 || deg == 270) ? w : h
@@ -325,8 +337,8 @@ extension FaceDetector {
         let diagSide = Int(ceil(hypot(Double(sw), Double(sh))))
         let cx = CGFloat(sw) * 0.5, cy = CGFloat(sh) * 0.5
         let dcx = CGFloat(diagSide) * 0.5, dcy = CGFloat(diagSide) * 0.5
-        let diagCtx = CIContext(options: [.useSoftwareRenderer: BackgroundRenderManager.shared.isInBackground, .cacheIntermediates: false])
         let baseCI = CIImage(cvPixelBuffer: pixelBuffer).transformed(by: CGAffineTransform(scaleX: sc, y: sc))
+        let diagRect = CGRect(x: 0, y: 0, width: diagSide, height: diagSide)
 
         for deg in diagAngles {
             let rad = CGFloat(deg * .pi / 180.0)
@@ -335,13 +347,27 @@ extension FaceDetector {
             let t2 = CGAffineTransform(rotationAngle: rad)
             let t3 = CGAffineTransform(translationX: dcx, y: dcy)
             let rotCI = baseCI.transformed(by: t1.concatenating(t2).concatenating(t3))
-            let bg = CIImage(color: .black).cropped(to: CGRect(x: 0, y: 0, width: diagSide, height: diagSide))
-            guard let cg = diagCtx.createCGImage(rotCI.composited(over: bg), from: CGRect(x: 0, y: 0, width: diagSide, height: diagSide)) else { continue }
+            let bg = CIImage(color: .black).cropped(to: diagRect)
+            let composed = rotCI.composited(over: bg)
+            guard let cg = BackgroundRenderManager.shared.runWithGPUCheck(
+                gpu: { Self.sharedDiagGPUContext.createCGImage(composed, from: diagRect) },
+                cpu: { Self.sharedDiagCPUContext.createCGImage(composed, from: diagRect) }
+            ) else { continue }
 
             let dReq = VNDetectFaceLandmarksRequest()
             dReq.revision = VNDetectFaceLandmarksRequestRevision3
-            let dHandler = VNImageRequestHandler(cgImage: cg, orientation: .up, options: [:])
-            try? dHandler.perform([dReq])
+            try? BackgroundRenderManager.shared.runWithGPUCheck(
+                gpu: {
+                    dReq.usesCPUOnly = false
+                    let dHandler = VNImageRequestHandler(cgImage: cg, orientation: .up, options: [:])
+                    try dHandler.perform([dReq])
+                },
+                cpu: {
+                    dReq.usesCPUOnly = true
+                    let dHandler = VNImageRequestHandler(cgImage: cg, orientation: .up, options: [:])
+                    try dHandler.perform([dReq])
+                }
+            )
             guard let dResults = dReq.results, !dResults.isEmpty else { continue }
 
             let cosA = cos(rad), sinA = sin(rad)

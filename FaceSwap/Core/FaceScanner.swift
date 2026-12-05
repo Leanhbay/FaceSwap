@@ -21,7 +21,6 @@ struct FaceCandidate: Identifiable {
 /// different timestamps shows up once).
 final class FaceScanner {
     private let detector = FaceDetector()
-    private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
 
     func scan(url: URL, maxFaces: Int = 5, sampleCount: Int = 12) async throws -> [FaceCandidate] {
         let asset = AVURLAsset(url: url)
