@@ -1294,7 +1294,20 @@ struct VideoPreview: UIViewControllerRepresentable {
         player.play()
         return vc
     }
-    func updateUIViewController(_ uiViewController: AVPlayerViewController, context: Context) {}
+    func updateUIViewController(_ uiViewController: AVPlayerViewController, context: Context) {
+        if let curURL = (uiViewController.player?.currentItem?.asset as? AVURLAsset)?.url, curURL == url {
+            return
+        }
+        uiViewController.player?.pause()
+        let player = AVPlayer(url: url)
+        uiViewController.player = player
+        player.play()
+    }
+    static func dismantleUIViewController(_ uiViewController: AVPlayerViewController, coordinator: ()) {
+        uiViewController.player?.pause()
+        uiViewController.player?.replaceCurrentItem(with: nil)
+        uiViewController.player = nil
+    }
 }
 
 struct ShareSheet: UIViewControllerRepresentable {
