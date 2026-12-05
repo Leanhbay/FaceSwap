@@ -688,9 +688,14 @@ struct RootView: View {
                 }
             } else {
                 glassSection(title: "Người trong video", badge: "Chọn \(vm.selectedIDs.count)/\(vm.candidates.count)", badgeColor: .cyan) {
-                    let cols = [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)]
-                    LazyVGrid(columns: cols, spacing: 10) {
-                        ForEach(Array(vm.candidates.enumerated()), id: \.element.id) { idx, face in
+                    let rowCount = (vm.candidates.count + 1) / 2
+                    VStack(spacing: 10) {
+                        ForEach(0..<rowCount, id: \.self) { row in
+                            HStack(spacing: 10) {
+                                ForEach(0..<2, id: \.self) { col in
+                                    let idx = row * 2 + col
+                                    if idx < vm.candidates.count {
+                                        let face = vm.candidates[idx]
                             let on = vm.selectedIDs.contains(face.id)
                             let custom = vm.customSources[face.id]
                             VStack(spacing: 7) {
@@ -761,6 +766,11 @@ struct RootView: View {
                             }
                             .padding(9)
                             .liquidGlassCard(cornerRadius: 16, tint: on ? .cyan : .white)
+                                    } else {
+                                        Color.clear.frame(maxWidth: .infinity)
+                                    }
+                                }
+                            }
                         }
                     }
                 }
