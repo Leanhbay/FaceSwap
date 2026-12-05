@@ -178,7 +178,11 @@ final class BackgroundRenderManager {
     }
 
     func requestNotificationPermission() {
-        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
+        guard Bundle.main.bundleIdentifier != nil else { return }
+        DispatchQueue.main.async {
+            guard UIApplication.shared.applicationState == .active else { return }
+            UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
+        }
     }
 
     func beginBackgroundWork(keepAliveAudio: Bool) {
