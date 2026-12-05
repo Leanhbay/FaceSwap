@@ -11,91 +11,41 @@ import MatAnyoneKitCoreML
 /// 2) Neural XSeg Occluder (`xseg_1.mlmodelc` 256x256)
 /// 3) Neural BiSeNet ResNet-18 19-class Face Parser (`bisenet_18.mlmodelc` 512x512)
 final class FaceFusionMasker {
-    private let xsegModel: MLModel?
-    private var xsegCPUModel: MLModel?
+    private let xsegModel: BackgroundSafeMLModel?
     private let xsegInName: String?
     private let xsegOutName: String?
     private let xsegNHWC: Bool
     private var xsegInput: MLMultiArray?
-    private let xsegExtraModel: MLModel?
-    private var xsegExtraCPUModel: MLModel?
+    private let xsegExtraModel: BackgroundSafeMLModel?
     private let xsegExtraInName: String?
     private let xsegExtraOutName: String?
 
-    private let bisenetModel: MLModel?
-    private var bisenetCPUModel: MLModel?
+    private let bisenetModel: BackgroundSafeMLModel?
     private let bisenetInName: String?
     private let bisenetOutName: String?
     private var bisenetInput: MLMultiArray?
 
     // v13.0: MediaPipe Selfie Multiclass 256 (6-class: 0=bg, 1=hair, 2=body-skin/HANDS, 3=face-skin, 4=clothes, 5=accessories)
-    private let selfieModel: MLModel?
-    private var selfieCPUModel: MLModel?
+    private let selfieModel: BackgroundSafeMLModel?
     private let selfieInName: String?
     private let selfieOutName: String?
     private let selfieNHWC: Bool
     private var selfieInput: MLMultiArray?
 
-    private func activeSelfieMulticlass() -> MLModel? {
-        guard let m = selfieModel else { return nil }
-        if BackgroundRenderManager.shared.isInBackground {
-            if selfieCPUModel == nil, let url = FaceModels.selfieMulticlass {
-                let c = MLModelConfiguration(); c.computeUnits = .cpuOnly
-                selfieCPUModel = try? MLModel(contentsOf: url, configuration: c)
-            }
-            return selfieCPUModel ?? m
-        }
-        return m
-    }
-
-    private func activeXSeg() -> MLModel? {
-        guard let m = xsegModel else { return nil }
-        if BackgroundRenderManager.shared.isInBackground {
-            if xsegCPUModel == nil, let url = FaceModels.occluder {
-                let c = MLModelConfiguration(); c.computeUnits = .cpuOnly
-                xsegCPUModel = try? MLModel(contentsOf: url, configuration: c)
-            }
-            return xsegCPUModel ?? m
-        }
-        return m
-    }
-
-    private func activeXSegExtra() -> MLModel? {
-        guard let m = xsegExtraModel else { return nil }
-        if BackgroundRenderManager.shared.isInBackground {
-            if xsegExtraCPUModel == nil, let url = FaceModels.occluderExtra {
-                let c = MLModelConfiguration(); c.computeUnits = .cpuOnly
-                xsegExtraCPUModel = try? MLModel(contentsOf: url, configuration: c)
-            }
-            return xsegExtraCPUModel ?? m
-        }
-        return m
-    }
-
-    private func activeBiSeNet() -> MLModel? {
-        guard let m = bisenetModel else { return nil }
-        if BackgroundRenderManager.shared.isInBackground {
-            if bisenetCPUModel == nil, let url = FaceModels.faceParser {
-                let c = MLModelConfiguration(); c.computeUnits = .cpuOnly
-                bisenetCPUModel = try? MLModel(contentsOf: url, configuration: c)
-            }
-            return bisenetCPUModel ?? m
-        }
-        return m
-    }
+    private func activeSelfieMulticlass() -> BackgroundSafeMLModel? { selfieModel }
+    private func activeXSeg() -> BackgroundSafeMLModel? { xsegModel }
+    private func activeXSegExtra() -> BackgroundSafeMLModel? { xsegExtraModel }
+    private func activeBiSeNet() -> BackgroundSafeMLModel? { bisenetModel }
 
     var hasXSeg: Bool { xsegModel != nil }
     var hasBiSeNet: Bool { bisenetModel != nil }
     var hasSelfieMulticlass: Bool { selfieModel != nil }
 
     init() {
-        let cfg = MLModelConfiguration()
-        // v12.0: XSeg-1, XSeg-3 & BiSeNet run 3x-4x faster on Apple Neural Engine (.all); lazy .cpuOnly mirrors in background!
-        cfg.computeUnits = .all
-
+        // v14.1: Single-copy BackgroundSafeMLModel (.all ANE foreground, releases ANE copy before loading .cpuOnly in background!)
         // Load XSeg Neural Occluder (256x256)
         if let url = FaceModels.occluder,
-           let m = try? MLModel(contentsOf: url, configuration: cfg),
+           let m = try? BackgroundSafeMLModel(url: url, foregroundUnits: .all),
            let inp = m.modelDescription.inputDescriptionsByName.first,
            let out = m.modelDescription.outputDescriptionsByName.first {
             let s = inp.value.multiArrayConstraint?.shape.map { $0.intValue } ?? [1, 256, 256, 3]
@@ -111,7 +61,7 @@ final class FaceFusionMasker {
 
         // Load secondary XSeg-3 Neural Occluder for Dual-XSeg Ensemble (FaceFusion `many` mode)
         if let url3 = FaceModels.occluderExtra,
-           let m3 = try? MLModel(contentsOf: url3, configuration: cfg),
+           let m3 = try? BackgroundSafeMLModel(url: url3, foregroundUnits: .all),
            let inp3 = m3.modelDescription.inputDescriptionsByName.first,
            let out3 = m3.modelDescription.outputDescriptionsByName.first {
             self.xsegExtraModel = m3
@@ -124,7 +74,7 @@ final class FaceFusionMasker {
         // Load BiSeNet ResNet-34/18 19-Class Face Parser (512x512)
         // Always sort output keys so we pick the primary feat_out head (e.g. var_785), never auxiliary heads!
         if let url = FaceModels.faceParser,
-           let m = try? MLModel(contentsOf: url, configuration: cfg),
+           let m = try? BackgroundSafeMLModel(url: url, foregroundUnits: .all),
            let inp = m.modelDescription.inputDescriptionsByName.first,
            let primaryOut = m.modelDescription.outputDescriptionsByName.keys.sorted().first {
             self.bisenetModel = m
@@ -137,7 +87,7 @@ final class FaceFusionMasker {
 
         // v13.0: Load MediaPipe Selfie Multiclass 256 (runs on Apple Neural Engine .all ~3ms, .cpuOnly in background)
         if let sURL = FaceModels.selfieMulticlass,
-           let sm = try? MLModel(contentsOf: sURL, configuration: cfg),
+           let sm = try? BackgroundSafeMLModel(url: sURL, foregroundUnits: .all),
            let sInp = sm.modelDescription.inputDescriptionsByName.first,
            let sOut = sm.modelDescription.outputDescriptionsByName.keys.sorted().first {
             let sShape = sInp.value.multiArrayConstraint?.shape.map { $0.intValue } ?? [1, 256, 256, 3]

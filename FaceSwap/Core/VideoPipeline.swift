@@ -441,7 +441,20 @@ final class VideoPipeline {
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false, .cacheIntermediates: false])
     private let cpuCIContext = CIContext(options: [.useSoftwareRenderer: true, .cacheIntermediates: false])
 
-    var isCancelled = false
+    private let cancelLock = NSLock()
+    private var _isCancelled = false
+    var isCancelled: Bool {
+        get {
+            cancelLock.lock()
+            defer { cancelLock.unlock() }
+            return _isCancelled
+        }
+        set {
+            cancelLock.lock()
+            _isCancelled = newValue
+            cancelLock.unlock()
+        }
+    }
 
     func process(inputURL: URL,
                  outputURL: URL,
@@ -611,6 +624,7 @@ final class VideoPipeline {
         var prevFrameLumaSample: [Float] = []
         metalProcessor.resetColorTemporalState()
         var frameIndex = 0
+        var lastOutPTS: CMTime = .invalid
 
         while reader.status == .reading {
             if isCancelled {
@@ -622,7 +636,12 @@ final class VideoPipeline {
 
             let rawPTS = CMSampleBufferGetPresentationTimeStamp(sample)
             let relPTS = CMTimeSubtract(rawPTS, clipRange.start)
-            let outPTS = CMTimeCompare(relPTS, .zero) < 0 ? .zero : relPTS
+            var outPTS = CMTimeCompare(relPTS, .zero) < 0 ? .zero : relPTS
+            // v14.1: Enforce strictly monotonic PTS so trimmed / B-frame videos NEVER fail AVAssetWriter append!
+            if lastOutPTS.isValid && CMTimeCompare(outPTS, lastOutPTS) <= 0 {
+                outPTS = CMTimeAdd(lastOutPTS, CMTime(value: 1, timescale: 600))
+            }
+            lastOutPTS = outPTS
 
             let thermal = ProcessInfo.processInfo.thermalState
             if thermal == .critical { try await Task.sleep(nanoseconds: 25_000_000) }
@@ -638,8 +657,10 @@ final class VideoPipeline {
                 let extent = ci.extent
                 let shifted = ci.transformed(by: CGAffineTransform(translationX: -extent.origin.x, y: -extent.origin.y))
                 let scaled = shifted.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-                let activeCI = BackgroundRenderManager.shared.isInBackground ? cpuCIContext : ciContext
-                activeCI.render(scaled, to: dst, bounds: bounds, colorSpace: CGColorSpaceCreateDeviceRGB())
+                BackgroundRenderManager.shared.runWithGPUCheck(
+                    gpu: { self.ciContext.render(scaled, to: dst, bounds: bounds, colorSpace: CGColorSpaceCreateDeviceRGB()) },
+                    cpu: { self.cpuCIContext.render(scaled, to: dst, bounds: bounds, colorSpace: CGColorSpaceCreateDeviceRGB()) }
+                )
 
                 let rawPre: [PreScannedTargetMatch]? = (preScannedFrames != nil && frameIndex < preScannedFrames!.count)
                     ? preScannedFrames![frameIndex] : nil
@@ -1251,10 +1272,15 @@ final class VideoPipeline {
 
             guard let dst = dstBuffer else { throw PipelineError.writerFailed("pool exhausted") }
             while !writerInput.isReadyForMoreMediaData {
+                if isCancelled {
+                    reader.cancelReading(); writer.cancelWriting()
+                    try? FileManager.default.removeItem(at: tempURL)
+                    throw PipelineError.cancelled
+                }
+                if writer.status != .writing { break }
                 try await Task.sleep(nanoseconds: 2_000_000)
-                if writer.status == .failed { break }
             }
-            if writer.status == .failed { throw PipelineError.writerFailed(writer.error?.localizedDescription ?? "unknown") }
+            if writer.status != .writing { throw PipelineError.writerFailed(writer.error?.localizedDescription ?? "writer stopped") }
             if !adaptor.append(dst, withPresentationTime: outPTS) {
                 throw PipelineError.writerFailed(writer.error?.localizedDescription ?? "append")
             }
@@ -1268,6 +1294,19 @@ final class VideoPipeline {
                 progress(PipelineProgress(fraction: frac, currentFrame: frameIndex, totalFrames: totalFrames,
                                           etaSeconds: eta, thermalWarning: thermal == .serious || thermal == .critical))
             }
+        }
+
+        // v14.1: Free Pass 1 trajectory cache before final mux & verify reader did not abort mid-stream
+        preScannedFrames = nil
+        if reader.status == .failed {
+            writer.cancelWriting()
+            try? FileManager.default.removeItem(at: tempURL)
+            throw PipelineError.readerFailed(reader.error?.localizedDescription ?? "reader failed")
+        }
+        guard frameIndex > 0 else {
+            writer.cancelWriting()
+            try? FileManager.default.removeItem(at: tempURL)
+            throw PipelineError.readerFailed("không đọc được khung hình nào")
         }
 
         writerInput.markAsFinished()
@@ -1328,7 +1367,8 @@ final class VideoPipeline {
             return []
         }
 
-        let scanDetector = FaceDetector()
+        // v14.1: Reuse self.detector instead of loading a duplicate SCRFD Core ML model in RAM!
+        let scanDetector = self.detector
         let scanTracker = TargetTracker(targets: targets)
         let scanCam = CameraMotionEstimator()
         var rawFrames: [[PreScannedTargetMatch]] = []
@@ -1350,8 +1390,10 @@ final class VideoPipeline {
                 let extent = ci.extent
                 let shifted = ci.transformed(by: CGAffineTransform(translationX: -extent.origin.x, y: -extent.origin.y))
                 let scaled = shifted.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-                let activeCI1 = BackgroundRenderManager.shared.isInBackground ? cpuCIContext : ciContext
-                activeCI1.render(scaled, to: workBuf, bounds: bounds, colorSpace: CGColorSpaceCreateDeviceRGB())
+                BackgroundRenderManager.shared.runWithGPUCheck(
+                    gpu: { self.ciContext.render(scaled, to: workBuf, bounds: bounds, colorSpace: CGColorSpaceCreateDeviceRGB()) },
+                    cpu: { self.cpuCIContext.render(scaled, to: workBuf, bounds: bounds, colorSpace: CGColorSpaceCreateDeviceRGB()) }
+                )
 
                 let faces = (try? scanDetector.detectWithAutoRotation(
                     in: workBuf, tracked: true, allowRotation: options.autoRotation, hintBoxes: scanTracker.predictedBoxes, expectedCount: max(1, targets.count)
@@ -1580,20 +1622,27 @@ final class VideoPipeline {
             try? aTrack.insertTimeRange(CMTimeRange(start: audioRange.start, duration: useDur), of: srcAudio, at: .zero)
         }
 
-        try? FileManager.default.removeItem(at: outputURL)
-        guard let export = AVAssetExportSession(asset: comp, presetName: AVAssetExportPresetPassthrough) else {
-            throw PipelineError.exportFailed
-        }
-        export.outputURL = outputURL
-        export.outputFileType = .mp4
-        export.shouldOptimizeForNetworkUse = true
-
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-            export.exportAsynchronously {
-                if export.status == .completed { cont.resume() }
-                else { cont.resume(throwing: export.error ?? PipelineError.exportFailed) }
+        // v14.1 Bulletproof 3-tier audio mux:
+        // Tier 1: Fast passthrough to .mp4 (zero re-encode)
+        // Tier 2: Re-encode audio/container via HighestQuality if iPhone .mov uses LPCM/ALAC/Spatial audio incompatible with .mp4 passthrough
+        // Tier 3: Never discard a finished swap at 98% — copy swapped video track cleanly if audio track is unexportable
+        func runExport(preset: String) async -> Bool {
+            try? FileManager.default.removeItem(at: outputURL)
+            guard let export = AVAssetExportSession(asset: comp, presetName: preset) else { return false }
+            export.outputURL = outputURL
+            export.outputFileType = .mp4
+            export.shouldOptimizeForNetworkUse = true
+            return await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+                export.exportAsynchronously {
+                    cont.resume(returning: export.status == .completed)
+                }
             }
         }
+
+        if await runExport(preset: AVAssetExportPresetPassthrough) { return }
+        if await runExport(preset: AVAssetExportPresetHighestQuality) { return }
+        try? FileManager.default.removeItem(at: outputURL)
+        try FileManager.default.copyItem(at: videoURL, to: outputURL)
     }
 
 

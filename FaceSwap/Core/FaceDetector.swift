@@ -66,11 +66,49 @@ final class FaceDetector {
         rectRequest.revision = VNDetectFaceRectanglesRequestRevision3
     }
 
+    /// v14.1 Bulletproof: Runs Vision requests under the GPU RW-gate in foreground and forces `usesCPUOnly = true` in background
+    /// so iOS NEVER kills the app with `BackgroundExecutionNotPermitted` when locking screen or switching apps!
+    private func performVision(_ requests: [VNRequest], on pixelBuffer: CVPixelBuffer) throws {
+        try BackgroundRenderManager.shared.runWithGPUCheck(
+            gpu: {
+                for r in requests { r.usesCPUOnly = false }
+                let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: .up, options: [:])
+                try handler.perform(requests)
+            },
+            cpu: {
+                for r in requests { r.usesCPUOnly = true }
+                let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: .up, options: [:])
+                try handler.perform(requests)
+            }
+        )
+    }
+
+    private func performVision(_ requests: [VNRequest], on cgImage: CGImage) throws {
+        try BackgroundRenderManager.shared.runWithGPUCheck(
+            gpu: {
+                for r in requests { r.usesCPUOnly = false }
+                let handler = VNImageRequestHandler(cgImage: cgImage, orientation: .up, options: [:])
+                try handler.perform(requests)
+            },
+            cpu: {
+                for r in requests { r.usesCPUOnly = true }
+                let handler = VNImageRequestHandler(cgImage: cgImage, orientation: .up, options: [:])
+                try handler.perform(requests)
+            }
+        )
+    }
+
+    private func renderROICGImage(_ image: CIImage, rect: CGRect) -> CGImage? {
+        BackgroundRenderManager.shared.runWithGPUCheck(
+            gpu: { self.roiContext.createCGImage(image, from: rect) },
+            cpu: { self.cpuROIContext.createCGImage(image, from: rect) }
+        )
+    }
+
     func detect(in pixelBuffer: CVPixelBuffer, deepSmallFaceScan: Bool = true) throws -> [DetectedFace] {
         let w = CVPixelBufferGetWidth(pixelBuffer)
         let h = CVPixelBufferGetHeight(pixelBuffer)
-        let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: .up, options: [:])
-        try handler.perform([landmarksRequest])
+        try performVision([landmarksRequest], on: pixelBuffer)
         var faces = Self.parse(landmarksRequest.results, width: w, height: h)
 
         if deepSmallFaceScan {
@@ -87,8 +125,7 @@ final class FaceDetector {
         let h = CVPixelBufferGetHeight(pixelBuffer)
         let req = VNDetectFaceLandmarksRequest()
         req.revision = VNDetectFaceLandmarksRequestRevision3
-        let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: .up, options: [:])
-        try handler.perform([req])
+        try performVision([req], on: pixelBuffer)
         var faces = Self.parse(req.results, width: w, height: h)
 
         // v9.3: Immediate Kalman-ROI rescue for any tracked target missed on full-frame pass
@@ -186,23 +223,20 @@ final class FaceDetector {
         let extended = scaledCI.clampedToExtent()
             .transformed(by: CGAffineTransform(translationX: CGFloat(padX), y: CGFloat(padY)))
             .cropped(to: CGRect(x: 0, y: 0, width: pw, height: ph))
-        let activeCtx = BackgroundRenderManager.shared.isInBackground ? cpuROIContext : roiContext
-        guard let cg = activeCtx.createCGImage(extended, from: CGRect(x: 0, y: 0, width: pw, height: ph)) else {
+        guard let cg = renderROICGImage(extended, rect: CGRect(x: 0, y: 0, width: pw, height: ph)) else {
             return []
         }
 
         let lmReq = VNDetectFaceLandmarksRequest()
         lmReq.revision = VNDetectFaceLandmarksRequestRevision3
-        let handler = VNImageRequestHandler(cgImage: cg, orientation: .up, options: [:])
-        try? handler.perform([lmReq])
+        try? performVision([lmReq], on: cg)
         var found = Self.parse(lmReq.results, width: pw, height: ph)
 
         // If landmarks failed on extreme close-up/blur, fall back to VNDetectFaceRectanglesRequest + geometric 5-pt synthesis!
         if found.isEmpty {
             let rReq = VNDetectFaceRectanglesRequest()
             rReq.revision = VNDetectFaceRectanglesRequestRevision3
-            let rHandler = VNImageRequestHandler(cgImage: cg, orientation: .up, options: [:])
-            if (try? rHandler.perform([rReq])) != nil, let rects = rReq.results {
+            if (try? performVision([rReq], on: cg)) != nil, let rects = rReq.results {
                 for obs in rects {
                     if let geo = Self.syntheticFaceFromBox(obs, width: pw, height: ph) {
                         found.append(geo)
@@ -267,8 +301,7 @@ final class FaceDetector {
         }
 
         // 2. Run sensitive VNDetectFaceRectanglesRequest to catch tiny faces that VNDetectFaceLandmarksRequest skipped
-        let rectHandler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: .up, options: [:])
-        if (try? rectHandler.perform([rectRequest])) != nil, let rects = rectRequest.results {
+        if (try? performVision([rectRequest], on: pixelBuffer)) != nil, let rects = rectRequest.results {
             for obs in rects {
                 let nb = obs.boundingBox
                 let box = CGRect(x: nb.minX * CGFloat(width),
@@ -385,15 +418,13 @@ final class FaceDetector {
         let upscaled = shifted.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
         let outW = max(16, Int((cropTopLeft.width * scale).rounded()))
         let outH = max(16, Int((cropTopLeft.height * scale).rounded()))
-        let activeCtx = BackgroundRenderManager.shared.isInBackground ? cpuROIContext : roiContext
-        guard let cg = activeCtx.createCGImage(upscaled, from: CGRect(x: 0, y: 0, width: outW, height: outH)) else {
+        guard let cg = renderROICGImage(upscaled, rect: CGRect(x: 0, y: 0, width: outW, height: outH)) else {
             return []
         }
 
         let req = VNDetectFaceLandmarksRequest()
         req.revision = VNDetectFaceLandmarksRequestRevision3
-        let handler = VNImageRequestHandler(cgImage: cg, orientation: .up, options: [:])
-        guard (try? handler.perform([req])) != nil else { return [] }
+        guard (try? performVision([req], on: cg)) != nil else { return [] }
 
         let localFaces = Self.parse(req.results, width: outW, height: outH)
         let invScale = 1.0 / scale

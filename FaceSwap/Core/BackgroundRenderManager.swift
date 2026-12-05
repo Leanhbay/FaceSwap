@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import UIKit
 import AVFoundation
 import MediaPlayer
@@ -14,12 +15,26 @@ final class BackgroundRenderManager {
 
     private let stateLock = NSLock()
     private var _isInBackground: Bool = false
+    /// v14.1 Bulletproof: Readers-Writer GPU gate. Multiple foreground GPU/ANE/Vision ops run concurrently
+    /// under rdlock; `willResignActive` acquires wrlock briefly to drain in-flight GPU work before iOS revokes GPU!
+    private let gpuRWLock: UnsafeMutablePointer<pthread_rwlock_t>
 
     var isInBackground: Bool {
         stateLock.lock()
         let v = _isInBackground
         stateLock.unlock()
         return v
+    }
+
+    /// Runs `gpu` safely while foregrounded (protected against mid-op background revocation) or `cpu` when in background.
+    func runWithGPUCheck<T>(gpu: () throws -> T, cpu: () throws -> T) rethrows -> T {
+        pthread_rwlock_rdlock(gpuRWLock)
+        if isInBackground {
+            pthread_rwlock_unlock(gpuRWLock)
+            return try cpu()
+        }
+        defer { pthread_rwlock_unlock(gpuRWLock) }
+        return try gpu()
     }
 
     private var bgTaskID: UIBackgroundTaskIdentifier = .invalid
@@ -37,6 +52,9 @@ final class BackgroundRenderManager {
     private let progressNotifID = "faceswap.bg.progress"
 
     private init() {
+        gpuRWLock = UnsafeMutablePointer<pthread_rwlock_t>.allocate(capacity: 1)
+        gpuRWLock.initialize(to: pthread_rwlock_t())
+        pthread_rwlock_init(gpuRWLock, nil)
         NotificationCenter.default.addObserver(
             self, selector: #selector(handleWillResignActive),
             name: UIApplication.willResignActiveNotification, object: nil
@@ -82,6 +100,9 @@ final class BackgroundRenderManager {
         stateLock.lock()
         _isInBackground = true
         stateLock.unlock()
+        // Drain any in-flight foreground Metal / CoreML / Vision GPU op before iOS revokes GPU access.
+        pthread_rwlock_wrlock(gpuRWLock)
+        pthread_rwlock_unlock(gpuRWLock)
         if persistentAlwaysOn || isActive {
             if audioEngine?.isRunning != true { startSilentAudioKeepAlive() }
             renewBackgroundTask()
@@ -176,9 +197,8 @@ final class BackgroundRenderManager {
             self.lastETA = nil
             UIApplication.shared.isIdleTimerDisabled = true
 
-            self.bgTaskID = UIApplication.shared.beginBackgroundTask(withName: "FaceSwapProRender") { [weak self] in
-                self?.endBackgroundTaskOnly()
-            }
+            // v14.1: Always end any prior bgTaskID before opening a new one (prevents iOS 30s watchdog kill!).
+            self.renewBackgroundTask()
 
             if keepAliveAudio {
                 self.startSilentAudioKeepAlive()

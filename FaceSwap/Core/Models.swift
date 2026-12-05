@@ -4,10 +4,68 @@ import CoreVideo
 import CoreGraphics
 
 /// ArcFace (w600k_r50) -> 512-d L2-normalized identity embedding.
-final class ArcFace {
-    private let model: MLModel
-    private let modelURL: URL
+/// v14.1 Bulletproof: Single-copy Core ML model holder that NEVER keeps GPU/ANE & CPU models in RAM simultaneously!
+/// Releases foreground GPU/ANE copy before loading `.cpuOnly` in background (prevents Jetsam RAM doubling),
+/// and synchronizes foreground inference under `BackgroundRenderManager.shared.runWithGPUCheck`.
+final class BackgroundSafeMLModel {
+    private let url: URL
+    private let fgUnits: MLComputeUnits
+    private let lock = NSLock()
+    private var fgModel: MLModel?
     private var cpuModel: MLModel?
+    let modelDescription: MLModelDescription
+
+    init(url: URL, foregroundUnits: MLComputeUnits) throws {
+        self.url = url
+        self.fgUnits = foregroundUnits
+        let inBg = BackgroundRenderManager.shared.isInBackground
+        let cfg = MLModelConfiguration()
+        cfg.computeUnits = inBg ? .cpuOnly : foregroundUnits
+        let m = try MLModel(contentsOf: url, configuration: cfg)
+        self.modelDescription = m.modelDescription
+        if inBg { self.cpuModel = m } else { self.fgModel = m }
+    }
+
+    func prediction(from provider: MLFeatureProvider) throws -> MLFeatureProvider {
+        try BackgroundRenderManager.shared.runWithGPUCheck(
+            gpu: {
+                let m = try self.loadForeground()
+                return try m.prediction(from: provider)
+            },
+            cpu: {
+                let m = try self.loadCPU()
+                return try m.prediction(from: provider)
+            }
+        )
+    }
+
+    private func loadForeground() throws -> MLModel {
+        lock.lock()
+        defer { lock.unlock() }
+        if let m = fgModel { return m }
+        cpuModel = nil
+        let cfg = MLModelConfiguration()
+        cfg.computeUnits = fgUnits
+        let m = try MLModel(contentsOf: url, configuration: cfg)
+        fgModel = m
+        return m
+    }
+
+    private func loadCPU() throws -> MLModel {
+        lock.lock()
+        defer { lock.unlock() }
+        if let m = cpuModel { return m }
+        fgModel = nil
+        let cfg = MLModelConfiguration()
+        cfg.computeUnits = .cpuOnly
+        let m = try MLModel(contentsOf: url, configuration: cfg)
+        cpuModel = m
+        return m
+    }
+}
+
+final class ArcFace {
+    private let model: BackgroundSafeMLModel
     private let inputName: String
     private let outputName: String
     private var inputArray: MLMultiArray
@@ -16,12 +74,8 @@ final class ArcFace {
     static let inputSize = 112
 
     init(url: URL) throws {
-        self.modelURL = url
-        let cfg = MLModelConfiguration()
-        // v12.0: ResNet-50 runs 3x faster on Apple Neural Engine (.all) in foreground; lazy .cpuOnly mirror in background!
-        cfg.computeUnits = .all
         do {
-            model = try MLModel(contentsOf: url, configuration: cfg)
+            model = try BackgroundSafeMLModel(url: url, foregroundUnits: .all)
         } catch {
             throw ModelError.loadFailed("w600k_r50")
         }
@@ -66,17 +120,7 @@ final class ArcFace {
 
         MLUtil.fill(inputArray, with: buf)
         let provider = try MLDictionaryFeatureProvider(dictionary: [inputName: MLFeatureValue(multiArray: inputArray)])
-        let activeModel: MLModel
-        if BackgroundRenderManager.shared.isInBackground {
-            if cpuModel == nil {
-                let cpuCfg = MLModelConfiguration(); cpuCfg.computeUnits = .cpuOnly
-                cpuModel = try? MLModel(contentsOf: modelURL, configuration: cpuCfg)
-            }
-            activeModel = cpuModel ?? model
-        } else {
-            activeModel = model
-        }
-        let result = try activeModel.prediction(from: provider)
+        let result = try model.prediction(from: provider)
         guard let arr = result.featureValue(for: outputName)?.multiArrayValue else {
             throw ModelError.badIO("arcface output")
         }
@@ -94,9 +138,7 @@ final class ArcFace {
 final class HyperSwapper {
     static let faceSize = 256
 
-    private let model: MLModel
-    private let modelURL: URL
-    private var cpuModel: MLModel?
+    private let model: BackgroundSafeMLModel
     private let targetName: String
     private let sourceName: String
     private let faceOutName: String
@@ -106,12 +148,8 @@ final class HyperSwapper {
     private var sourceArray: MLMultiArray
 
     init(url: URL) throws {
-        let cfg = MLModelConfiguration()
-        self.modelURL = url
-        // Use Metal GPU + CPU in foreground; lazy `.cpuOnly` mirror runs seamlessly in background!
-        cfg.computeUnits = .cpuAndGPU
         do {
-            model = try MLModel(contentsOf: url, configuration: cfg)
+            model = try BackgroundSafeMLModel(url: url, foregroundUnits: .cpuAndGPU)
         } catch {
             throw ModelError.loadFailed("hyperswap_256")
         }
@@ -201,17 +239,7 @@ final class HyperSwapper {
             targetName: MLFeatureValue(multiArray: targetArray),
             sourceName: MLFeatureValue(multiArray: sourceArray)
         ])
-        let activeModel: MLModel
-        if BackgroundRenderManager.shared.isInBackground {
-            if cpuModel == nil {
-                let cpuCfg = MLModelConfiguration(); cpuCfg.computeUnits = .cpuOnly
-                cpuModel = try? MLModel(contentsOf: modelURL, configuration: cpuCfg)
-            }
-            activeModel = cpuModel ?? model
-        } else {
-            activeModel = model
-        }
-        let result = try activeModel.prediction(from: provider)
+        let result = try model.prediction(from: provider)
         guard let fArr = result.featureValue(for: faceOutName)?.multiArrayValue else {
             throw ModelError.badIO("hyperswap face output")
         }
@@ -384,20 +412,15 @@ final class FaceSwapper {
 /// LiveFaceCam GPEN-BFR-256 (or GFPGAN 512) Core ML Face Detail Enhancer.
 final class FaceEnhancer {
     let inputSize: Int
-    private let model: MLModel
-    private let modelURL: URL
-    private var cpuModel: MLModel?
+    private let model: BackgroundSafeMLModel
     private let inputName: String
     private let outputName: String
     private var inputArray: MLMultiArray
 
     init(url: URL) throws {
-        let cfg = MLModelConfiguration()
         // GPEN-BFR-256 (StyleGAN2) can overflow FP16 on ANE causing black oval patches;
-        // .cpuAndGPU runs smoothly on Apple Metal GPU with zero FP16 black-face corruption!
-        self.modelURL = url
-        cfg.computeUnits = .cpuAndGPU
-        model = try MLModel(contentsOf: url, configuration: cfg)
+        // .cpuAndGPU runs smoothly on Apple Metal GPU, switching single-copy to .cpuOnly in background!
+        model = try BackgroundSafeMLModel(url: url, foregroundUnits: .cpuAndGPU)
         guard let inp = model.modelDescription.inputDescriptionsByName.first,
               let out = model.modelDescription.outputDescriptionsByName.first else {
             throw ModelError.badIO("enhancer")
@@ -424,17 +447,7 @@ final class FaceEnhancer {
 
         MLUtil.fill(inputArray, with: norm)
         let provider = try MLDictionaryFeatureProvider(dictionary: [inputName: MLFeatureValue(multiArray: inputArray)])
-        let activeEnh: MLModel
-        if BackgroundRenderManager.shared.isInBackground {
-            if cpuModel == nil {
-                let cpuCfg = MLModelConfiguration(); cpuCfg.computeUnits = .cpuOnly
-                cpuModel = try? MLModel(contentsOf: modelURL, configuration: cpuCfg)
-            }
-            activeEnh = cpuModel ?? model
-        } else {
-            activeEnh = model
-        }
-        let res = try activeEnh.prediction(from: provider)
+        let res = try model.prediction(from: provider)
         guard let arr = res.featureValue(for: outputName)?.multiArrayValue else {
             return (up, dstSize)
         }
@@ -470,9 +483,7 @@ final class FaceEnhancer {
 /// [13] CodeFormer (NeurIPS 2022) Transformer Codebook Face Restorer with controllable Fidelity Weight `w` (0...1).
 /// Ideal for dark, blurry, or heavily compressed video; automatically switches to `.cpuOnly` in background!
 final class CodeFormerRestorer {
-    private let model: MLModel
-    private let modelURL: URL
-    private var cpuModel: MLModel?
+    private let model: BackgroundSafeMLModel
     private let imageInName: String
     private let weightInName: String?
     private let outputName: String
@@ -480,10 +491,7 @@ final class CodeFormerRestorer {
     private var weightArray: MLMultiArray?
 
     init(url: URL) throws {
-        self.modelURL = url
-        let cfg = MLModelConfiguration()
-        cfg.computeUnits = .cpuAndGPU
-        self.model = try MLModel(contentsOf: url, configuration: cfg)
+        self.model = try BackgroundSafeMLModel(url: url, foregroundUnits: .cpuAndGPU)
 
         var imgN: String?
         var wN: String?
@@ -524,18 +532,7 @@ final class CodeFormerRestorer {
             dict[wN] = MLFeatureValue(multiArray: wArr)
         }
         let provider = try MLDictionaryFeatureProvider(dictionary: dict)
-        let activeModel: MLModel
-        if BackgroundRenderManager.shared.isInBackground {
-            if cpuModel == nil {
-                let c = MLModelConfiguration(); c.computeUnits = .cpuOnly
-                cpuModel = try? MLModel(contentsOf: modelURL, configuration: c)
-            }
-            activeModel = cpuModel ?? model
-        } else {
-            activeModel = model
-        }
-
-        let res = try activeModel.prediction(from: provider)
+        let res = try model.prediction(from: provider)
         guard let arr = res.featureValue(for: outputName)?.multiArrayValue else { return (up, dstSize) }
         var out = MLUtil.readFloats(arr)
         guard out.count >= n else { return (up, dstSize) }
@@ -569,9 +566,7 @@ final class CodeFormerRestorer {
 /// partially cropped edge faces, heavy profiles, and low-light faces missed by Apple Vision.
 /// Automatically switches to `.cpuOnly` mirror when rendering in iOS background.
 final class SCRFDDetector {
-    private let model: MLModel
-    private let modelURL: URL
-    private var cpuModel: MLModel?
+    private let model: BackgroundSafeMLModel
     private let inputName: String
     private let inputSize: Int
     private let inputCHW: Bool
@@ -587,10 +582,7 @@ final class SCRFDDetector {
     private let heads: [StrideHead]
 
     init(url: URL) throws {
-        self.modelURL = url
-        let cfg = MLModelConfiguration()
-        cfg.computeUnits = .all
-        self.model = try MLModel(contentsOf: url, configuration: cfg)
+        self.model = try BackgroundSafeMLModel(url: url, foregroundUnits: .all)
 
         guard let inp = model.modelDescription.inputDescriptionsByName.first else {
             throw ModelError.badIO("scrfd_10g input")
@@ -633,14 +625,7 @@ final class SCRFDDetector {
         self.heads = parsedHeads
     }
 
-    private func activeModel() -> MLModel {
-        if BackgroundRenderManager.shared.isInBackground {
-            if cpuModel == nil {
-                let c = MLModelConfiguration(); c.computeUnits = .cpuOnly
-                cpuModel = try? MLModel(contentsOf: modelURL, configuration: c)
-            }
-            return cpuModel ?? model
-        }
+    private func activeModel() -> BackgroundSafeMLModel {
         return model
     }
 

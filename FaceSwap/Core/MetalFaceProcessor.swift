@@ -65,12 +65,40 @@ final class MetalFaceProcessor {
         guard orig.count == plane * 3, gen.count == plane * 3, mask.count == plane else { return }
 
         // iOS forbids Metal GPU commands in background -> run full-parity CPU path so every step keeps working!
-        if BackgroundRenderManager.shared.isInBackground || device == nil || queue == nil || postPSO == nil {
+        if device == nil || queue == nil || postPSO == nil {
             processOnCPU(orig: orig, gen: &gen, mask: mask, size: size,
                          colorMatch: colorMatch, sharpenAmount: sharpenAmount,
                          brightness: brightness, warmth: warmth, grainAmount: grainAmount)
             return
         }
+        let ranOnGPU: Bool = BackgroundRenderManager.shared.runWithGPUCheck(gpu: {
+            self.processOnGPU(orig: orig, gen: &gen, mask: mask, size: size,
+                              colorMatch: colorMatch, sharpenAmount: sharpenAmount,
+                              skinSmooth: skinSmooth, brightness: brightness,
+                              warmth: warmth, grainAmount: grainAmount, targetIndex: targetIndex)
+            return true
+        }, cpu: {
+            return false
+        })
+        if !ranOnGPU {
+            processOnCPU(orig: orig, gen: &gen, mask: mask, size: size,
+                         colorMatch: colorMatch, sharpenAmount: sharpenAmount,
+                         brightness: brightness, warmth: warmth, grainAmount: grainAmount)
+        }
+    }
+
+    private func processOnGPU(orig: [Float],
+                              gen: inout [Float],
+                              mask: [Float],
+                              size: Int,
+                              colorMatch: Bool,
+                              sharpenAmount: Float,
+                              skinSmooth: Float,
+                              brightness: Float,
+                              warmth: Float,
+                              grainAmount: Float,
+                              targetIndex: Int) {
+        let plane = size * size
         guard let dev = device, let q = queue, let pso = postPSO else { return }
 
         let (rawOM, rawOS, rawGM, rawGS) = Self.computeSkinLabStats(orig: orig, gen: gen, mask: mask, size: size)
