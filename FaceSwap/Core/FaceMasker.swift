@@ -788,12 +788,16 @@ final class FaceFusionMasker {
                     let q = min(max(meanA[i] * guide[i] + meanB[i], 0.0), 1.0)
                     m = m * 0.30 + q * 0.70
                 }
-                // Protect floating dark hair strands on forehead (y < 0.30) and side cheeks (x < 0.22 or x > 0.78)
+                // v17.3: Crisp hair cutout on forehead (y < 0.30) AND widened side-cheek margins (x < 0.25 or x > 0.75)
                 let xn = Float(x) * invS
-                let inHairZone = (yn < 0.30) || (xn < 0.22) || (xn > 0.78)
-                if inHairZone && m > 0.02 && guide[i] < hairLumaCut {
-                    let darkness = min(max((hairLumaCut - guide[i]) / 0.14, 0.0), 1.0)
-                    m *= (1.0 - darkness * 0.92)
+                let inForeheadHair = (yn < 0.30)
+                let inSideHair = (xn < 0.25) || (xn > 0.75)
+                if (inForeheadHair || inSideHair) && m > 0.02 {
+                    let localCut = inSideHair ? max(0.18, skinLuma - 0.19) : hairLumaCut
+                    if guide[i] < localCut {
+                        let darkness = min(max((localCut - guide[i]) / 0.12, 0.0), 1.0)
+                        m *= (1.0 - darkness * 0.94)
+                    }
                 }
                 mask[i] = m
             }

@@ -730,13 +730,11 @@ enum CinemaVFXEngine {
         let plane = size * size
         guard mask.count == plane else { return }
         let absYaw = abs(yawDeg)
-        let absPitch = abs(pitchDeg)
-        guard absYaw > 10.0 || absPitch > 10.0 else { return }
-
         let invS = 1.0 / Float(size)
-        let yawStrength = Float(min(1.0, max(0.0, (absYaw - 10.0) / 36.0)))
-        let pitchDown = Float(min(1.0, max(0.0, (-pitchDeg - 10.0) / 28.0)))
-        let pitchUp = Float(min(1.0, max(0.0, (pitchDeg - 12.0) / 28.0)))
+        let yawStrength = Float(min(1.0, max(0.0, (absYaw - 8.0) / 36.0)))
+        // v17.3: Always keep a subtle baseline chin-edge hug (0.28) even at 0..10 deg pitch so chin NEVER forms a double-edge seam!
+        let pitchDown = max(0.28, Float(min(1.0, max(0.0, (-pitchDeg - 5.0) / 26.0))))
+        let pitchUp = max(0.28, Float(min(1.0, max(0.0, (pitchDeg - 5.0) / 26.0))))
 
         for y in 0..<size {
             let yn = Float(y) * invS
