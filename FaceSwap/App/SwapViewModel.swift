@@ -101,6 +101,7 @@ final class SwapViewModel: ObservableObject {
     func applyCinemaPreset(_ preset: CinemaPreset) {
         activePreset = preset
         var o = SwapOptions()
+        o.speedMode = options.speedMode
         o.trimStartSeconds = options.trimStartSeconds
         o.trimEndSeconds = options.trimEndSeconds
         o.sceneMarkers = options.sceneMarkers
