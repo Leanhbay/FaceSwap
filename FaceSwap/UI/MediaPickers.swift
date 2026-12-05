@@ -25,23 +25,6 @@ struct VideoPicker: UIViewControllerRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator(onPick: onPick) }
 
 
-    /// v13.3 Fast ImageIO Thumbnail Decoder: decodes HEIC/ProRAW/HDR/48MP photos directly at <= 1600px
-    /// in hardware without ever allocating a 192 MB full-resolution bitmap (0 lag, 0 OOM!).
-    private static func decodeFastImage(from data: Data, maxPixel: Int = 1600) -> UIImage? {
-        let cfData = data as CFData
-        guard let src = CGImageSourceCreateWithData(cfData, nil) else { return UIImage(data: data) }
-        let opts: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: maxPixel,
-            kCGImageSourceShouldCacheImmediately: true
-        ]
-        if let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) {
-            return UIImage(cgImage: cg, scale: 1.0, orientation: .up)
-        }
-        return UIImage(data: data)
-    }
-
     final class Coordinator: NSObject, PHPickerViewControllerDelegate {
         let onPick: (URL) -> Void
         init(onPick: @escaping (URL) -> Void) { self.onPick = onPick }
@@ -87,6 +70,23 @@ struct ImagePicker: UIViewControllerRepresentable {
     }
 
     func makeCoordinator() -> Coordinator { Coordinator(onPick: onPick) }
+
+    /// v13.3 Fast ImageIO Thumbnail Decoder: decodes HEIC/ProRAW/HDR/48MP photos directly at <= 1600px
+    /// in hardware without ever allocating a 192 MB full-resolution bitmap (0 lag, 0 OOM!).
+    private static func decodeFastImage(from data: Data, maxPixel: Int = 1600) -> UIImage? {
+        let cfData = data as CFData
+        guard let src = CGImageSourceCreateWithData(cfData, nil) else { return UIImage(data: data) }
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixel,
+            kCGImageSourceShouldCacheImmediately: true
+        ]
+        if let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) {
+            return UIImage(cgImage: cg, scale: 1.0, orientation: .up)
+        }
+        return UIImage(data: data)
+    }
 
     final class Coordinator: NSObject, PHPickerViewControllerDelegate {
         var onPick: (UIImage) -> Void
