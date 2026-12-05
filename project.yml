@@ -2,7 +2,7 @@ name: FaceSwap
 options:
   bundleIdPrefix: com.leanhbay
   deploymentTarget:
-    iOS: "16.0"
+    iOS: "17.0"
   createIntermediateGroups: true
   groupSortPosition: top
 
@@ -13,9 +13,14 @@ settings:
     SWIFT_VERSION: "5.9"
     CLANG_CXX_LANGUAGE_STANDARD: "gnu++17"
     CLANG_CXX_LIBRARY: "libc++"
-    IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+    IPHONEOS_DEPLOYMENT_TARGET: "17.0"
     ENABLE_BITCODE: NO
     SWIFT_OPTIMIZATION_LEVEL: "-O"
+
+packages:
+  MatAnyone2Kit:
+    url: https://github.com/flowtyone/MatAnyone2Kit
+    branch: main
 
 targets:
   FaceSwap:
@@ -24,11 +29,13 @@ targets:
     sources:
       - path: FaceSwap
         excludes:
-          - "Resources/Models/*"
-      - path: FaceSwap/Resources/Models/w600k_r50.mlpackage
-        type: file
-        buildPhase: resources
-        optional: true
+          - "Resources/Models/.gitkeep"
+          - "**/H"
+          - "**/F"
+          - "**/G"
+    dependencies:
+      - package: MatAnyone2Kit
+        product: MatAnyoneKitCoreML
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.leanhbay.faceswap.pro
@@ -56,7 +63,7 @@ targets:
           - UIInterfaceOrientationPortraitUpsideDown
         NSPhotoLibraryUsageDescription: "Cần truy cập thư viện Ảnh để chọn ảnh khuôn mặt đa góc và video cần hoán đổi offline."
         NSPhotoLibraryAddUsageDescription: "Cần quyền lưu video kết quả vào thư viện Ảnh."
-        NSCameraUsageDescription: "Cho phép chụp trực tiếp ảnh khuôn mặt đa góc để tăng độ chính xác 3D."
+        NSCameraUsageDescription: "Cho phép sử dụng camera để hoán đổi khuôn mặt trực tiếp theo thời gian thực."
         UIApplicationSupportsIndirectInputEvents: true
         UIStatusBarStyle: UIStatusBarStyleLightContent
         UIFileSharingEnabled: true
