@@ -879,6 +879,7 @@ final class VideoPipeline {
                                             ImageOps.perPartTemporalStabilize(current: &face, previous: prev, size: 512)
                                         }
                                         prevFaceCache[m.targetIndex] = face
+                                        prevOrigCache[m.targetIndex] = orig512
                                         if options.colorMatch {
                                             CinemaVFXEngine.applyLocalContrastNorm(orig: orig512, gen: &face, mask: mask, size: 512, strength: 0.32)
                                         }

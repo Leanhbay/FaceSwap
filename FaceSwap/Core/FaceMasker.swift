@@ -755,7 +755,7 @@ final class FaceFusionMasker {
                                 + mask256[idx - s] + mask256[idx + s]) * 0.125
             }
         }
-        return size == s ? smooth256 : Self.resizeMask(smooth256, from: s, to: size)
+        return size == s ? smooth256 : Self.resizeMask(smooth256, fromSize: s, toSize: size)
     }
 }
 
