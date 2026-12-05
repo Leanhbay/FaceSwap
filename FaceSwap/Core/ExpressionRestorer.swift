@@ -397,7 +397,7 @@ final class ExpressionRestorer {
         return (outSide == size) ? planar : Self.resizePlanar(planar, from: outSide, to: size)
     }
 
-    private func extractMotion(_ model: MLModel, arr: MLMultiArray, planar256: [Float]) -> MotionBundle? {
+    private func extractMotion(_ model: BackgroundSafeMLModel, arr: MLMultiArray, planar256: [Float]) -> MotionBundle? {
         MLUtil.fill(arr, with: planar256)
         guard let prov = try? MLDictionaryFeatureProvider(dictionary: [motionInName: MLFeatureValue(multiArray: arr)]),
               let res = try? model.prediction(from: prov) else {
