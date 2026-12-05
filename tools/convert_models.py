@@ -68,6 +68,9 @@ GPEN256_URLS = [
     "https://huggingface.co/hacksider/deep-live-cam/resolve/main/GPEN-BFR-256.onnx",
 ]
 SPAN_X4_URLS = ["https://huggingface.co/facefusion/models-3.0.0/resolve/main/span_kendata_x4.onnx"]
+FACE_MESH_478_URLS = [
+    "https://huggingface.co/senty-au/face_landmarks_detector-ONNX/resolve/main/onnx/model.onnx",
+]
 CODEFORMER_URLS = ["https://huggingface.co/facefusion/models-3.0.0/resolve/main/codeformer.onnx"]
 
 LP_FEATURE_URLS = ["https://huggingface.co/facefusion/models-3.0.0/resolve/main/live_portrait_feature_extractor.onnx"]
@@ -694,6 +697,9 @@ def main():
 
     # 4. BiSeNet ResNet-34/18 19-Class Face Parser (~45 MB FP16 ANE)
     try_optional_model(BISENET_URLS, work / "bisenet.onnx", out / "bisenet_18.mlpackage", size=512, min_bytes=30_000_000, out_root=out)
+
+    # 4b. MediaPipe Face Landmarker 478-Point 3D Mesh + 10 Iris Points (~2.5 MB FP16 ANE, ~2ms/frame!)
+    try_optional_model(FACE_MESH_478_URLS, work / "face_mesh_478.onnx", out / "face_mesh_478.mlpackage", size=256, min_bytes=2_000_000, out_root=out, allow_fp32_fallback=False)
 
     # 5. SPAN Kendata x4 (~1 MB FP16 ANE — used for still photos & optional manual super-res)
     try_optional_model(SPAN_X4_URLS, work / "span_kendata_x4.onnx", out / "span_x4.mlpackage", size=128, min_bytes=500_000, out_root=out, expect_non_black=True)
