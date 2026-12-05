@@ -1,39 +1,42 @@
 import SwiftUI
 
-/// iOS 26 / 27 Liquid Glass Ambient Background with soft refracting aurora orbs.
+/// v14.3 Liquid Glass Pro Backdrop: GPU-lightweight specular radial aurora (zero heavy Gaussian blur passes!).
 struct LiquidGlassBackdrop: View {
     var body: some View {
         ZStack {
             LinearGradient(
                 colors: [
-                    Color(red: 0.04, green: 0.06, blue: 0.12),
-                    Color(red: 0.07, green: 0.08, blue: 0.17),
-                    Color(red: 0.04, green: 0.05, blue: 0.10)
+                    Color(red: 0.035, green: 0.050, blue: 0.105),
+                    Color(red: 0.055, green: 0.068, blue: 0.145),
+                    Color(red: 0.030, green: 0.040, blue: 0.085)
                 ],
                 startPoint: .topLeading,
                 endPoint: .bottomTrailing
             )
-            Circle()
-                .fill(Color(red: 0.18, green: 0.56, blue: 1.0).opacity(0.24))
-                .frame(width: 300, height: 300)
-                .blur(radius: 85)
-                .offset(x: -110, y: -260)
-            Circle()
-                .fill(Color(red: 0.58, green: 0.28, blue: 0.98).opacity(0.20))
-                .frame(width: 280, height: 280)
-                .blur(radius: 90)
-                .offset(x: 130, y: -60)
-            Circle()
-                .fill(Color(red: 0.10, green: 0.82, blue: 0.78).opacity(0.14))
-                .frame(width: 260, height: 260)
-                .blur(radius: 90)
-                .offset(x: -80, y: 280)
+            RadialGradient(
+                colors: [Color(red: 0.14, green: 0.62, blue: 1.0).opacity(0.22), Color.clear],
+                center: UnitPoint(x: 0.12, y: 0.08),
+                startRadius: 10,
+                endRadius: 340
+            )
+            RadialGradient(
+                colors: [Color(red: 0.52, green: 0.30, blue: 0.98).opacity(0.16), Color.clear],
+                center: UnitPoint(x: 0.92, y: 0.36),
+                startRadius: 10,
+                endRadius: 320
+            )
+            RadialGradient(
+                colors: [Color(red: 0.08, green: 0.85, blue: 0.76).opacity(0.12), Color.clear],
+                center: UnitPoint(x: 0.22, y: 0.88),
+                startRadius: 10,
+                endRadius: 300
+            )
         }
         .ignoresSafeArea()
     }
 }
 
-/// Multi-layered Liquid Glass surface modifier (frosted refraction + specular top-left rim + depth shadow).
+/// Multi-layered Liquid Glass surface (frosted refraction + crisp specular hairline rim + soft elevation).
 struct LiquidGlassCardModifier: ViewModifier {
     var cornerRadius: CGFloat = 20
     var tint: Color = .white
@@ -47,7 +50,11 @@ struct LiquidGlassCardModifier: ViewModifier {
                     RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                         .fill(
                             LinearGradient(
-                                colors: [tint.opacity(0.11), tint.opacity(0.03), Color.clear],
+                                colors: [
+                                    tint.opacity(0.10),
+                                    tint.opacity(0.03),
+                                    Color.black.opacity(0.08)
+                                ],
                                 startPoint: .topLeading,
                                 endPoint: .bottomTrailing
                             )
@@ -60,17 +67,17 @@ struct LiquidGlassCardModifier: ViewModifier {
                     .stroke(
                         LinearGradient(
                             colors: [
-                                Color.white.opacity(0.42),
-                                Color.white.opacity(0.10),
-                                Color.cyan.opacity(0.20)
+                                Color.white.opacity(0.38),
+                                Color.white.opacity(0.09),
+                                Color.cyan.opacity(0.18)
                             ],
                             startPoint: .topLeading,
                             endPoint: .bottomTrailing
                         ),
-                        lineWidth: 0.9
+                        lineWidth: 0.8
                     )
             )
-            .shadow(color: Color.black.opacity(0.28), radius: 14, x: 0, y: 8)
+            .shadow(color: Color.black.opacity(0.24), radius: 12, x: 0, y: 6)
     }
 }
 
@@ -88,8 +95,8 @@ struct LiquidGlassPillModifier: ViewModifier {
                             .fill(
                                 LinearGradient(
                                     colors: isActive
-                                        ? [accent.opacity(0.32), accent.opacity(0.12)]
-                                        : [Color.white.opacity(0.08), Color.white.opacity(0.02)],
+                                        ? [accent.opacity(0.38), accent.opacity(0.16)]
+                                        : [Color.white.opacity(0.07), Color.white.opacity(0.02)],
                                     startPoint: .topLeading,
                                     endPoint: .bottomTrailing
                                 )
@@ -101,14 +108,51 @@ struct LiquidGlassPillModifier: ViewModifier {
                     .stroke(
                         LinearGradient(
                             colors: isActive
-                                ? [Color.white.opacity(0.55), accent.opacity(0.55)]
-                                : [Color.white.opacity(0.24), Color.white.opacity(0.06)],
+                                ? [Color.white.opacity(0.58), accent.opacity(0.60)]
+                                : [Color.white.opacity(0.20), Color.white.opacity(0.06)],
                             startPoint: .topLeading,
                             endPoint: .bottomTrailing
                         ),
-                        lineWidth: 0.85
+                        lineWidth: 0.8
                     )
             )
+    }
+}
+
+/// Tactile spring scale button style for crisp iOS Liquid Glass responsiveness.
+struct LiquidGlassPressStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.97 : 1.0)
+            .opacity(configuration.isPressed ? 0.90 : 1.0)
+            .animation(.spring(response: 0.22, dampingFraction: 0.78), value: configuration.isPressed)
+    }
+}
+
+/// Luminous liquid-glow progress bar for real-time video/photo swap rendering.
+struct GlassProgressBar: View {
+    let value: Double
+    var accent: Color = .cyan
+
+    var body: some View {
+        GeometryReader { geo in
+            let clamped = min(max(value, 0), 1)
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(Color.white.opacity(0.10))
+                Capsule()
+                    .fill(
+                        LinearGradient(
+                            colors: [accent, Color(red: 0.28, green: 0.92, blue: 0.86)],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                    )
+                    .frame(width: max(8, geo.size.width * CGFloat(clamped)))
+                    .shadow(color: accent.opacity(0.55), radius: 5, x: 0, y: 0)
+            }
+        }
+        .frame(height: 6)
     }
 }
 

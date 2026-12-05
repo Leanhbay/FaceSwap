@@ -42,6 +42,7 @@ struct RootView: View {
     @State private var showOriginalPreview = false
     @State private var showTargetPhotoPicker = false
     @State private var mappingTargetID: UUID? = nil
+    @State private var showAdvancedTuning = false
 
     var body: some View {
         ZStack {
@@ -56,6 +57,7 @@ struct RootView: View {
                     VStack(spacing: 12) {
                         switch activeTab {
                         case .create:
+                            quickReadinessStrip
                             sourceAnglesCard
                             if !vm.savedFaces.isEmpty { quickSavedFacesStrip }
                             videoCard
@@ -282,37 +284,100 @@ struct RootView: View {
 
     private var glassHeader: some View {
         HStack(spacing: 10) {
-            HStack(spacing: 8) {
+            HStack(spacing: 9) {
                 ZStack {
-                    Circle()
-                        .fill(LinearGradient(colors: [Color.cyan.opacity(0.45), Color.blue.opacity(0.35)], startPoint: .topLeading, endPoint: .bottomTrailing))
-                        .frame(width: 30, height: 30)
-                    FSIcon(kind: .spark, size: 15, lineWidth: 1.8)
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .fill(LinearGradient(colors: [Color.cyan.opacity(0.60), Color.blue.opacity(0.45)], startPoint: .topLeading, endPoint: .bottomTrailing))
+                        .frame(width: 34, height: 34)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                .stroke(Color.white.opacity(0.42), lineWidth: 0.8)
+                        )
+                    FSIcon(kind: .spark, size: 16, lineWidth: 1.9)
                         .foregroundStyle(.white)
                 }
-                VStack(alignment: .leading, spacing: 1) {
+                VStack(alignment: .leading, spacing: 2) {
                     Text("FaceSwap Pro")
-                        .font(.system(size: 19, weight: .bold, design: .rounded))
+                        .font(.system(size: 18, weight: .bold, design: .rounded))
                         .foregroundStyle(.white)
-                    Text("FaceFusion Core ML · Offline")
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.55))
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(vm.phase == .processing ? Color.cyan : (vm.modelsReady ? Color.green : Color.orange))
+                            .frame(width: 6, height: 6)
+                        Text(vm.phase == .processing ? "Đang xử lý \(Int(vm.progress * 100))%" : (vm.modelsReady ? "Offline AI · Sẵn sàng" : "Thiếu model AI"))
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.65))
+                    }
                 }
             }
             Spacer()
             Button {
                 vm.reset()
-                activeTab = .create
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) { activeTab = .create }
             } label: {
-                FSIcon(kind: .reset, size: 14, lineWidth: 1.8)
-                    .foregroundStyle(.white.opacity(0.85))
-                    .frame(width: 34, height: 34)
-                    .liquidGlassPill(isActive: false)
+                HStack(spacing: 5) {
+                    FSIcon(kind: .reset, size: 12, lineWidth: 1.8)
+                    Text("Làm mới")
+                        .font(.system(size: 11, weight: .semibold))
+                }
+                .foregroundStyle(.white.opacity(0.86))
+                .padding(.horizontal, 11)
+                .padding(.vertical, 7)
+                .liquidGlassPill(isActive: false)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(LiquidGlassPressStyle())
         }
         .padding(.horizontal, 16)
         .padding(.top, 6)
+    }
+
+    /// v14.3 Compact 3-step readiness strip: shows progress at a glance and lets you jump directly to any step.
+    private var quickReadinessStrip: some View {
+        let step1Done = vm.validAngleCount > 0 || !vm.customSources.values.filter({ $0.isValid }).isEmpty
+        let step2Done = vm.isPhotoMode ? (vm.targetPhoto != nil) : (vm.videoURL != nil)
+        let step3Done = vm.isPhotoMode ? (vm.targetPhoto != nil) : !vm.selectedIDs.isEmpty
+
+        return HStack(spacing: 6) {
+            readinessChip(step: "1", title: "Mặt nguồn", done: step1Done) {
+                vm.activePickerSlot = .front
+                showImagePicker = true
+            }
+            readinessChip(step: "2", title: vm.isPhotoMode ? "Ảnh đích" : "Video đích", done: step2Done) {
+                if vm.isPhotoMode { showTargetPhotoPicker = true } else { showVideoPicker = true }
+            }
+            readinessChip(step: "3", title: "Chọn người", done: step3Done) {
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) { activeTab = .faces }
+            }
+        }
+    }
+
+    private func readinessChip(step: String, title: String, done: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                ZStack {
+                    Circle()
+                        .fill(done ? Color.cyan : Color.white.opacity(0.14))
+                        .frame(width: 16, height: 16)
+                    if done {
+                        FSIcon(kind: .check, size: 9, lineWidth: 2.2)
+                            .foregroundStyle(.black)
+                    } else {
+                        Text(step)
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(.white.opacity(0.8))
+                    }
+                }
+                Text(title)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(done ? .white : .white.opacity(0.68))
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 8)
+            .padding(.horizontal, 6)
+            .liquidGlassPill(isActive: done, accent: .cyan)
+        }
+        .buttonStyle(LiquidGlassPressStyle())
     }
 
     private var glassTabBar: some View {
@@ -824,6 +889,33 @@ struct RootView: View {
                 .background(Color.white.opacity(0.04))
                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
 
+                // v14.3 Progressive Disclosure: keep everyday controls clean & uncluttered; pro toggles 1 tap away!
+                Button {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+                        showAdvancedTuning.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 8) {
+                        FSIcon(kind: .tune, size: 13, lineWidth: 1.8)
+                            .foregroundStyle(.cyan)
+                        Text(showAdvancedTuning ? "Ẩn tùy chỉnh chuyên sâu (AI & VFX)" : "Mở tùy chỉnh chuyên sâu (AI & VFX)")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.90))
+                        Spacer()
+                        Text(showAdvancedTuning ? "Thu gọn" : "Mở rộng")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(.cyan)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Capsule().fill(Color.cyan.opacity(0.16)))
+                    }
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 9)
+                    .liquidGlassPill(isActive: showAdvancedTuning, accent: .cyan)
+                }
+                .buttonStyle(LiquidGlassPressStyle())
+
+                if showAdvancedTuning {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack {
                         Text("Mờ viền mặt nạ").font(.caption2).foregroundStyle(.white.opacity(0.7))
@@ -1005,6 +1097,8 @@ struct RootView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                 }
 
+                }
+
                 Picker("Xuất", selection: $vm.options.maxDimension) {
                     Text("720p").tag(CGFloat(1280))
                     Text("1080p").tag(CGFloat(1920))
@@ -1161,45 +1255,67 @@ struct RootView: View {
     // MARK: - Floating Liquid Glass Bottom Dock
 
     private var floatingGlassDock: some View {
-        VStack(spacing: 6) {
+        VStack(spacing: 8) {
             if vm.phase == .processing {
-                VStack(spacing: 4) {
-                    ProgressView(value: vm.progress).tint(.cyan)
+                VStack(spacing: 5) {
+                    GlassProgressBar(value: vm.progress, accent: vm.thermalWarning ? .orange : .cyan)
                     HStack {
                         Text(vm.thermalWarning ? "Đang điều tiết nhiệt…" : (vm.progressDetail.isEmpty ? "Đang nạp AI…" : vm.progressDetail))
-                            .font(.system(size: 10).monospacedDigit())
-                            .foregroundStyle(vm.thermalWarning ? .orange : .white.opacity(0.75))
+                            .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                            .foregroundStyle(vm.thermalWarning ? .orange : .white.opacity(0.78))
+                            .lineLimit(1)
                         Spacer()
                         Text("\(Int(vm.progress * 100))%")
-                            .font(.system(size: 10, weight: .bold).monospacedDigit()).foregroundStyle(.cyan)
+                            .font(.system(size: 11, weight: .bold).monospacedDigit())
+                            .foregroundStyle(.cyan)
                     }
                 }
-                .padding(.horizontal, 6)
+                .padding(.horizontal, 4)
             } else if !vm.hint.isEmpty {
                 Text(vm.hint)
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.72))
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.74))
                     .lineLimit(1)
             }
 
-            Button {
-                if vm.phase == .processing { vm.cancel() } else { vm.start() }
-            } label: {
-                HStack(spacing: 8) {
-                    FSIcon(kind: vm.phase == .processing ? .stop : .swap, size: 15, lineWidth: 1.9)
-                    Text(vm.phase == .processing ? "Huỷ" : "Hoán đổi")
-                        .font(.subheadline.bold())
+            HStack(spacing: 8) {
+                Button {
+                    if vm.phase == .processing { vm.cancel() } else { vm.start() }
+                } label: {
+                    HStack(spacing: 8) {
+                        FSIcon(kind: vm.phase == .processing ? .stop : .swap, size: 15, lineWidth: 2.0)
+                        Text(vm.phase == .processing ? "Dừng xử lý" : (vm.isPhotoMode ? "Hoán đổi ảnh" : "Hoán đổi video"))
+                            .font(.system(size: 14, weight: .bold, design: .rounded))
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 12)
+                    .foregroundStyle(vm.canStart || vm.phase == .processing ? .white : .white.opacity(0.35))
+                    .liquidGlassPill(
+                        isActive: vm.canStart || vm.phase == .processing,
+                        accent: vm.phase == .processing ? .red : .cyan
+                    )
                 }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 12)
-                .foregroundStyle(vm.canStart || vm.phase == .processing ? .white : .white.opacity(0.35))
-                .liquidGlassPill(
-                    isActive: vm.canStart || vm.phase == .processing,
-                    accent: vm.phase == .processing ? .red : .cyan
-                )
+                .buttonStyle(LiquidGlassPressStyle())
+                .disabled(!vm.canStart && vm.phase != .processing)
+
+                if vm.phase == .done, let doneURL = vm.outputURL, !vm.isPhotoMode {
+                    Button {
+                        previewURL = doneURL
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) { activeTab = .vault }
+                    } label: {
+                        HStack(spacing: 5) {
+                            FSIcon(kind: .play, size: 13, lineWidth: 1.9)
+                            Text("Xem")
+                                .font(.system(size: 13, weight: .bold))
+                        }
+                        .foregroundStyle(.black)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 12)
+                        .background(Capsule().fill(Color.cyan))
+                    }
+                    .buttonStyle(LiquidGlassPressStyle())
+                }
             }
-            .buttonStyle(.plain)
-            .disabled(!vm.canStart && vm.phase != .processing)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
@@ -1239,10 +1355,18 @@ struct RootView: View {
                                              badgeColor: Color,
                                              @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text(title).font(.caption.bold()).foregroundStyle(.white.opacity(0.95))
+            HStack(spacing: 8) {
+                Text(title)
+                    .font(.system(size: 12.5, weight: .bold, design: .rounded))
+                    .foregroundStyle(.white.opacity(0.96))
                 Spacer()
-                Text(badge).font(.system(size: 10, weight: .semibold)).foregroundStyle(badgeColor).lineLimit(1)
+                Text(badge)
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(badgeColor)
+                    .lineLimit(1)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Capsule().fill(badgeColor.opacity(0.14)))
             }
             content()
         }
