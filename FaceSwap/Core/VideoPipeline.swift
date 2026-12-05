@@ -925,6 +925,9 @@ final class VideoPipeline {
                                         }
                                         let vis512 = mask.reduce(Float(0), +) / Float(max(1, mask.count))
                                         if vis512 <= 0.08 { mask = ellipse512 }
+                                        if options.colorMatch {
+                                            CinemaVFXEngine.applyBoundarySeamlessSkinBlend(orig: orig512, gen: &face, mask: &mask, size: 512)
+                                        }
                                         if options.laplacianBlend {
                                             ImageOps.laplacianPasteBack(frame: ptr, width: outW, height: outH, bpr: bpr,
                                                                         faceToFrame: to512.inverse(), face: face, size: 512,
@@ -1205,6 +1208,9 @@ final class VideoPipeline {
                                             visRatio = 0.50
                                         }
                                         if visRatio > 0.05 {
+                                            if options.colorMatch {
+                                                CinemaVFXEngine.applyBoundarySeamlessSkinBlend(orig: activeOrig, gen: &face, mask: &activeMask, size: outSize)
+                                            }
                                             if options.laplacianBlend {
                                                 ImageOps.laplacianPasteBack(frame: ptr, width: outW, height: outH, bpr: bpr,
                                                                             faceToFrame: activeToFace.inverse(), face: face, size: outSize,

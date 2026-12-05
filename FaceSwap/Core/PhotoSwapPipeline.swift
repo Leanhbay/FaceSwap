@@ -149,6 +149,9 @@ final class PhotoSwapPipeline {
                         frameNormX: Float(face.center.x / CGFloat(max(1, w))),
                         frameNormY: Float(face.center.y / CGFloat(max(1, h)))
                     )
+                    if options.colorMatch {
+                        CinemaVFXEngine.applyBoundarySeamlessSkinBlend(orig: orig256, gen: &faceOut, mask: &mask, size: 256)
+                    }
                     if options.laplacianBlend {
                         ImageOps.laplacianPasteBack(frame: ptr, width: w, height: h, bpr: bpr,
                                                     faceToFrame: to256.inverse(), face: faceOut, size: 256,
