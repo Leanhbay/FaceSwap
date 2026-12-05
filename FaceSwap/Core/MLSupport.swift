@@ -28,7 +28,8 @@ enum FaceModels {
     static var recognizer: URL? { url("w600k_r50") }
     static var scrfdDetector: URL? { url("scrfd_10g") }
     static var hasSCRFD: Bool { scrfdDetector != nil }
-    static var enhancer: URL? { url("gpen_512") ?? url("gpen_256") ?? url("gfpgan") }
+    static var enhancer: URL? { url("restoreformer_pp") ?? url("gpen_512") ?? url("gpen_256") ?? url("gfpgan") }
+    static var hasRestoreFormerPP: Bool { url("restoreformer_pp") != nil }
     static var hasGPEN512: Bool { url("gpen_512") != nil }
     static var codeFormer: URL? { url("codeformer") }
     static var hasCodeFormer: Bool { codeFormer != nil }

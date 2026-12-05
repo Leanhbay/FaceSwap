@@ -1040,9 +1040,11 @@ final class TemporalLightingStabilizer {
         let curGX = sumGX / sumW
         let curGY = sumGY / sumW
 
-        let alpha: Float = 0.35 // ~5-frame sliding window response
         let smoothed: State
         if let prev = states[targetIndex] {
+            // v13.5 Strobe/Flash-Sync: snap instantly (alpha=0.90) on sudden stage/flash jumps > 10% luma,
+            // while keeping silky 5-frame EMA (0.35) on normal auto-exposure drift!
+            let alpha: Float = abs(curMean - prev.meanLuma) > 0.10 ? 0.90 : 0.35
             smoothed = State(
                 meanLuma: prev.meanLuma * (1 - alpha) + curMean * alpha,
                 gradX:    prev.gradX    * (1 - alpha) + curGX   * alpha,
