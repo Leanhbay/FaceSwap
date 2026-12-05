@@ -203,3 +203,133 @@ kernel void liveFacePostProcessKernel(
     outPlanar[plane + idx]     = isfinite(gen.g) ? clamp(gen.g, 0.0f, 1.0f) : orig.g;
     outPlanar[2 * plane + idx] = isfinite(gen.b) ? clamp(gen.b, 0.0f, 1.0f) : orig.b;
 }
+// =========================================================================
+// v16.7 Metal GPU Ultra-Pipeline: Pure-Source Micro-Detail + Optical Flow
+// =========================================================================
+
+struct MicroDetailParams {
+    uint size;
+    float strength;
+};
+
+static inline float rgbLuma(float3 c) {
+    return 0.299f * c.r + 0.587f * c.g + 0.114f * c.b;
+}
+
+kernel void pureSourceMicroDetailKernel(
+    device const float *genPlanar  [[ buffer(0) ]],
+    device const float *maskBuf    [[ buffer(1) ]],
+    device float *outPlanar        [[ buffer(2) ]],
+    constant MicroDetailParams &p  [[ buffer(3) ]],
+    uint2 gid                      [[ thread_position_in_grid ]]
+) {
+    if (gid.x >= p.size || gid.y >= p.size) return;
+    uint plane = p.size * p.size;
+    uint idx = gid.y * p.size + gid.x;
+    float3 c = loadRGB(genPlanar, plane, idx);
+    float m = clamp(maskBuf[idx], 0.0f, 1.0f);
+
+    if (m <= 0.08f || p.strength <= 0.01f) {
+        outPlanar[idx]             = c.r;
+        outPlanar[plane + idx]     = c.g;
+        outPlanar[2 * plane + idx] = c.b;
+        return;
+    }
+
+    int s = int(p.size);
+    int gx = int(gid.x);
+    int gy = int(gid.y);
+    float centerL = rgbLuma(c);
+
+    // 3x3 fine luma blur
+    float fineSum = 0.0f;
+    for (int dy = -1; dy <= 1; ++dy) {
+        int yy = clamp(gy + dy, 0, s - 1);
+        for (int dx = -1; dx <= 1; ++dx) {
+            int xx = clamp(gx + dx, 0, s - 1);
+            fineSum += rgbLuma(loadRGB(genPlanar, plane, uint(yy * s + xx)));
+        }
+    }
+    float blurFine = fineSum * (1.0f / 9.0f);
+
+    // 5x5 Gaussian medium luma blur
+    float medSum = 0.0f;
+    float medW = 0.0f;
+    for (int dy = -2; dy <= 2; ++dy) {
+        int yy = clamp(gy + dy, 0, s - 1);
+        float wy = (abs(dy) == 2) ? 1.0f : ((abs(dy) == 1) ? 4.0f : 6.0f);
+        for (int dx = -2; dx <= 2; ++dx) {
+            int xx = clamp(gx + dx, 0, s - 1);
+            float wx = (abs(dx) == 2) ? 1.0f : ((abs(dx) == 1) ? 4.0f : 6.0f);
+            float w = wx * wy;
+            medSum += rgbLuma(loadRGB(genPlanar, plane, uint(yy * s + xx))) * w;
+            medW += w;
+        }
+    }
+    float blurMed = medSum / max(medW, 1.0f);
+
+    float xn = float(gid.x) / float(p.size);
+    float yn = float(gid.y) / float(p.size);
+    bool inCenter = (xn >= 0.18f && xn <= 0.82f);
+    bool isEyeBrow = (yn >= 0.26f && yn <= 0.48f);
+    bool isLip = (yn >= 0.62f && yn <= 0.80f);
+    float regionBoost = (inCenter && isEyeBrow) ? 1.38f : ((inCenter && isLip) ? 1.22f : 0.85f);
+
+    float fineDetail = centerL - blurFine;
+    float medDetail = blurFine - blurMed;
+    float fineCored = (abs(fineDetail) > 0.004f) ? fineDetail : 0.0f;
+    float delta = clamp((fineCored * 0.72f + medDetail * 0.36f) * p.strength * regionBoost * m, -0.085f, 0.085f);
+
+    float3 res = clamp(c + float3(delta), float3(0.0f), float3(1.0f));
+    outPlanar[idx]             = isfinite(res.r) ? res.r : c.r;
+    outPlanar[plane + idx]     = isfinite(res.g) ? res.g : c.g;
+    outPlanar[2 * plane + idx] = isfinite(res.b) ? res.b : c.b;
+}
+
+struct OpticalFlowParams {
+    uint size;
+    float baseAlpha;
+};
+
+kernel void opticalFlowTemporalKernel(
+    device const float *currGen    [[ buffer(0) ]],
+    device const float *prevGen    [[ buffer(1) ]],
+    device const float *currOrig   [[ buffer(2) ]],
+    device const float *prevOrig   [[ buffer(3) ]],
+    device float *outGen           [[ buffer(4) ]],
+    constant OpticalFlowParams &p  [[ buffer(5) ]],
+    uint2 gid                      [[ thread_position_in_grid ]]
+) {
+    if (gid.x >= p.size || gid.y >= p.size) return;
+    uint plane = p.size * p.size;
+    uint idx = gid.y * p.size + gid.x;
+
+    float3 cg = loadRGB(currGen, plane, idx);
+    float3 pg = loadRGB(prevGen, plane, idx);
+    float3 co = loadRGB(currOrig, plane, idx);
+    float3 po = loadRGB(prevOrig, plane, idx);
+
+    float3 dO = abs(co - po);
+    float origMove = (dO.r + dO.g + dO.b) * 0.333333f;
+    float3 dG = abs(cg - pg);
+    float genMove = (dG.r + dG.g + dG.b) * 0.333333f;
+
+    // Motion-adaptive temporal blend: zero lag on fast smiles/blinks/turns (origMove > 0.055), rock-solid on calm pixels
+    float invA = 1.0f - clamp(p.baseAlpha, 0.20f, 0.85f);
+    float effInvA;
+    if (origMove > 0.055f) {
+        effInvA = 0.06f;
+    } else if (origMove > 0.022f) {
+        float t = (origMove - 0.022f) / (0.055f - 0.022f);
+        effInvA = mix(invA, 0.06f, t);
+    } else if (genMove > 0.14f) {
+        effInvA = invA * 0.35f;
+    } else {
+        effInvA = invA;
+    }
+
+    float3 blended = mix(cg, pg, effInvA);
+    outGen[idx]             = isfinite(blended.r) ? clamp(blended.r, 0.0f, 1.0f) : cg.r;
+    outGen[plane + idx]     = isfinite(blended.g) ? clamp(blended.g, 0.0f, 1.0f) : cg.g;
+    outGen[2 * plane + idx] = isfinite(blended.b) ? clamp(blended.b, 0.0f, 1.0f) : cg.b;
+}
