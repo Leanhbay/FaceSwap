@@ -1388,7 +1388,7 @@ final class VideoPipeline {
                                         if options.temporalSmooth, let prev = prevFaceCache[m.targetIndex], prev.count == face.count {
                                             if options.opticalFlowSmooth, let prevO = prevOrigCache[m.targetIndex], prevO.count == activeOrig.count {
                                                 // v9.3: Single unified Optical-Flow + Per-Part Adaptive Alpha pass (zero double-lag!)
-                                                ImageOps.opticalFlowTemporalStabilize(current: &face, previous: prev, currOrig: activeOrig, prevOrig: prevO, size: outSize, alpha: 0.58)
+                                                metalProcessor.opticalFlowStabilize(current: &face, previous: prev, currOrig: activeOrig, prevOrig: prevO, size: outSize, alpha: 0.58)
                                             } else {
                                                 ImageOps.perPartTemporalStabilize(current: &face, previous: prev, size: outSize)
                                             }
@@ -1398,7 +1398,7 @@ final class VideoPipeline {
                                         // v9.5: Disney Local Contrast Normalization (#8) + Optical Chroma 4:2:0 & Lens CA Match (#7)
                                         // v10.6 Final-Stage Skin-Pore & Crisp Finish right before Laplacian PasteBack!
                                         // v16.6 Ultra-Detail Pure-Source Micro-Contrast: razor-sharp iris/lashes/brows/lips/pores with ZERO target-person bleed!
-                                        CinemaVFXEngine.applyPureSourceMicroDetail(
+                                        metalProcessor.pureSourceMicroDetail(
                                             gen: &face, mask: activeMask, size: outSize,
                                             strength: speedMode == .ultraQuality ? 0.50 : 0.42
                                         )

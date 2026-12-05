@@ -2,6 +2,16 @@ import Foundation
 import Metal
 import simd
 
+private struct MicroDetailParamsSwift {
+    var size: UInt32
+    var strength: Float
+}
+
+private struct OpticalFlowParamsSwift {
+    var size: UInt32
+    var baseAlpha: Float
+}
+
 private struct LiveFacePostParamsSwift {
     var size: UInt32
     var colorMatchEnabled: Float
@@ -25,6 +35,8 @@ final class MetalFaceProcessor {
     private let device: MTLDevice?
     private let queue: MTLCommandQueue?
     private let postPSO: MTLComputePipelineState?
+    private let microDetailPSO: MTLComputePipelineState?
+    private let optFlowPSO: MTLComputePipelineState?
     private struct ColorEMAState {
         var origMean: SIMD3<Float>
         var origStd: SIMD3<Float>
@@ -44,10 +56,14 @@ final class MetalFaceProcessor {
               let lib = dev.makeDefaultLibrary(),
               let fn = lib.makeFunction(name: "liveFacePostProcessKernel"),
               let pso = try? dev.makeComputePipelineState(function: fn) else {
-            self.device = nil; self.queue = nil; self.postPSO = nil
+            self.device = nil; self.queue = nil; self.postPSO = nil; self.microDetailPSO = nil; self.optFlowPSO = nil
             return
         }
-        self.device = dev; self.queue = q; self.postPSO = pso
+        self.device = dev
+        self.queue = q
+        self.postPSO = pso
+        self.microDetailPSO = lib.makeFunction(name: "pureSourceMicroDetailKernel").flatMap { try? dev.makeComputePipelineState(function: $0) }
+        self.optFlowPSO = lib.makeFunction(name: "opticalFlowTemporalKernel").flatMap { try? dev.makeComputePipelineState(function: $0) }
     }
 
     func process(orig: [Float],
@@ -383,6 +399,92 @@ final class MetalFaceProcessor {
                     }
                 }
             }
+        }
+    }
+
+    /// v16.7 Metal GPU Ultra-Pipeline: Pure-Source Micro-Detail on GPU (auto-fallback CPU in background!)
+    func pureSourceMicroDetail(gen: inout [Float], mask: [Float], size: Int, strength: Float) {
+        let plane = size * size
+        guard gen.count >= plane * 3, mask.count == plane, strength > 0.01 else { return }
+        guard let dev = device, let q = queue, let pso = microDetailPSO else {
+            CinemaVFXEngine.applyPureSourceMicroDetail(gen: &gen, mask: mask, size: size, strength: strength)
+            return
+        }
+        let ranOnGPU: Bool = BackgroundRenderManager.shared.runWithGPUCheck(gpu: {
+            let rgbBytes = plane * 3 * MemoryLayout<Float>.stride
+            let maskBytes = plane * MemoryLayout<Float>.stride
+            guard let genBuf = dev.makeBuffer(bytes: gen, length: rgbBytes, options: .storageModeShared),
+                  let maskBuf = dev.makeBuffer(bytes: mask, length: maskBytes, options: .storageModeShared),
+                  let outBuf = dev.makeBuffer(length: rgbBytes, options: .storageModeShared),
+                  let cmd = q.makeCommandBuffer(),
+                  let enc = cmd.makeComputeCommandEncoder() else { return false }
+            var params = MicroDetailParamsSwift(size: UInt32(size), strength: strength)
+            enc.setComputePipelineState(pso)
+            enc.setBuffer(genBuf, offset: 0, index: 0)
+            enc.setBuffer(maskBuf, offset: 0, index: 1)
+            enc.setBuffer(outBuf, offset: 0, index: 2)
+            enc.setBytes(&params, length: MemoryLayout<MicroDetailParamsSwift>.stride, index: 3)
+            let w = pso.threadExecutionWidth
+            let h = max(1, pso.maxTotalThreadsPerThreadgroup / w)
+            enc.dispatchThreads(MTLSize(width: size, height: size, depth: 1),
+                                threadsPerThreadgroup: MTLSize(width: w, height: h, depth: 1))
+            enc.endEncoding()
+            cmd.commit()
+            cmd.waitUntilCompleted()
+            guard cmd.status == .completed else { return false }
+            let outPtr = outBuf.contents().bindMemory(to: Float.self, capacity: plane * 3)
+            gen.withUnsafeMutableBufferPointer { dst in
+                dst.baseAddress?.update(from: outPtr, count: plane * 3)
+            }
+            return true
+        }, cpu: { false })
+        if !ranOnGPU {
+            CinemaVFXEngine.applyPureSourceMicroDetail(gen: &gen, mask: mask, size: size, strength: strength)
+        }
+    }
+
+    /// v16.7 Metal GPU Ultra-Pipeline: Motion-Adaptive Optical-Flow Temporal Stabilizer on GPU (auto-fallback CPU in background!)
+    func opticalFlowStabilize(current: inout [Float], previous: [Float], currOrig: [Float], prevOrig: [Float], size: Int, alpha: Float = 0.58) {
+        let plane = size * size
+        let n = plane * 3
+        guard current.count == n, previous.count == n, currOrig.count == n, prevOrig.count == n else { return }
+        guard let dev = device, let q = queue, let pso = optFlowPSO else {
+            ImageOps.opticalFlowTemporalStabilize(current: &current, previous: previous, currOrig: currOrig, prevOrig: prevOrig, size: size, alpha: alpha)
+            return
+        }
+        let ranOnGPU: Bool = BackgroundRenderManager.shared.runWithGPUCheck(gpu: {
+            let rgbBytes = n * MemoryLayout<Float>.stride
+            guard let cgBuf = dev.makeBuffer(bytes: current, length: rgbBytes, options: .storageModeShared),
+                  let pgBuf = dev.makeBuffer(bytes: previous, length: rgbBytes, options: .storageModeShared),
+                  let coBuf = dev.makeBuffer(bytes: currOrig, length: rgbBytes, options: .storageModeShared),
+                  let poBuf = dev.makeBuffer(bytes: prevOrig, length: rgbBytes, options: .storageModeShared),
+                  let outBuf = dev.makeBuffer(length: rgbBytes, options: .storageModeShared),
+                  let cmd = q.makeCommandBuffer(),
+                  let enc = cmd.makeComputeCommandEncoder() else { return false }
+            var params = OpticalFlowParamsSwift(size: UInt32(size), baseAlpha: alpha)
+            enc.setComputePipelineState(pso)
+            enc.setBuffer(cgBuf, offset: 0, index: 0)
+            enc.setBuffer(pgBuf, offset: 0, index: 1)
+            enc.setBuffer(coBuf, offset: 0, index: 2)
+            enc.setBuffer(poBuf, offset: 0, index: 3)
+            enc.setBuffer(outBuf, offset: 0, index: 4)
+            enc.setBytes(&params, length: MemoryLayout<OpticalFlowParamsSwift>.stride, index: 5)
+            let w = pso.threadExecutionWidth
+            let h = max(1, pso.maxTotalThreadsPerThreadgroup / w)
+            enc.dispatchThreads(MTLSize(width: size, height: size, depth: 1),
+                                threadsPerThreadgroup: MTLSize(width: w, height: h, depth: 1))
+            enc.endEncoding()
+            cmd.commit()
+            cmd.waitUntilCompleted()
+            guard cmd.status == .completed else { return false }
+            let outPtr = outBuf.contents().bindMemory(to: Float.self, capacity: n)
+            current.withUnsafeMutableBufferPointer { dst in
+                dst.baseAddress?.update(from: outPtr, count: n)
+            }
+            return true
+        }, cpu: { false })
+        if !ranOnGPU {
+            ImageOps.opticalFlowTemporalStabilize(current: &current, previous: previous, currOrig: currOrig, prevOrig: prevOrig, size: size, alpha: alpha)
         }
     }
 }
