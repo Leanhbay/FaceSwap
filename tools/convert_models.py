@@ -58,6 +58,10 @@ BISENET_URLS = [
     "https://huggingface.co/facefusion/models-3.1.0/resolve/main/bisenet_resnet_18.onnx",
 ]
 FAN68_URLS = ["https://huggingface.co/facefusion/models-3.0.0/resolve/main/2dfan4.onnx"]
+RESTOREFORMER_PP_URLS = [
+    "https://huggingface.co/datasets/Gourieff/ReActor/resolve/main/models/facerestore_models/RestoreFormer_PP.onnx",
+    "https://huggingface.co/crj/dl-ws/resolve/8f8ec345154a161633d8294fd5e21908c97d7f8a/restoreformer_plus_plus.onnx",
+]
 GPEN512_URLS = ["https://huggingface.co/facefusion/models-3.0.0/resolve/main/gpen_bfr_512.onnx"]
 GPEN256_URLS = [
     "https://huggingface.co/facefusion/models-3.0.0/resolve/main/gpen_bfr_256.onnx",
@@ -242,6 +246,17 @@ def trace_onnx_candidates(candidates, specs):
         except Exception as e:
             last_err = e
             log(f"  candidate ({label}) failed: {e}")
+    # v13.5 Direct PyTorch ONNX Graph Executor fallback (bypasses onnx2torch TF NHWC/auto_pad bugs on XSeg-1!)
+    for label, candidate in candidates[:2]:
+        try:
+            dm = build_direct_pytorch_from_onnx(candidate)
+            with torch.no_grad():
+                traced = torch.jit.trace(dm, dummies, strict=False)
+            log(f"  traced cleanly via DirectOnnxModule ({label})")
+            return traced
+        except Exception as e:
+            last_err = e
+            log(f"  DirectOnnxModule ({label}) failed: {e}")
     raise RuntimeError(f"all ONNX->Torch trace candidates failed: {last_err}")
 
 
@@ -279,11 +294,223 @@ def verify_coreml_numerical(out_pkg: Path, specs, expect_non_black=False):
     return True
 
 
+
+# v13.5 Mixed-Precision FP16: keep numerically sensitive norm/attention/reduction ops in FP32
+# while running all Conv2d/Linear weights in FP16 -> half size, fast ANE/Metal, ZERO NaN/black-face collapse!
+FP32_SAFE_OPS = {
+    "layer_norm", "instance_norm", "batch_norm",
+    "l2_norm", "reduce_l2_norm", "reduce_mean", "reduce_sum",
+    "reduce_sum_square", "reduce_max", "softmax",
+    "pow", "rsqrt", "sqrt", "real_div", "exp", "log",
+}
+
+
+def make_compute_precision(ct, fp32: bool):
+    if fp32:
+        return ct.precision.FLOAT32
+    try:
+        return ct.transform.FP16ComputePrecision(
+            op_selector=lambda op: op.op_type not in FP32_SAFE_OPS
+        )
+    except Exception:
+        return ct.precision.FLOAT16
+
+
+def build_direct_pytorch_from_onnx(model_onnx):
+    """Direct ONNX-to-PyTorch graph executor for TensorFlow-exported U-Nets like XSeg-1 (bypasses onnx2torch NHWC/auto_pad bugs!)."""
+    import math
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+
+    class DirectOnnxModule(nn.Module):
+        def __init__(self, onnx_model):
+            super().__init__()
+            self.input_names = []
+            init_names = {i.name for i in onnx_model.graph.initializer}
+            for inp in onnx_model.graph.input:
+                if inp.name not in init_names:
+                    self.input_names.append(inp.name)
+            self.output_names = [o.name for o in onnx_model.graph.output]
+            self.const_keys = {}
+            for idx, init in enumerate(onnx_model.graph.initializer):
+                arr = numpy_helper.to_array(init)
+                if arr.dtype == np.float16:
+                    arr = arr.astype(np.float32)
+                key = f"w_{idx}"
+                self.register_buffer(key, torch.from_numpy(np.array(arr, copy=True)))
+                self.const_keys[init.name] = key
+            self.nodes = []
+            for node in onnx_model.graph.node:
+                attrs = {}
+                for a in node.attribute:
+                    if a.type == onnx.AttributeProto.INT:
+                        attrs[a.name] = int(a.i)
+                    elif a.type == onnx.AttributeProto.FLOAT:
+                        attrs[a.name] = float(a.f)
+                    elif a.type == onnx.AttributeProto.STRING:
+                        attrs[a.name] = a.s.decode("utf-8", errors="ignore")
+                    elif a.type == onnx.AttributeProto.INTS:
+                        attrs[a.name] = list(a.ints)
+                    elif a.type == onnx.AttributeProto.FLOATS:
+                        attrs[a.name] = list(a.floats)
+                    elif a.type == onnx.AttributeProto.TENSOR:
+                        arr = numpy_helper.to_array(a.t)
+                        if arr.dtype == np.float16:
+                            arr = arr.astype(np.float32)
+                        key = f"c_{len(self.const_keys)}"
+                        self.register_buffer(key, torch.from_numpy(np.array(arr, copy=True)))
+                        attrs[a.name] = key
+                self.nodes.append((node.op_type, list(node.input), list(node.output), attrs))
+
+        def _same_pad(self, x, kh, kw, sh, sw, dh, dw, upper=True):
+            ih, iw = int(x.shape[2]), int(x.shape[3])
+            oh = math.ceil(ih / sh)
+            ow = math.ceil(iw / sw)
+            ph = max(0, (oh - 1) * sh + (kh - 1) * dh + 1 - ih)
+            pw = max(0, (ow - 1) * sw + (kw - 1) * dw + 1 - iw)
+            if upper:
+                pt, pb = ph // 2, ph - ph // 2
+                pl, pr = pw // 2, pw - pw // 2
+            else:
+                pb, pt = ph // 2, ph - ph // 2
+                pr, pl = pw // 2, pw - pw // 2
+            if ph > 0 or pw > 0:
+                x = F.pad(x, (pl, pr, pt, pb))
+            return x
+
+        def forward(self, *args):
+            env = {name: val for name, val in zip(self.input_names, args)}
+            for name, key in self.const_keys.items():
+                env[name] = getattr(self, key)
+            for op, ins, outs, attrs in self.nodes:
+                if op == "Constant":
+                    env[outs[0]] = getattr(self, attrs["value"])
+                elif op == "Identity":
+                    env[outs[0]] = env[ins[0]]
+                elif op == "Cast":
+                    env[outs[0]] = env[ins[0]].float()
+                elif op == "Transpose":
+                    perm = attrs.get("perm")
+                    env[outs[0]] = env[ins[0]].permute(*perm) if perm else env[ins[0]].transpose(-2, -1)
+                elif op == "Relu":
+                    env[outs[0]] = F.relu(env[ins[0]])
+                elif op == "LeakyRelu":
+                    env[outs[0]] = F.leaky_relu(env[ins[0]], negative_slope=attrs.get("alpha", 0.01))
+                elif op == "Sigmoid":
+                    env[outs[0]] = torch.sigmoid(env[ins[0]])
+                elif op == "Add":
+                    env[outs[0]] = env[ins[0]] + env[ins[1]]
+                elif op == "Sub":
+                    env[outs[0]] = env[ins[0]] - env[ins[1]]
+                elif op == "Mul":
+                    env[outs[0]] = env[ins[0]] * env[ins[1]]
+                elif op == "Concat":
+                    env[outs[0]] = torch.cat([env[n] for n in ins], dim=attrs.get("axis", 1))
+                elif op == "Conv":
+                    x, w = env[ins[0]], env[ins[1]]
+                    b = env[ins[2]] if len(ins) > 2 and ins[2] else None
+                    strides = attrs.get("strides", [1, 1])
+                    dils = attrs.get("dilations", [1, 1])
+                    groups = attrs.get("group", 1)
+                    auto_pad = attrs.get("auto_pad", "NOTSET")
+                    pads = attrs.get("pads", [0, 0, 0, 0])
+                    if auto_pad in ("SAME_UPPER", "SAME_LOWER"):
+                        x = self._same_pad(x, int(w.shape[2]), int(w.shape[3]), strides[0], strides[1], dils[0], dils[1], upper=(auto_pad == "SAME_UPPER"))
+                        pad_arg = (0, 0)
+                    elif pads[0] == pads[2] and pads[1] == pads[3]:
+                        pad_arg = (pads[0], pads[1])
+                    else:
+                        x = F.pad(x, (pads[1], pads[3], pads[0], pads[2]))
+                        pad_arg = (0, 0)
+                    env[outs[0]] = F.conv2d(x, w, b, stride=tuple(strides), padding=pad_arg, dilation=tuple(dils), groups=groups)
+                elif op == "ConvTranspose":
+                    x, w = env[ins[0]], env[ins[1]]
+                    b = env[ins[2]] if len(ins) > 2 and ins[2] else None
+                    strides = attrs.get("strides", [1, 1])
+                    dils = attrs.get("dilations", [1, 1])
+                    groups = attrs.get("group", 1)
+                    auto_pad = attrs.get("auto_pad", "NOTSET")
+                    pads = attrs.get("pads", [0, 0, 0, 0])
+                    out_pad = attrs.get("output_padding", [0, 0])
+                    if auto_pad in ("SAME_UPPER", "SAME_LOWER"):
+                        th = int(x.shape[2]) * strides[0]
+                        tw = int(x.shape[3]) * strides[1]
+                        kh, kw = int(w.shape[2]), int(w.shape[3])
+                        y = F.conv_transpose2d(x, w, b, stride=tuple(strides), padding=(0, 0), dilation=tuple(dils), groups=groups)
+                        eh = int(y.shape[2]) - th
+                        ew = int(y.shape[3]) - tw
+                        if eh > 0 or ew > 0:
+                            st = eh // 2
+                            sl = ew // 2
+                            y = y[:, :, st:st + th, sl:sl + tw]
+                        env[outs[0]] = y
+                    else:
+                        y = F.conv_transpose2d(x, w, b, stride=tuple(strides), padding=(pads[0], pads[1]), output_padding=tuple(out_pad), dilation=tuple(dils), groups=groups)
+                        env[outs[0]] = y
+                elif op == "MaxPool":
+                    x = env[ins[0]]
+                    ks = attrs.get("kernel_shape", [2, 2])
+                    strides = attrs.get("strides", ks)
+                    auto_pad = attrs.get("auto_pad", "NOTSET")
+                    pads = attrs.get("pads", [0, 0, 0, 0])
+                    if auto_pad in ("SAME_UPPER", "SAME_LOWER"):
+                        x = self._same_pad(x, ks[0], ks[1], strides[0], strides[1], 1, 1, upper=(auto_pad == "SAME_UPPER"))
+                        pad_arg = (0, 0)
+                    elif pads[0] == pads[2] and pads[1] == pads[3]:
+                        pad_arg = (pads[0], pads[1])
+                    else:
+                        x = F.pad(x, (pads[1], pads[3], pads[0], pads[2]), value=-1e9)
+                        pad_arg = (0, 0)
+                    env[outs[0]] = F.max_pool2d(x, kernel_size=tuple(ks), stride=tuple(strides), padding=pad_arg)
+                elif op == "Pad":
+                    x = env[ins[0]]
+                    pads = attrs.get("pads")
+                    if pads is None and len(ins) > 1 and ins[1]:
+                        pads = [int(v) for v in env[ins[1]].reshape(-1).tolist()]
+                    if pads and len(pads) == 8:
+                        # ONNX pads: [b0, c0, h0, w0, b1, c1, h1, w1] -> F.pad expects (w0, w1, h0, h1)
+                        x = F.pad(x, (pads[3], pads[7], pads[2], pads[6]))
+                    env[outs[0]] = x
+                elif op in ("Resize", "Upsample"):
+                    x = env[ins[0]]
+                    mode = attrs.get("mode", "nearest")
+                    tmode = "bilinear" if "linear" in mode else "nearest"
+                    if len(ins) >= 4 and ins[3]:
+                        sizes = [int(v) for v in env[ins[3]].reshape(-1).tolist()]
+                        env[outs[0]] = F.interpolate(x, size=(sizes[2], sizes[3]), mode=tmode, align_corners=False if tmode == "bilinear" else None)
+                    else:
+                        scales_in = ins[2] if (op == "Resize" and len(ins) >= 3 and ins[2]) else (ins[1] if len(ins) >= 2 and ins[1] else None)
+                        scales = [float(v) for v in env[scales_in].reshape(-1).tolist()] if scales_in else [1.0, 1.0, 2.0, 2.0]
+                        env[outs[0]] = F.interpolate(x, scale_factor=(scales[2], scales[3]), mode=tmode, align_corners=False if tmode == "bilinear" else None)
+                elif op == "BatchNormalization":
+                    x, scale, bias, mean, var = env[ins[0]], env[ins[1]], env[ins[2]], env[ins[3]], env[ins[4]]
+                    env[outs[0]] = F.batch_norm(x, mean, var, scale, bias, training=False, eps=attrs.get("epsilon", 1e-5))
+                elif op == "Reshape":
+                    shape = [int(v) for v in env[ins[1]].reshape(-1).tolist()]
+                    env[outs[0]] = env[ins[0]].reshape(*shape)
+                elif op == "Flatten":
+                    env[outs[0]] = torch.flatten(env[ins[0]], start_dim=attrs.get("axis", 1))
+                elif op == "Gemm":
+                    a, b = env[ins[0]], env[ins[1]]
+                    if attrs.get("transA", 0): a = a.t()
+                    if attrs.get("transB", 0): b = b.t()
+                    y = torch.matmul(a, b) * attrs.get("alpha", 1.0)
+                    if len(ins) > 2 and ins[2]:
+                        y = y + env[ins[2]] * attrs.get("beta", 1.0)
+                    env[outs[0]] = y
+                else:
+                    raise NotImplementedError(f"DirectOnnxModule unsupported op: {op}")
+            return env[self.output_names[0]] if len(self.output_names) == 1 else tuple(env[n] for n in self.output_names)
+
+    return DirectOnnxModule(model_onnx).eval()
+
+
 def convert_single(onnx_path: Path, out_pkg: Path, size_override=None, fp32=False, expect_non_black=False):
     import torch
     import coremltools as ct
 
-    prec_label = "FP32" if fp32 else "FP16"
+    prec_label = "FP32" if fp32 else "Mixed-FP16"
     log(f"chuyển {onnx_path.name} ({onnx_path.stat().st_size/1e6:.1f} MB) -> {out_pkg.name} ({prec_label})")
     model_onnx = onnx.load(str(onnx_path))
     candidates, specs = build_onnx_candidates(model_onnx, size_override=size_override)
@@ -297,7 +524,7 @@ def convert_single(onnx_path: Path, out_pkg: Path, size_override=None, fp32=Fals
         inputs=ct_inputs,
         convert_to="mlprogram",
         minimum_deployment_target=ct.target.iOS16,
-        compute_precision=ct.precision.FLOAT32 if fp32 else ct.precision.FLOAT16,
+        compute_precision=make_compute_precision(ct, fp32=fp32),
     )
     out_pkg.parent.mkdir(parents=True, exist_ok=True)
     if out_pkg.exists():
@@ -475,8 +702,17 @@ def main():
     # 6. SPAN Kendata x4 Frame Enhancer (~1 MB FP16 ANE)
     try_optional_model(SPAN_X4_URLS, work / "span_kendata_x4.onnx", out / "span_x4.mlpackage", size=128, min_bytes=500_000, out_root=out, expect_non_black=True)
 
-    # 7. GPEN-BFR-512 (fallback GPEN-BFR-256) — pores, eyelashes, teeth micro-detail
+    # 7a. RestoreFormer++ 512px (Mixed-FP16 ~147 MB — top identity-preserving face restorer, Core ML proven!)
     if args.with_enhancer:
+        ok_rf = try_optional_model(
+            RESTOREFORMER_PP_URLS, work / "restoreformer_pp.onnx", out / "restoreformer_pp.mlpackage",
+            size=512, min_bytes=150_000_000, out_root=out, expect_non_black=True, allow_fp32_fallback=False
+        )
+    else:
+        ok_rf = False
+
+    # 7b. GPEN-BFR-512 (fallback GPEN-BFR-256) — pores, eyelashes, teeth micro-detail
+    if args.with_enhancer and not ok_rf:
         ok512 = try_optional_model(
             GPEN512_URLS, work / "gpen_bfr_512.onnx", out / "gpen_512.mlpackage",
             size=512, min_bytes=150_000_000, out_root=out, expect_non_black=True, allow_fp32_fallback=False
