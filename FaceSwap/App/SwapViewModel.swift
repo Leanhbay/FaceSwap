@@ -841,6 +841,12 @@ final class SwapViewModel: ObservableObject {
                                        sourcePoses: defaultPoseRefs,
                                        targets: targets,
                                        options: opts) { p in
+                    BackgroundRenderManager.shared.updateProgress(
+                        fraction: p.fraction,
+                        currentFrame: p.currentFrame,
+                        totalFrames: p.totalFrames,
+                        etaSeconds: p.etaSeconds
+                    )
                     Task { @MainActor in
                         self.progress = p.fraction
                         self.thermalWarning = p.thermalWarning
@@ -857,6 +863,10 @@ final class SwapViewModel: ObservableObject {
 
                 let archived = await LocalVaultStore.shared.archiveSwappedVideo(from: outURL, title: self.videoName)
                 let finalURL = archived.map { LocalVaultStore.shared.videoURL(for: $0) } ?? outURL
+                // v14.1: Remove temporary export copy once safely archived in LocalVaultStore
+                if archived != nil {
+                    try? FileManager.default.removeItem(at: outURL)
+                }
                 BackgroundRenderManager.shared.endBackgroundWork(notifySuccess: true)
                 await MainActor.run {
                     UIApplication.shared.isIdleTimerDisabled = false
