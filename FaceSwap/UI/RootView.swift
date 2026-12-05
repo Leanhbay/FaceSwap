@@ -779,7 +779,7 @@ struct RootView: View {
                     }
                     VStack(alignment: .leading, spacing: 2) {
                         HStack {
-                            Text(FaceModels.hasGPEN512 ? "GPEN 512" : (vm.hasEnhancer ? "GPEN 256" : "Độ nét")).font(.caption2).foregroundStyle(.white.opacity(0.75))
+                            Text(FaceModels.hasRestoreFormerPP ? "RestoreFormer++" : (FaceModels.hasGPEN512 ? "GPEN 512" : (vm.hasEnhancer ? "GPEN 256" : "Độ nét"))).font(.caption2).foregroundStyle(.white.opacity(0.75))
                             Spacer()
                             Text("\(Int((vm.hasEnhancer ? vm.options.enhancerBlend : vm.options.sharpenStrength) * 100))%").font(.caption2.monospacedDigit().bold())
                         }
