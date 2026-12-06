@@ -363,11 +363,23 @@ struct RootView: View {
                             .lineLimit(1)
                         Spacer()
                         Button {
+                            vm.pasteColabFromClipboard()
+                        } label: {
+                            Text("Dán nhanh")
+                                .font(.system(size: 10.5, weight: .bold))
+                                .foregroundStyle(.cyan)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 5)
+                                .background(Capsule().fill(Color.cyan.opacity(0.18)))
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
                             UIApplication.shared.open(CloudColabClient.notebookURL)
                         } label: {
                             HStack(spacing: 4) {
                                 FSIcon(kind: .spark, size: 11, lineWidth: 1.8)
-                                Text("Mở Colab GPU")
+                                Text("Mở Colab")
                                     .font(.system(size: 10.5, weight: .bold))
                             }
                             .foregroundStyle(.black)
@@ -411,7 +423,7 @@ struct RootView: View {
                         .disabled(vm.isTestingColab)
                     }
 
-                    Text("Mẹo iPhone: Bấm \"Mở Colab GPU\" → chọn T4 GPU → chạy ▶ → chạm nút kết nối 1 chạm để tự điền Link & PIN.")
+                    Text("Mẹo iPhone: Bấm \"Mở Colab\" → chạy ▶ → bấm \"Sao chép Link + PIN\" trên Safari → quay lại App bấm \"Dán nhanh\" là tự nối luôn.")
                         .font(.system(size: 9.5))
                         .foregroundStyle(.white.opacity(0.58))
                         .frame(maxWidth: .infinity, alignment: .leading)
