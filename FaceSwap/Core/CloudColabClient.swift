@@ -39,7 +39,7 @@ struct ColabJobStatusResponse: Decodable {
 
 /// v18.0: Completely isolated Online Cloud GPU client (zero network activity when user stays in Offline mode!).
 final class CloudColabClient {
-    static let notebookURL = URL(string: "https://colab.research.google.com/github/Leanhbay/FaceSwap/blob/main/colab/FaceSwap_CloudGPU_Server.ipynb")!
+    static let notebookURL = URL(string: "https://colab.research.google.com/github/Leanhbay/FaceSwap/blob/main/Colab/FaceSwap_CloudGPU_Server.ipynb")!
 
     private static func normalizedBase(_ raw: String) -> String {
         var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
