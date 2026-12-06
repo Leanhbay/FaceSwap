@@ -58,6 +58,18 @@ struct SourceSlotState {
     var isValid: Bool = false
 }
 
+enum ComputeEngineMode: Int, CaseIterable, Identifiable {
+    case offline = 0      // 100% Offline trên iPhone (ANE + Metal GPU, không cần mạng)
+    case onlineColab = 1  // Online Colab GPU miễn phí (GHOST 2.0 đổi cấu trúc xương)
+    var id: Int { rawValue }
+    var title: String {
+        switch self {
+        case .offline:     return "Offline (iPhone)"
+        case .onlineColab: return "Online (Colab GPU)"
+        }
+    }
+}
+
 final class SwapViewModel: ObservableObject {
 
     enum Phase: Equatable {
@@ -230,6 +242,13 @@ final class SwapViewModel: ObservableObject {
     @Published var isPhotoMode: Bool = false
     @Published var hint: String = ""
     @Published var backgroundEnabled: Bool = true { didSet { saveTuningSettingsIfReady() } }
+    // v18.0: Completely separate Offline (iPhone) vs Online (Colab GPU) state
+    @Published var engineMode: ComputeEngineMode = .offline { didSet { saveColabPrefs() } }
+    @Published var colabURL: String = "" { didSet { saveColabPrefs() } }
+    @Published var colabPIN: String = "" { didSet { saveColabPrefs() } }
+    @Published var colabConnected: Bool = false
+    @Published var colabStatusText: String = "Chưa kết nối Colab GPU"
+    @Published var isTestingColab: Bool = false
     @Published var savedVideos: [SavedSwapVideo] = []
     @Published var savedFaces: [SavedFaceProfile] = []
     @Published var pendingPhotoFaces: [ExtractedPhotoFace] = []
@@ -238,6 +257,7 @@ final class SwapViewModel: ObservableObject {
 
     init() {
         restoreTuningSettings()
+        restoreColabPrefs()
         reloadVault()
         // v16.3 Anti-Crash: NEVER invoke UNUserNotificationCenter during app launch (prevents SIGABRT/SIGTRAP on sideloaded IPAs).
     }
@@ -278,6 +298,11 @@ final class SwapViewModel: ObservableObject {
 
     var canStart: Bool {
         guard phase != .processing, phase != .scanning else { return false }
+        if engineMode == .onlineColab {
+            let hasLink = !colabURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let hasSrc = slots[.front]?.thumb != nil
+            return !isPhotoMode && videoURL != nil && hasSrc && hasLink
+        }
         if isPhotoMode {
             return targetPhoto != nil && slots[.front]?.isValid == true
         }
@@ -800,6 +825,7 @@ final class SwapViewModel: ObservableObject {
     // MARK: - Run Render
 
     func start() {
+        if engineMode == .onlineColab { startOnlineColabSwap(); return }
         if isPhotoMode { startPhotoSwap(); return }
         guard canStart, let url = videoURL else { return }
         let chosen = candidates.filter { selectedIDs.contains($0.id) }
@@ -1233,5 +1259,123 @@ final class SwapViewModel: ObservableObject {
         }
         autoAITuning = s.autoAITuning
         backgroundEnabled = s.backgroundEnabled
+    }
+
+    // MARK: - v18.0 Online Colab GPU Mode (Isolated from Offline Core ML Engine)
+
+    private func saveColabPrefs() {
+        guard !isRestoringSettings else { return }
+        UserDefaults.standard.set(engineMode.rawValue, forKey: "faceswap.colab.engineMode")
+        UserDefaults.standard.set(colabURL, forKey: "faceswap.colab.url")
+        UserDefaults.standard.set(colabPIN, forKey: "faceswap.colab.pin")
+    }
+
+    private func restoreColabPrefs() {
+        isRestoringSettings = true
+        defer { isRestoringSettings = false }
+        let rawMode = UserDefaults.standard.integer(forKey: "faceswap.colab.engineMode")
+        engineMode = ComputeEngineMode(rawValue: rawMode) ?? .offline
+        colabURL = UserDefaults.standard.string(forKey: "faceswap.colab.url") ?? ""
+        colabPIN = UserDefaults.standard.string(forKey: "faceswap.colab.pin") ?? ""
+    }
+
+    func handleColabDeepLink(_ url: URL) {
+        guard url.scheme?.lowercased() == "faceswap",
+              let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let items = comps.queryItems else { return }
+        if let u = items.first(where: { $0.name == "url" })?.value, !u.isEmpty {
+            colabURL = u
+        }
+        if let p = items.first(where: { $0.name == "pin" })?.value, !p.isEmpty {
+            colabPIN = p
+        }
+        engineMode = .onlineColab
+        hint = "Đã tự điền Link & PIN từ Colab — đang kiểm tra kết nối…"
+        testColabConnection()
+    }
+
+    func testColabConnection() {
+        let u = colabURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let p = colabPIN.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !u.isEmpty else {
+            colabConnected = false
+            colabStatusText = "Chưa có link Colab"
+            return
+        }
+        isTestingColab = true
+        colabStatusText = "Đang kiểm tra Colab GPU…"
+        Task { [weak self] in
+            do {
+                let info = try await CloudColabClient.checkHealth(baseURL: u, pin: p)
+                await MainActor.run {
+                    guard let self else { return }
+                    self.isTestingColab = false
+                    self.colabConnected = true
+                    self.colabStatusText = info
+                    self.hint = "Đã kết nối \(info) ✔"
+                }
+            } catch {
+                await MainActor.run {
+                    guard let self else { return }
+                    self.isTestingColab = false
+                    self.colabConnected = false
+                    self.colabStatusText = error.localizedDescription
+                    self.hint = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    private func startOnlineColabSwap() {
+        guard let url = videoURL, let srcImg = slots[.front]?.thumb else {
+            hint = "Hãy chọn ảnh mặt nguồn và video đích trước khi ghép Online."
+            return
+        }
+        let base = colabURL
+        let pin = colabPIN
+        let tStart = options.trimStartSeconds
+        let tEnd = options.trimEndSeconds
+
+        phase = .processing
+        progress = 0.03
+        progressDetail = "Đang kết nối Colab GPU…"
+        hint = "Đang ghép Online bằng Colab GPU (GHOST 2.0)…"
+
+        workTask?.cancel()
+        workTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                await MainActor.run { UIApplication.shared.isIdleTimerDisabled = true }
+                let outURL = try await CloudColabClient.swapVideo(
+                    baseURL: base,
+                    pin: pin,
+                    sourceImage: srcImg,
+                    videoURL: url,
+                    trimStart: tStart,
+                    trimEnd: tEnd
+                ) { frac, detail in
+                    Task { @MainActor [weak self] in
+                        self?.progress = frac
+                        self?.progressDetail = detail
+                    }
+                }
+                let saved = await LocalVaultStore.shared.archiveSwappedVideo(from: outURL, title: "Colab GPU · " + (self.videoName.isEmpty ? "Video" : self.videoName))
+                await MainActor.run {
+                    UIApplication.shared.isIdleTimerDisabled = false
+                    self.reloadVault()
+                    self.outputURL = saved.map { LocalVaultStore.shared.videoURL(for: $0) } ?? outURL
+                    self.progress = 1.0
+                    self.progressDetail = "Hoàn tất từ Colab GPU"
+                    self.phase = .done
+                    self.hint = "Đã ghép xong trên Colab GPU và lưu vào Kho ✔"
+                }
+            } catch {
+                await MainActor.run {
+                    UIApplication.shared.isIdleTimerDisabled = false
+                    self.phase = .failed(error.localizedDescription)
+                    self.hint = error.localizedDescription
+                }
+            }
+        }
     }
 }
