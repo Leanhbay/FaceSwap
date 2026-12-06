@@ -65,7 +65,7 @@ final class CloudColabClient {
         let info = try JSONDecoder().decode(ColabHealthResponse.self, from: data)
         guard info.ok else { throw CloudColabError.serverError("Server chưa sẵn sàng") }
         let gpu = info.gpu ?? "Colab GPU"
-        let eng = info.engine ?? "GHOST 2.0"
+        let eng = info.engine ?? "Full Pro GPU"
         return "\(gpu) · \(eng)"
     }
 
@@ -73,9 +73,10 @@ final class CloudColabClient {
                           pin: String,
                           sourceImage: UIImage,
                           videoURL: URL,
-                          trimStart: Double,
-                          trimEnd: Double,
+                          options: SwapOptions,
                           progress: @escaping @Sendable (Double, String) -> Void) async throws -> URL {
+        let trimStart = options.trimStartSeconds
+        let trimEnd = options.trimEndSeconds
         let base = normalizedBase(baseURL)
         guard let uploadURL = URL(string: "\(base)/swap_video") else { throw CloudColabError.invalidURL }
         guard let jpgData = sourceImage.jpegData(compressionQuality: 0.92) else {
@@ -102,6 +103,30 @@ final class CloudColabClient {
         body.append("Content-Disposition: form-data; name=\"video\"; filename=\"target.mp4\"\r\n".data(using: .utf8)!)
         body.append("Content-Type: video/mp4\r\n\r\n".data(using: .utf8)!)
         body.append(videoData)
+        body.append("\r\n".data(using: .utf8)!)
+
+        let optsDict: [String: Any] = [
+            "speedMode": options.speedMode.rawValue,
+            "blendStrength": options.blendStrength,
+            "enhancerBlend": Double(options.enhancerBlend),
+            "detailBoost2x": options.detailBoost2x,
+            "useCodeFormer": options.useCodeFormer,
+            "xsegOcclusion": options.xsegOcclusion,
+            "bisenetRegion": options.bisenetRegion,
+            "preserveInnerMouth": options.preserveInnerMouth,
+            "maskBlur": Double(options.maskBlur),
+            "expressionRestorer": options.expressionRestorer,
+            "expressionFactor": Double(options.expressionFactor),
+            "frameEnhancer": options.frameEnhancer,
+            "skinSmoothing": Double(options.skinSmoothing),
+            "faceBrightness": Double(options.faceBrightness),
+            "faceWarmth": Double(options.faceWarmth),
+            "maxDimension": Double(options.maxDimension)
+        ]
+        let optsJSON = (try? JSONSerialization.data(withJSONObject: optsDict)) ?? Data("{}".utf8)
+        body.append("--\(boundary)\r\n".data(using: .utf8)!)
+        body.append("Content-Disposition: form-data; name=\"options_json\"\r\n\r\n".data(using: .utf8)!)
+        body.append(optsJSON)
         body.append("\r\n--\(boundary)--\r\n".data(using: .utf8)!)
 
         var req = URLRequest(url: uploadURL)
