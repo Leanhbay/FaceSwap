@@ -1333,13 +1333,12 @@ final class SwapViewModel: ObservableObject {
         }
         let base = colabURL
         let pin = colabPIN
-        let tStart = options.trimStartSeconds
-        let tEnd = options.trimEndSeconds
+        let opts = options
 
         phase = .processing
         progress = 0.03
-        progressDetail = "Đang kết nối Colab GPU…"
-        hint = "Đang ghép Online bằng Colab GPU (GHOST 2.0)…"
+        progressDetail = "Đang kết nối Colab Full Pro GPU…"
+        hint = "Đang ghép Online Full Pro (512 + BiSeNet-34 + Dual-XSeg)…"
 
         workTask?.cancel()
         workTask = Task { [weak self] in
@@ -1351,8 +1350,7 @@ final class SwapViewModel: ObservableObject {
                     pin: pin,
                     sourceImage: srcImg,
                     videoURL: url,
-                    trimStart: tStart,
-                    trimEnd: tEnd
+                    options: opts
                 ) { frac, detail in
                     Task { @MainActor [weak self] in
                         self?.progress = frac
