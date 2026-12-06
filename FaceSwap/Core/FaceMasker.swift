@@ -13,6 +13,7 @@ final class FaceFusionMasker {
     private let xsegOutName: String?
     private let xsegNHWC: Bool
     private var xsegInput: MLMultiArray?
+    private var xsegExtraInput: MLMultiArray?
     private let xsegExtraModel: BackgroundSafeMLModel?
     private let xsegExtraInName: String?
     private let xsegExtraOutName: String?
@@ -52,8 +53,9 @@ final class FaceFusionMasker {
             self.xsegOutName = out.key
             self.xsegNHWC = isNHWC
             self.xsegInput = try? MLUtil.makeInput(shape: isNHWC ? [1, 256, 256, 3] : [1, 3, 256, 256])
+            self.xsegExtraInput = try? MLUtil.makeInput(shape: isNHWC ? [1, 256, 256, 3] : [1, 3, 256, 256])
         } else {
-            self.xsegModel = nil; self.xsegInName = nil; self.xsegOutName = nil; self.xsegNHWC = true; self.xsegInput = nil
+            self.xsegModel = nil; self.xsegInName = nil; self.xsegOutName = nil; self.xsegNHWC = true; self.xsegInput = nil; self.xsegExtraInput = nil
         }
 
         // Load secondary XSeg-3 Neural Occluder for Dual-XSeg Ensemble (FaceFusion `many` mode)
@@ -129,30 +131,50 @@ final class FaceFusionMasker {
         guard crop256.count >= plane * 3 else { return nil }
 
         // FaceFusion XSeg expects BGR [0..1] in NHWC (or NCHW if converted)
+        var inputBuf = [Float](repeating: 0, count: plane * 3)
         if xsegNHWC {
-            var nhwc = [Float](repeating: 0, count: plane * 3)
             for i in 0..<plane {
-                nhwc[i * 3 + 0] = crop256[plane * 2 + i] // B
-                nhwc[i * 3 + 1] = crop256[plane + i]     // G
-                nhwc[i * 3 + 2] = crop256[i]             // R
+                inputBuf[i * 3 + 0] = crop256[plane * 2 + i] // B
+                inputBuf[i * 3 + 1] = crop256[plane + i]     // G
+                inputBuf[i * 3 + 2] = crop256[i]             // R
             }
-            MLUtil.fill(arr, with: nhwc)
         } else {
-            var bgr = [Float](repeating: 0, count: plane * 3)
             for i in 0..<plane {
-                bgr[i]             = crop256[plane * 2 + i]
-                bgr[plane + i]     = crop256[plane + i]
-                bgr[plane * 2 + i] = crop256[i]
+                inputBuf[i]             = crop256[plane * 2 + i]
+                inputBuf[plane + i]     = crop256[plane + i]
+                inputBuf[plane * 2 + i] = crop256[i]
             }
-            MLUtil.fill(arr, with: bgr)
+        }
+        MLUtil.fill(arr, with: inputBuf)
+
+        // v19.1 Turbo-ANE: Run XSeg-1 and XSeg-3 concurrently on ANE instead of sequentially!
+        var raw3: [Float]? = nil
+        let xsegGroup = DispatchGroup()
+        if let m3 = activeXSegExtra(), let in3 = xsegExtraInName, let out3 = xsegExtraOutName, let arr3In = xsegExtraInput {
+            MLUtil.fill(arr3In, with: inputBuf)
+            xsegGroup.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                if let prov3 = try? MLDictionaryFeatureProvider(dictionary: [in3: MLFeatureValue(multiArray: arr3In)]),
+                   let res3 = try? m3.prediction(from: prov3),
+                   let arr3 = res3.featureValue(for: out3)?.multiArrayValue {
+                    raw3 = MLUtil.readFloats(arr3)
+                }
+                xsegGroup.leave()
+            }
         }
 
         guard let provider = try? MLDictionaryFeatureProvider(dictionary: [inName: MLFeatureValue(multiArray: arr)]),
               let res = try? model.prediction(from: provider),
-              let outArr = res.featureValue(for: outName)?.multiArrayValue else { return nil }
+              let outArr = res.featureValue(for: outName)?.multiArrayValue else {
+            xsegGroup.wait()
+            return nil
+        }
 
         let raw = MLUtil.readFloats(outArr)
-        guard raw.count >= plane else { return nil }
+        guard raw.count >= plane else {
+            xsegGroup.wait()
+            return nil
+        }
 
         var minV: Float = 1e9, maxV: Float = -1e9
         for i in 0..<plane {
@@ -174,27 +196,22 @@ final class FaceFusionMasker {
             mask256[i] = p
             sumM += p
         }
+        xsegGroup.wait()
         // Dual-XSeg Ensemble: intersect with XSeg-3 when bundled for ultra-clean hands/glasses/tongue separation
-        if let m3 = activeXSegExtra(), let in3 = xsegExtraInName, let out3 = xsegExtraOutName,
-           let prov3 = try? MLDictionaryFeatureProvider(dictionary: [in3: MLFeatureValue(multiArray: arr)]),
-           let res3 = try? m3.prediction(from: prov3),
-           let arr3 = res3.featureValue(for: out3)?.multiArrayValue {
-            let raw3 = MLUtil.readFloats(arr3)
-            if raw3.count >= plane {
-                var sum3: Float = 0
-                var tmp3 = [Float](repeating: 1.0, count: plane)
+        if let raw3 = raw3, raw3.count >= plane {
+            var sum3: Float = 0
+            var tmp3 = [Float](repeating: 1.0, count: plane)
+            for i in 0..<plane {
+                let v = raw3[i]
+                let p: Float = !v.isFinite ? 1.0 : ((v < -0.5 || v > 1.5) ? (1.0 / (1.0 + exp(-min(max(v, -12.0), 12.0)))) : min(max(v, 0.0), 1.0))
+                tmp3[i] = p
+                sum3 += p
+            }
+            if (sum3 / Float(plane)) >= 0.08 {
+                sumM = 0
                 for i in 0..<plane {
-                    let v = raw3[i]
-                    let p: Float = !v.isFinite ? 1.0 : ((v < -0.5 || v > 1.5) ? (1.0 / (1.0 + exp(-min(max(v, -12.0), 12.0)))) : min(max(v, 0.0), 1.0))
-                    tmp3[i] = p
-                    sum3 += p
-                }
-                if (sum3 / Float(plane)) >= 0.08 {
-                    sumM = 0
-                    for i in 0..<plane {
-                        mask256[i] = min(mask256[i], tmp3[i])
-                        sumM += mask256[i]
-                    }
+                    mask256[i] = min(mask256[i], tmp3[i])
+                    sumM += mask256[i]
                 }
             }
         }
@@ -467,25 +484,43 @@ final class FaceFusionMasker {
     }
 
     static func boxBlurMask(_ src: [Float], size: Int, radius: Int) -> [Float] {
-        guard radius > 0 else { return src }
+        guard radius > 0, src.count == size * size else { return src }
         let inv = 1.0 / Float(radius * 2 + 1)
         var tmp = [Float](repeating: 0, count: size * size)
         var out = [Float](repeating: 0, count: size * size)
-        for y in 0..<size {
-            let row = y * size
-            var sum: Float = 0
-            for dx in -radius...radius { sum += src[row + min(max(dx, 0), size - 1)] }
-            for x in 0..<size {
-                tmp[row + x] = sum * inv
-                sum += src[row + min(x + radius + 1, size - 1)] - src[row + max(x - radius, 0)]
+        let last = size - 1
+        src.withUnsafeBufferPointer { sBuf in
+            tmp.withUnsafeMutableBufferPointer { tBuf in
+                guard let sp = sBuf.baseAddress, let tp = tBuf.baseAddress else { return }
+                DispatchQueue.concurrentPerform(iterations: size) { y in
+                    let row = y * size
+                    var sum: Float = 0
+                    for dx in -radius...radius { sum += sp[row + min(max(dx, 0), last)] }
+                    for x in 0..<size {
+                        tp[row + x] = sum * inv
+                        sum += sp[row + min(x + radius + 1, last)] - sp[row + max(x - radius, 0)]
+                    }
+                }
             }
         }
-        for x in 0..<size {
-            var sum: Float = 0
-            for dy in -radius...radius { sum += tmp[min(max(dy, 0), size - 1) * size + x] }
-            for y in 0..<size {
-                out[y * size + x] = sum * inv
-                sum += tmp[min(y + radius + 1, size - 1) * size + x] - tmp[max(y - radius, 0) * size + x]
+        tmp.withUnsafeBufferPointer { tBuf in
+            out.withUnsafeMutableBufferPointer { oBuf in
+                guard let tp = tBuf.baseAddress, let op = oBuf.baseAddress else { return }
+                let chunks = 6
+                let colsPerChunk = (size + chunks - 1) / chunks
+                DispatchQueue.concurrentPerform(iterations: chunks) { c in
+                    let xStart = c * colsPerChunk
+                    let xEnd = min(size, xStart + colsPerChunk)
+                    if xStart >= xEnd { return }
+                    for x in xStart..<xEnd {
+                        var sum: Float = 0
+                        for dy in -radius...radius { sum += tp[min(max(dy, 0), last) * size + x] }
+                        for y in 0..<size {
+                            op[y * size + x] = sum * inv
+                            sum += tp[min(y + radius + 1, last) * size + x] - tp[max(y - radius, 0) * size + x]
+                        }
+                    }
+                }
             }
         }
         return out
@@ -735,9 +770,6 @@ final class FaceFusionMasker {
             guide[i] = 0.299 * orig[i] + 0.587 * orig[plane + i] + 0.114 * orig[2 * plane + i]
         }
 
-        let meanI = Self.boxBlurMask(guide, size: size, radius: radius)
-        let meanP = Self.boxBlurMask(mask, size: size, radius: radius)
-
         var prodIP = [Float](repeating: 0, count: plane)
         var prodII = [Float](repeating: 0, count: plane)
         for i in 0..<plane {
@@ -745,8 +777,19 @@ final class FaceFusionMasker {
             prodIP[i] = g * mask[i]
             prodII[i] = g * g
         }
-        let meanIP = Self.boxBlurMask(prodIP, size: size, radius: radius)
-        let meanII = Self.boxBlurMask(prodII, size: size, radius: radius)
+        var meanI = [Float]()
+        var meanP = [Float]()
+        var meanIP = [Float]()
+        var meanII = [Float]()
+        let maskSnap = mask
+        DispatchQueue.concurrentPerform(iterations: 4) { idx in
+            switch idx {
+            case 0: meanI = Self.boxBlurMask(guide, size: size, radius: radius)
+            case 1: meanP = Self.boxBlurMask(maskSnap, size: size, radius: radius)
+            case 2: meanIP = Self.boxBlurMask(prodIP, size: size, radius: radius)
+            default: meanII = Self.boxBlurMask(prodII, size: size, radius: radius)
+            }
+        }
 
         var aBuf = [Float](repeating: 0, count: plane)
         var bBuf = [Float](repeating: 0, count: plane)
@@ -757,8 +800,15 @@ final class FaceFusionMasker {
             aBuf[i] = a
             bBuf[i] = meanP[i] - a * meanI[i]
         }
-        let meanA = Self.boxBlurMask(aBuf, size: size, radius: radius)
-        let meanB = Self.boxBlurMask(bBuf, size: size, radius: radius)
+        var meanA = [Float]()
+        var meanB = [Float]()
+        DispatchQueue.concurrentPerform(iterations: 2) { idx in
+            if idx == 0 {
+                meanA = Self.boxBlurMask(aBuf, size: size, radius: radius)
+            } else {
+                meanB = Self.boxBlurMask(bBuf, size: size, radius: radius)
+            }
+        }
 
         // v17.4 Tear-Free Edge-Aware Guided Filter:
         // Snaps boundary cleanly to real hair/jawline edges WITHOUT hard luminance hole-punching

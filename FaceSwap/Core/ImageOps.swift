@@ -1041,139 +1041,200 @@ enum ImageOps {
         var faceROI = [Float](repeating: 0, count: n * 3)
         var m0 = [Float](repeating: 0, count: n)
 
-        for ry in 0..<rh {
-            let fy = y0 + ry
-            let rowBase = fy * bpr
-            let rOff = ry * rw
-            for rx in 0..<rw {
-                let fx = x0 + rx
-                let p = rowBase + fx * 4
-                let idx = rOff + rx
-                let oR = Float(base[p + 2]) / 255.0
-                let oG = Float(base[p + 1]) / 255.0
-                let oB = Float(base[p + 0]) / 255.0
-                origROI[idx] = oR; origROI[n + idx] = oG; origROI[2 * n + idx] = oB
+        // v19.1 Turbo Multi-Core: Parallelize Bicubic ROI warp across all iPhone CPU cores with zero bounds checks
+        let inv255: Float = 1.0 / 255.0
+        let fStrength = Float(strength)
+        face.withUnsafeBufferPointer { fBuf in
+            mask.withUnsafeBufferPointer { mBuf in
+                origROI.withUnsafeMutableBufferPointer { oROIBuf in
+                    faceROI.withUnsafeMutableBufferPointer { fROIBuf in
+                        m0.withUnsafeMutableBufferPointer { m0Buf in
+                            guard let fp = fBuf.baseAddress, let mp = mBuf.baseAddress,
+                                  let op = oROIBuf.baseAddress, let frp = fROIBuf.baseAddress,
+                                  let m0p = m0Buf.baseAddress else { return }
+                            DispatchQueue.concurrentPerform(iterations: rh) { ry in
+                                let fy = y0 + ry
+                                let rowBase = fy * bpr
+                                let rOff = ry * rw
+                                for rx in 0..<rw {
+                                    let fx = x0 + rx
+                                    let p = rowBase + fx * 4
+                                    let idx = rOff + rx
+                                    let oR = Float(base[p + 2]) * inv255
+                                    let oG = Float(base[p + 1]) * inv255
+                                    let oB = Float(base[p + 0]) * inv255
+                                    op[idx] = oR; op[n + idx] = oG; op[2 * n + idx] = oB
 
-                let (ux, uy) = inv.apply(Double(fx), Double(fy))
-                let gx = ux - 0.5, gy = uy - 0.5
-                let gx0 = Int(floor(gx)), gy0 = Int(floor(gy))
-                let gx1 = gx0 + 1, gy1 = gy0 + 1
-                if gx0 >= 0 && gy0 >= 0 && gx1 < size && gy1 < size {
-                    let ax = gx - Double(gx0), ay = gy - Double(gy0)
-                    let i00 = gy0 * size + gx0, i10 = gy0 * size + gx1
-                    let i01 = gy1 * size + gx0, i11 = gy1 * size + gx1
-                    let w00 = (1 - ax) * (1 - ay), w10 = ax * (1 - ay), w01 = (1 - ax) * ay, w11 = ax * ay
-                    let mv = Float(Double(mask[i00]) * w00 + Double(mask[i10]) * w10 + Double(mask[i01]) * w01 + Double(mask[i11]) * w11)
-                    let cm = min(max(mv, 0.0), 1.0)
-                    m0[idx] = min(max(cm * cm * (3.0 - 2.0 * cm) * Float(strength), 0.0), 1.0)
+                                    let (ux, uy) = inv.apply(Double(fx), Double(fy))
+                                    let gx = ux - 0.5, gy = uy - 0.5
+                                    let gx0 = Int(floor(gx)), gy0 = Int(floor(gy))
+                                    let gx1 = gx0 + 1, gy1 = gy0 + 1
+                                    if gx0 >= 0 && gy0 >= 0 && gx1 < size && gy1 < size {
+                                        let ax = gx - Double(gx0), ay = gy - Double(gy0)
+                                        let i00 = gy0 * size + gx0, i10 = gy0 * size + gx1
+                                        let i01 = gy1 * size + gx0, i11 = gy1 * size + gx1
+                                        let w00 = (1 - ax) * (1 - ay), w10 = ax * (1 - ay), w01 = (1 - ax) * ay, w11 = ax * ay
+                                        let mv = Float(Double(mp[i00]) * w00 + Double(mp[i10]) * w10 + Double(mp[i01]) * w01 + Double(mp[i11]) * w11)
+                                        let cm = min(max(mv, 0.0), 1.0)
+                                        m0p[idx] = min(max(cm * cm * (3.0 - 2.0 * cm) * fStrength, 0.0), 1.0)
 
-                    let useBicubic = (gx0 >= 1 && gy0 >= 1 && gx0 + 2 < size && gy0 + 2 < size)
-                    let fax = Float(ax), fay = Float(ay)
-                    let wx0 = useBicubic ? cubicWeight(fax + 1) : 0
-                    let wx1 = useBicubic ? cubicWeight(fax)     : 0
-                    let wx2 = useBicubic ? cubicWeight(1 - fax) : 0
-                    let wx3 = useBicubic ? cubicWeight(2 - fax) : 0
-                    let wy0 = useBicubic ? cubicWeight(fay + 1) : 0
-                    let wy1 = useBicubic ? cubicWeight(fay)     : 0
-                    let wy2 = useBicubic ? cubicWeight(1 - fay) : 0
-                    let wy3 = useBicubic ? cubicWeight(2 - fay) : 0
+                                        let useBicubic = (gx0 >= 1 && gy0 >= 1 && gx0 + 2 < size && gy0 + 2 < size)
+                                        let fax = Float(ax), fay = Float(ay)
+                                        let wx0 = useBicubic ? cubicWeight(fax + 1) : 0
+                                        let wx1 = useBicubic ? cubicWeight(fax)     : 0
+                                        let wx2 = useBicubic ? cubicWeight(1 - fax) : 0
+                                        let wx3 = useBicubic ? cubicWeight(2 - fax) : 0
+                                        let wy0 = useBicubic ? cubicWeight(fay + 1) : 0
+                                        let wy1 = useBicubic ? cubicWeight(fay)     : 0
+                                        let wy2 = useBicubic ? cubicWeight(1 - fay) : 0
+                                        let wy3 = useBicubic ? cubicWeight(2 - fay) : 0
 
-                    for c in 0..<3 {
-                        let off = c * plane
-                        let v: Float
-                        if useBicubic {
-                            let r0 = (gy0 - 1) * size + (gx0 - 1), r1 = gy0 * size + (gx0 - 1)
-                            let r2 = (gy0 + 1) * size + (gx0 - 1), r3 = (gy0 + 2) * size + (gx0 - 1)
-                            let s0 = face[off + r0] * wx0 + face[off + r0 + 1] * wx1 + face[off + r0 + 2] * wx2 + face[off + r0 + 3] * wx3
-                            let s1 = face[off + r1] * wx0 + face[off + r1 + 1] * wx1 + face[off + r1 + 2] * wx2 + face[off + r1 + 3] * wx3
-                            let s2 = face[off + r2] * wx0 + face[off + r2 + 1] * wx1 + face[off + r2 + 2] * wx2 + face[off + r2 + 3] * wx3
-                            let s3 = face[off + r3] * wx0 + face[off + r3 + 1] * wx1 + face[off + r3 + 2] * wx2 + face[off + r3 + 3] * wx3
-                            v = s0 * wy0 + s1 * wy1 + s2 * wy2 + s3 * wy3
-                        } else {
-                            v = Float(Double(face[off + i00]) * w00 + Double(face[off + i10]) * w10 + Double(face[off + i01]) * w01 + Double(face[off + i11]) * w11)
+                                        for c in 0..<3 {
+                                            let off = c * plane
+                                            let v: Float
+                                            if useBicubic {
+                                                let r0 = (gy0 - 1) * size + (gx0 - 1), r1 = gy0 * size + (gx0 - 1)
+                                                let r2 = (gy0 + 1) * size + (gx0 - 1), r3 = (gy0 + 2) * size + (gx0 - 1)
+                                                let s0 = fp[off + r0] * wx0 + fp[off + r0 + 1] * wx1 + fp[off + r0 + 2] * wx2 + fp[off + r0 + 3] * wx3
+                                                let s1 = fp[off + r1] * wx0 + fp[off + r1 + 1] * wx1 + fp[off + r1 + 2] * wx2 + fp[off + r1 + 3] * wx3
+                                                let s2 = fp[off + r2] * wx0 + fp[off + r2 + 1] * wx1 + fp[off + r2 + 2] * wx2 + fp[off + r2 + 3] * wx3
+                                                let s3 = fp[off + r3] * wx0 + fp[off + r3 + 1] * wx1 + fp[off + r3 + 2] * wx2 + fp[off + r3 + 3] * wx3
+                                                v = s0 * wy0 + s1 * wy1 + s2 * wy2 + s3 * wy3
+                                            } else {
+                                                v = Float(Double(fp[off + i00]) * w00 + Double(fp[off + i10]) * w10 + Double(fp[off + i01]) * w01 + Double(fp[off + i11]) * w11)
+                                            }
+                                            frp[c * n + idx] = v.isFinite ? min(max(v, 0.0), 1.0) : op[c * n + idx]
+                                        }
+                                    } else {
+                                        frp[idx] = oR; frp[n + idx] = oG; frp[2 * n + idx] = oB
+                                    }
+                                }
+                            }
                         }
-                        faceROI[c * n + idx] = v.isFinite ? min(max(v, 0.0), 1.0) : origROI[c * n + idx]
                     }
-                } else {
-                    faceROI[idx] = oR; faceROI[n + idx] = oG; faceROI[2 * n + idx] = oB
                 }
             }
         }
 
-        // Fast separable box blur on rectangular ROI (rw x rh)
-        func blurRect(_ src: [Float], radius: Int) -> [Float] {
-            guard radius > 0 else { return src }
-            let inv = 1.0 / Float(radius * 2 + 1)
-            var tmp = [Float](repeating: 0, count: n)
+        // Fast separable box blur on rectangular ROI (rw x rh) with raw pointers
+        func blurRectPtr(_ sp: UnsafePointer<Float>, radius: Int) -> [Float] {
             var dst = [Float](repeating: 0, count: n)
-            for y in 0..<rh {
-                let row = y * rw
-                var s: Float = 0
-                for dx in -radius...radius { s += src[row + min(max(dx, 0), rw - 1)] }
-                for x in 0..<rw {
-                    tmp[row + x] = s * inv
-                    s += src[row + min(x + radius + 1, rw - 1)] - src[row + max(x - radius, 0)]
+            guard radius > 0 else {
+                dst.withUnsafeMutableBufferPointer { dBuf in
+                    dBuf.baseAddress?.update(from: sp, count: n)
+                }
+                return dst
+            }
+            let inv = 1.0 / Float(radius * 2 + 1)
+            let lastX = rw - 1, lastY = rh - 1
+            var tmp = [Float](repeating: 0, count: n)
+            tmp.withUnsafeMutableBufferPointer { tBuf in
+                guard let tp = tBuf.baseAddress else { return }
+                for y in 0..<rh {
+                    let row = y * rw
+                    var s: Float = 0
+                    for dx in -radius...radius { s += sp[row + min(max(dx, 0), lastX)] }
+                    for x in 0..<rw {
+                        tp[row + x] = s * inv
+                        s += sp[row + min(x + radius + 1, lastX)] - sp[row + max(x - radius, 0)]
+                    }
                 }
             }
-            for x in 0..<rw {
-                var s: Float = 0
-                for dy in -radius...radius { s += tmp[min(max(dy, 0), rh - 1) * rw + x] }
-                for y in 0..<rh {
-                    dst[y * rw + x] = s * inv
-                    s += tmp[min(y + radius + 1, rh - 1) * rw + x] - tmp[max(y - radius, 0) * rw + x]
+            tmp.withUnsafeBufferPointer { tBuf in
+                dst.withUnsafeMutableBufferPointer { dBuf in
+                    guard let tp = tBuf.baseAddress, let dp = dBuf.baseAddress else { return }
+                    for x in 0..<rw {
+                        var s: Float = 0
+                        for dy in -radius...radius { s += tp[min(max(dy, 0), lastY) * rw + x] }
+                        for y in 0..<rh {
+                            dp[y * rw + x] = s * inv
+                            s += tp[min(y + radius + 1, lastY) * rw + x] - tp[max(y - radius, 0) * rw + x]
+                        }
+                    }
                 }
             }
             return dst
         }
 
-        // v17.4 Seamless Zero-Crease Laplacian PasteBack:
-        // Compact radii (rMed <= 4px, rLow <= 8px) + NO hard outerGate step (eliminates thin dark jawline/cheek crease!)
-        // + smooth contrast-aware crossfade so dark hair/neck never bleeds into bright chin/cheek skin.
+        // v17.4 Seamless Zero-Crease Laplacian PasteBack (v19.1: 3 RGB channels computed in parallel!)
         let rMed = min(4, max(2, min(rw, rh) / 64))
         let rLow = min(8, max(3, min(rw, rh) / 40))
-        let m1 = blurRect(m0, radius: rMed)
-        let m2 = blurRect(m1, radius: rLow)
+        let m1 = m0.withUnsafeBufferPointer { blurRectPtr($0.baseAddress!, radius: rMed) }
+        let m2 = m1.withUnsafeBufferPointer { blurRectPtr($0.baseAddress!, radius: rLow) }
 
         var outROI = [Float](repeating: 0, count: n * 3)
-        for c in 0..<3 {
-            let off = c * n
-            let oC = Array(origROI[off..<(off + n)])
-            let fC = Array(faceROI[off..<(off + n)])
-            let oG1 = blurRect(oC, radius: rMed)
-            let fG1 = blurRect(fC, radius: rMed)
-            let oG2 = blurRect(oG1, radius: rLow)
-            let fG2 = blurRect(fG1, radius: rLow)
-            for i in 0..<n {
-                let mm0 = m0[i]
-                if mm0 <= 0.001 {
-                    outROI[off + i] = oC[i]
-                    continue
+        origROI.withUnsafeBufferPointer { oBuf in
+            faceROI.withUnsafeBufferPointer { fBuf in
+                m0.withUnsafeBufferPointer { m0Buf in
+                    m1.withUnsafeBufferPointer { m1Buf in
+                        m2.withUnsafeBufferPointer { m2Buf in
+                            outROI.withUnsafeMutableBufferPointer { outBuf in
+                                guard let op = oBuf.baseAddress, let fp = fBuf.baseAddress,
+                                      let m0p = m0Buf.baseAddress, let m1p = m1Buf.baseAddress,
+                                      let m2p = m2Buf.baseAddress, let outp = outBuf.baseAddress else { return }
+                                DispatchQueue.concurrentPerform(iterations: 3) { c in
+                                    let off = c * n
+                                    let oC = op + off
+                                    let fC = fp + off
+                                    let oG1 = blurRectPtr(oC, radius: rMed)
+                                    let fG1 = blurRectPtr(fC, radius: rMed)
+                                    let oG2 = oG1.withUnsafeBufferPointer { blurRectPtr($0.baseAddress!, radius: rLow) }
+                                    let fG2 = fG1.withUnsafeBufferPointer { blurRectPtr($0.baseAddress!, radius: rLow) }
+                                    oG1.withUnsafeBufferPointer { oG1b in
+                                        fG1.withUnsafeBufferPointer { fG1b in
+                                            oG2.withUnsafeBufferPointer { oG2b in
+                                                fG2.withUnsafeBufferPointer { fG2b in
+                                                    guard let og1p = oG1b.baseAddress, let fg1p = fG1b.baseAddress,
+                                                          let og2p = oG2b.baseAddress, let fg2p = fG2b.baseAddress else { return }
+                                                    let dstC = outp + off
+                                                    for i in 0..<n {
+                                                        let mm0 = m0p[i]
+                                                        if mm0 <= 0.001 {
+                                                            dstC[i] = oC[i]
+                                                            continue
+                                                        }
+                                                        let direct = oC[i] * (1 - mm0) + fC[i] * mm0
+                                                        let oL0 = oC[i] - og1p[i], fL0 = fC[i] - fg1p[i]
+                                                        let oL1 = og1p[i] - og2p[i], fL1 = fg1p[i] - fg2p[i]
+                                                        let b0 = oL0 * (1 - mm0) + fL0 * mm0
+                                                        let b1 = oL1 * (1 - m1p[i]) + fL1 * m1p[i]
+                                                        let b2 = og2p[i] * (1 - m2p[i]) + fg2p[i] * m2p[i]
+                                                        let lap = b0 + b1 + b2
+                                                        let bgDiff = abs(og2p[i] - fg2p[i])
+                                                        let directW = min(max((bgDiff - 0.12) / 0.16, 0.0), 1.0)
+                                                        dstC[i] = min(max(lap * (1.0 - directW) + direct * directW, 0.0), 1.0)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
-                let direct = oC[i] * (1 - mm0) + fC[i] * mm0
-                let oL0 = oC[i] - oG1[i], fL0 = fC[i] - fG1[i]
-                let oL1 = oG1[i] - oG2[i], fL1 = fG1[i] - fG2[i]
-                let b0 = oL0 * (1 - mm0) + fL0 * mm0
-                let b1 = oL1 * (1 - m1[i]) + fL1 * m1[i]
-                let b2 = oG2[i] * (1 - m2[i]) + fG2[i] * m2[i]
-                let lap = b0 + b1 + b2
-                let bgDiff = abs(oG2[i] - fG2[i])
-                let directW = min(max((bgDiff - 0.12) / 0.16, 0.0), 1.0)
-                outROI[off + i] = min(max(lap * (1.0 - directW) + direct * directW, 0.0), 1.0)
             }
         }
 
-        // Write seamlessly blended ROI back to BGRA frame
-        for ry in 0..<rh {
-            let fy = y0 + ry
-            let rowBase = fy * bpr
-            let rOff = ry * rw
-            for rx in 0..<rw {
-                let idx = rOff + rx
-                if m2[idx] <= 0.003 && m0[idx] <= 0.003 { continue }
-                let p = rowBase + (x0 + rx) * 4
-                base[p + 2] = UInt8(min(max(outROI[idx] * 255.0, 0), 255).rounded())
-                base[p + 1] = UInt8(min(max(outROI[n + idx] * 255.0, 0), 255).rounded())
-                base[p + 0] = UInt8(min(max(outROI[2 * n + idx] * 255.0, 0), 255).rounded())
+        // Write seamlessly blended ROI back to BGRA frame in parallel across rows
+        outROI.withUnsafeBufferPointer { outBuf in
+            m0.withUnsafeBufferPointer { m0Buf in
+                m2.withUnsafeBufferPointer { m2Buf in
+                    guard let outp = outBuf.baseAddress, let m0p = m0Buf.baseAddress, let m2p = m2Buf.baseAddress else { return }
+                    DispatchQueue.concurrentPerform(iterations: rh) { ry in
+                        let fy = y0 + ry
+                        let rowBase = fy * bpr
+                        let rOff = ry * rw
+                        for rx in 0..<rw {
+                            let idx = rOff + rx
+                            if m2p[idx] <= 0.003 && m0p[idx] <= 0.003 { continue }
+                            let p = rowBase + (x0 + rx) * 4
+                            base[p + 2] = UInt8(min(max(outp[idx] * 255.0, 0), 255).rounded())
+                            base[p + 1] = UInt8(min(max(outp[n + idx] * 255.0, 0), 255).rounded())
+                            base[p + 0] = UInt8(min(max(outp[2 * n + idx] * 255.0, 0), 255).rounded())
+                        }
+                    }
+                }
             }
         }
     }

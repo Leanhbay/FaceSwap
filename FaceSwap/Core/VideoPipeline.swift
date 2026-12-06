@@ -1108,12 +1108,17 @@ final class VideoPipeline {
                                     let canReuseBi = false // v17.5: Always run BiSeNet every frame in parallel on ANE (eliminates odd-frame cheek/chin seam!)
                                     let runBi = options.bisenetRegion && !canReuseBi
                                     let keepMouth = options.preserveInnerMouth
-                                    let runMesh478 = (landmarker68 != nil) && (speedMode != .turbo)
+                                    // v19.1 Turbo-ANE: Skip wasted face_mesh_478 when restoreEyes is OFF (zero quality change!)
+                                    let runMesh478 = (landmarker68 != nil) && (speedMode != .turbo) && options.restoreEyes
 
                                     if runXSeg {
                                         aneGroup.enter()
                                         aneQueue.async {
                                             parXSeg = masker.createOcclusionMask(origPlanarRGB: origSnap256, size: 256)
+                                            aneGroup.leave()
+                                        }
+                                        aneGroup.enter()
+                                        aneQueue.async {
                                             parSelfie = masker.createSelfieMulticlassMask(origPlanarRGB: origSnap256, size: 256)
                                             aneGroup.leave()
                                         }

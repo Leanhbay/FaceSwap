@@ -167,7 +167,7 @@ final class HyperSwapper {
 
     init(url: URL, emapURL: URL? = nil) throws {
         do {
-            model = try BackgroundSafeMLModel(url: url, foregroundUnits: .cpuAndGPU)
+            model = try BackgroundSafeMLModel(url: url, foregroundUnits: .all) // v19.1 Turbo-ANE: unlocks 16-core Neural Engine
         } catch {
             throw ModelError.loadFailed(emapURL != nil ? "reswapper_256" : "hyperswap_256")
         }
@@ -359,7 +359,7 @@ final class FaceSwapper {
 
     init(swapperURL: URL, emapURL: URL) throws {
         let cfg = MLModelConfiguration()
-        cfg.computeUnits = .cpuAndGPU
+        cfg.computeUnits = .all // v19.1 Turbo-ANE
         model = try MLModel(contentsOf: swapperURL, configuration: cfg)
         var imgName: String?
         var imgShape: [NSNumber] = [1, 3, 128, 128]
@@ -463,7 +463,7 @@ final class FaceEnhancer {
     init(url: URL) throws {
         // GPEN-BFR-256 (StyleGAN2) can overflow FP16 on ANE causing black oval patches;
         // .cpuAndGPU runs smoothly on Apple Metal GPU, switching single-copy to .cpuOnly in background!
-        model = try BackgroundSafeMLModel(url: url, foregroundUnits: .cpuAndGPU)
+        model = try BackgroundSafeMLModel(url: url, foregroundUnits: .all) // v19.1 Turbo-ANE: unlocks 16-core Neural Engine
         guard let inp = model.modelDescription.inputDescriptionsByName.first,
               let out = model.modelDescription.outputDescriptionsByName.first else {
             throw ModelError.badIO("enhancer")
@@ -534,7 +534,7 @@ final class CodeFormerRestorer {
     private var weightArray: MLMultiArray?
 
     init(url: URL) throws {
-        self.model = try BackgroundSafeMLModel(url: url, foregroundUnits: .cpuAndGPU)
+        self.model = try BackgroundSafeMLModel(url: url, foregroundUnits: .all) // v19.1 Turbo-ANE: unlocks 16-core Neural Engine
 
         var imgN: String?
         var wN: String?
