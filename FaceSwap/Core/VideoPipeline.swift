@@ -736,6 +736,12 @@ final class VideoPipeline {
         var prevBiRegionCache: [Int: [Float]] = [:]
         var prevBiMouthCache: [Int: [Float]] = [:]
         let aneQueue = DispatchQueue(label: "com.faceswap.ane.parallel", qos: .userInitiated, attributes: .concurrent)
+        // v19.2 Max-Speed: Async double-buffered H.264/HEVC encode queue overlaps VideoToolbox encoding with next-frame AI!
+        let encodeQueue = DispatchQueue(label: "com.faceswap.video.encode", qos: .userInitiated)
+        let encodeSem = DispatchSemaphore(value: 2)
+        let encodeGroup = DispatchGroup()
+        let encodeLock = NSLock()
+        var encodeError: Error? = nil
         var prevFrameLumaSample: [Float] = []
         metalProcessor.resetColorTemporalState()
         var frameIndex = 0
@@ -743,6 +749,7 @@ final class VideoPipeline {
 
         while reader.status == .reading {
             if isCancelled {
+                encodeGroup.wait()
                 reader.cancelReading(); writer.cancelWriting()
                 try? FileManager.default.removeItem(at: tempURL)
                 throw PipelineError.cancelled
@@ -1497,19 +1504,44 @@ final class VideoPipeline {
                 dstBuffer = dst
             }
 
-            guard let dst = dstBuffer else { throw PipelineError.writerFailed("pool exhausted") }
-            while !writerInput.isReadyForMoreMediaData {
-                if isCancelled {
-                    reader.cancelReading(); writer.cancelWriting()
-                    try? FileManager.default.removeItem(at: tempURL)
-                    throw PipelineError.cancelled
-                }
-                if writer.status != .writing { break }
-                try await Task.sleep(nanoseconds: 2_000_000)
+            guard let dst = dstBuffer else {
+                encodeGroup.wait()
+                throw PipelineError.writerFailed("pool exhausted")
             }
-            if writer.status != .writing { throw PipelineError.writerFailed(writer.error?.localizedDescription ?? "writer stopped") }
-            if !adaptor.append(dst, withPresentationTime: outPTS) {
-                throw PipelineError.writerFailed(writer.error?.localizedDescription ?? "append")
+            encodeLock.lock()
+            let prevEncErr = encodeError
+            encodeLock.unlock()
+            if let err = prevEncErr {
+                encodeGroup.wait()
+                throw err
+            }
+            encodeSem.wait()
+            let encPTS = outPTS
+            encodeGroup.enter()
+            encodeQueue.async {
+                defer {
+                    encodeSem.signal()
+                    encodeGroup.leave()
+                }
+                encodeLock.lock()
+                let hasErr = (encodeError != nil)
+                encodeLock.unlock()
+                if hasErr { return }
+                while !writerInput.isReadyForMoreMediaData {
+                    if writer.status != .writing { break }
+                    usleep(1000)
+                }
+                if writer.status != .writing {
+                    encodeLock.lock()
+                    encodeError = PipelineError.writerFailed(writer.error?.localizedDescription ?? "writer stopped")
+                    encodeLock.unlock()
+                    return
+                }
+                if !adaptor.append(dst, withPresentationTime: encPTS) {
+                    encodeLock.lock()
+                    encodeError = PipelineError.writerFailed(writer.error?.localizedDescription ?? "append")
+                    encodeLock.unlock()
+                }
             }
 
             frameIndex += 1
@@ -1536,6 +1568,16 @@ final class VideoPipeline {
             throw PipelineError.readerFailed("không đọc được khung hình nào")
         }
 
+        // v19.2 Max-Speed: Drain in-flight async encode frames before closing writer
+        encodeGroup.wait()
+        encodeLock.lock()
+        let finalEncErr = encodeError
+        encodeLock.unlock()
+        if let err = finalEncErr {
+            writer.cancelWriting()
+            try? FileManager.default.removeItem(at: tempURL)
+            throw err
+        }
         writerInput.markAsFinished()
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             writer.finishWriting {

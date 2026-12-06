@@ -84,24 +84,38 @@ enum CinemaVFXEngine {
             }
         }
 
-        // Apply with gentle per-channel shift cap (+-0.14) so skin tones stay 100% natural!
+        // v19.2 Max-Speed: Multi-core apply with gentle per-channel shift cap (+-0.14)
         let w = Double(min(max(blend, 0), 1))
-        for i in 0..<plane {
-            let m = Double(mask[i])
-            if m <= 0.004 { continue }
-            let effW = w * m
-            let curR = Double(gen[i]), curG = Double(gen[plane + i]), curB = Double(gen[2 * plane + i])
-            let g0 = curR - gMean[0], g1 = curG - gMean[1], g2 = curB - gMean[2]
-            let nr = T[0][0] * g0 + T[0][1] * g1 + T[0][2] * g2 + oMean[0]
-            let ng = T[1][0] * g0 + T[1][1] * g1 + T[1][2] * g2 + oMean[1]
-            let nb = T[2][0] * g0 + T[2][1] * g1 + T[2][2] * g2 + oMean[2]
-            if nr.isFinite && ng.isFinite && nb.isFinite {
-                let dR = min(max((nr - curR) * effW, -0.14), 0.14)
-                let dG = min(max((ng - curG) * effW, -0.14), 0.14)
-                let dB = min(max((nb - curB) * effW, -0.14), 0.14)
-                gen[i]             = Float(min(max(curR + dR, 0), 1))
-                gen[plane + i]     = Float(min(max(curG + dG, 0), 1))
-                gen[2 * plane + i] = Float(min(max(curB + dB, 0), 1))
+        let t00 = T[0][0], t01 = T[0][1], t02 = T[0][2]
+        let t10 = T[1][0], t11 = T[1][1], t12 = T[1][2]
+        let t20 = T[2][0], t21 = T[2][1], t22 = T[2][2]
+        let gm0 = gMean[0], gm1 = gMean[1], gm2 = gMean[2]
+        let om0 = oMean[0], om1 = oMean[1], om2 = oMean[2]
+        mask.withUnsafeBufferPointer { mBuf in
+            gen.withUnsafeMutableBufferPointer { gBuf in
+                guard let mp = mBuf.baseAddress, let gp = gBuf.baseAddress else { return }
+                DispatchQueue.concurrentPerform(iterations: size) { y in
+                    let row = y * size
+                    for x in 0..<size {
+                        let i = row + x
+                        let m = Double(mp[i])
+                        if m <= 0.004 { continue }
+                        let effW = w * m
+                        let curR = Double(gp[i]), curG = Double(gp[plane + i]), curB = Double(gp[2 * plane + i])
+                        let g0 = curR - gm0, g1 = curG - gm1, g2 = curB - gm2
+                        let nr = t00 * g0 + t01 * g1 + t02 * g2 + om0
+                        let ng = t10 * g0 + t11 * g1 + t12 * g2 + om1
+                        let nb = t20 * g0 + t21 * g1 + t22 * g2 + om2
+                        if nr.isFinite && ng.isFinite && nb.isFinite {
+                            let dR = min(max((nr - curR) * effW, -0.14), 0.14)
+                            let dG = min(max((ng - curG) * effW, -0.14), 0.14)
+                            let dB = min(max((nb - curB) * effW, -0.14), 0.14)
+                            gp[i]             = Float(min(max(curR + dR, 0), 1))
+                            gp[plane + i]     = Float(min(max(curG + dG, 0), 1))
+                            gp[2 * plane + i] = Float(min(max(curB + dB, 0), 1))
+                        }
+                    }
+                }
             }
         }
     }
@@ -125,8 +139,15 @@ enum CinemaVFXEngine {
         }
 
         let rad = max(4, size / 24)
-        let oSmooth = FaceFusionMasker.boxBlurMask(oLuma, size: size, radius: rad)
-        let gSmooth = FaceFusionMasker.boxBlurMask(gLuma, size: size, radius: rad)
+        var oSmooth = [Float]()
+        var gSmooth = [Float]()
+        DispatchQueue.concurrentPerform(iterations: 2) { idx in
+            if idx == 0 {
+                oSmooth = FaceFusionMasker.boxBlurMask(oLuma, size: size, radius: rad)
+            } else {
+                gSmooth = FaceFusionMasker.boxBlurMask(gLuma, size: size, radius: rad)
+            }
+        }
 
         // Fit 4-basis Spherical Harmonics (ambient + X/Y/Z directional light) over 3D facial hemisphere normals
         var shO = [Float](repeating: 0, count: 4)
@@ -158,32 +179,45 @@ enum CinemaVFXEngine {
             shDiff[b] = min(max((shO[b] - shG[b]) / shNorm[b], -0.22), 0.22)
         }
 
-        for y in 0..<size {
-            let yn = (Float(y) * invS - 0.50) * 2.0
-            let row = y * size
-            for x in 0..<size {
-                let i = row + x
-                let m = mask[i]
-                if m <= 0.02 { continue }
-                let xn = (Float(x) * invS - 0.50) * 2.0
-                let r2 = min(0.95, xn * xn + yn * yn)
-                let nz = sqrt(max(0.05, 1.0 - r2))
+        let sd0 = shDiff[0] * 0.25, sd1 = shDiff[1], sd2 = shDiff[2], sd3 = shDiff[3]
+        let str55 = strength * 0.55, str60 = strength * 0.60
+        mask.withUnsafeBufferPointer { mBuf in
+            oSmooth.withUnsafeBufferPointer { osBuf in
+                gSmooth.withUnsafeBufferPointer { gsBuf in
+                    oLuma.withUnsafeBufferPointer { olBuf in
+                        gen.withUnsafeMutableBufferPointer { gBuf in
+                            guard let mp = mBuf.baseAddress, let osp = osBuf.baseAddress,
+                                  let gsp = gsBuf.baseAddress, let olp = olBuf.baseAddress,
+                                  let gp = gBuf.baseAddress else { return }
+                            DispatchQueue.concurrentPerform(iterations: size) { y in
+                                let yn = (Float(y) * invS - 0.50) * 2.0
+                                let row = y * size
+                                for x in 0..<size {
+                                    let i = row + x
+                                    let m = mp[i]
+                                    if m <= 0.02 { continue }
+                                    let xn = (Float(x) * invS - 0.50) * 2.0
+                                    let r2 = min(0.95, xn * xn + yn * yn)
+                                    let nz = sqrt(max(0.05, 1.0 - r2))
 
-                // 1. Spherical Harmonics 3D directional key/fill relighting delta
-                let shDelta = (shDiff[0] * 0.25 + shDiff[1] * xn + shDiff[2] * yn + shDiff[3] * (nz - 0.65)) * (strength * 0.55 * m)
+                                    let shDelta = (sd0 + sd1 * xn + sd2 * yn + sd3 * (nz - 0.65)) * (str55 * m)
+                                    let ratio = min(max((osp[i] + 0.06) / (gsp[i] + 0.06), 0.65), 1.42)
+                                    let shadeGain = 1.0 + (ratio - 1.0) * (str60 * m)
 
-                // 2. Local cast-shadow ratio (captures hard nose/hair/glasses cast shadows!)
-                let ratio = min(max((oSmooth[i] + 0.06) / (gSmooth[i] + 0.06), 0.65), 1.42)
-                let shadeGain = 1.0 + (ratio - 1.0) * (strength * 0.60 * m)
+                                    let oSpec = max(0.0, olp[i] - osp[i] - 0.09)
+                                    let oneMinusNz = max(0.0, 1.0 - nz)
+                                    let fresnel = (oneMinusNz * oneMinusNz) * 0.25 + 0.75
+                                    let specAdd = oSpec * fresnel * (str60 * m)
+                                    let add = shDelta + specAdd
 
-                // 3. Cook-Torrance specular oil highlight transfer (nose bridge, forehead, cheekbones)
-                let oSpec = max(0.0, oLuma[i] - oSmooth[i] - 0.09)
-                let fresnel = pow(max(0.0, 1.0 - nz), 2.0) * 0.25 + 0.75
-                let specAdd = oSpec * fresnel * (strength * 0.60 * m)
-
-                gen[i]             = min(max(gen[i]             * shadeGain + shDelta + specAdd, 0), 1)
-                gen[plane + i]     = min(max(gen[plane + i]     * shadeGain + shDelta + specAdd, 0), 1)
-                gen[2 * plane + i] = min(max(gen[2 * plane + i] * shadeGain + shDelta + specAdd, 0), 1)
+                                    gp[i]             = min(max(gp[i]             * shadeGain + add, 0), 1)
+                                    gp[plane + i]     = min(max(gp[plane + i]     * shadeGain + add, 0), 1)
+                                    gp[2 * plane + i] = min(max(gp[2 * plane + i] * shadeGain + add, 0), 1)
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -1153,55 +1187,60 @@ extension CinemaVFXEngine {
             hasAny = true
         }
 
-        // Apply smooth 4-zone boundary color anchoring + asymmetric forehead/temple feathering
-        for y in 0..<size {
-            let yn = Float(y) * invS
-            let row = y * size
-            // Forehead feather stays strictly above eyebrows (eyebrows start at ~0.32 in 5-pt aligned template)
-            let foreheadRamp: Float
-            if yn < 0.26 {
-                let t = min(max((yn - 0.04) / 0.22, 0.0), 1.0)
-                foreheadRamp = t * t * (3.0 - 2.0 * t)
-            } else {
-                foreheadRamp = 1.0
-            }
+        // v19.2 Max-Speed: Multi-core 4-zone boundary color anchoring + asymmetric forehead/temple feathering
+        let dr0 = dR[0], dr1 = dR[1], dr2 = dR[2], dr3 = dR[3]
+        let dg0 = dG[0], dg1 = dG[1], dg2 = dG[2], dg3 = dG[3]
+        let db0 = dB[0], db1 = dB[1], db2 = dB[2], db3 = dB[3]
+        mask.withUnsafeMutableBufferPointer { mBuf in
+            gen.withUnsafeMutableBufferPointer { gBuf in
+                guard let mp = mBuf.baseAddress, let gp = gBuf.baseAddress else { return }
+                DispatchQueue.concurrentPerform(iterations: size) { y in
+                    let yn = Float(y) * invS
+                    let row = y * size
+                    let foreheadRamp: Float
+                    if yn < 0.26 {
+                        let t = min(max((yn - 0.04) / 0.22, 0.0), 1.0)
+                        foreheadRamp = t * t * (3.0 - 2.0 * t)
+                    } else {
+                        foreheadRamp = 1.0
+                    }
 
-            let wTop = max(0.0, 1.0 - yn / 0.48)
-            let wBot = max(0.0, (yn - 0.52) / 0.48)
+                    let wTop = max(0.0, 1.0 - yn / 0.48)
+                    let wBot = max(0.0, (yn - 0.52) / 0.48)
 
-            for x in 0..<size {
-                let i = row + x
-                let m = mask[i]
-                if m <= 0.005 { continue }
+                    for x in 0..<size {
+                        let i = row + x
+                        let m = mp[i]
+                        if m <= 0.005 { continue }
 
-                let xn = Float(x) * invS
-                // Asymmetric soft forehead & upper-temple feathering
-                if yn < 0.26 {
-                    mask[i] = m * foreheadRamp
+                        let xn = Float(x) * invS
+                        if yn < 0.26 {
+                            mp[i] = m * foreheadRamp
+                        }
+                        if yn < 0.46 && (xn < 0.15 || xn > 0.85) {
+                            let edgeDist = min(xn, 1.0 - xn)
+                            let tt = min(max((edgeDist - 0.03) / 0.12, 0.0), 1.0)
+                            mp[i] *= (tt * tt * (3.0 - 2.0 * tt))
+                        }
+
+                        if !hasAny { continue }
+                        let edgeW = (m < 0.94) ? pow(1.0 - m, 0.72) * 0.82 : 0.0
+                        let foreW = (yn < 0.30) ? (1.0 - yn / 0.30) * 0.48 : 0.0
+                        let blendW = min(0.88, max(edgeW, foreW))
+                        if blendW <= 0.01 { continue }
+
+                        let wL = max(0.0, 1.0 - xn / 0.50)
+                        let wR = max(0.0, (xn - 0.50) / 0.50)
+                        let invTot = 1.0 / (wTop + wBot + wL + wR + 1e-5)
+                        let dr = (dr0 * wTop + dr1 * wL + dr2 * wR + dr3 * wBot) * invTot
+                        let dg = (dg0 * wTop + dg1 * wL + dg2 * wR + dg3 * wBot) * invTot
+                        let db = (db0 * wTop + db1 * wL + db2 * wR + db3 * wBot) * invTot
+
+                        gp[i]             = min(max(gp[i]             + dr * blendW, 0.0), 1.0)
+                        gp[plane + i]     = min(max(gp[plane + i]     + dg * blendW, 0.0), 1.0)
+                        gp[2 * plane + i] = min(max(gp[2 * plane + i] + db * blendW, 0.0), 1.0)
+                    }
                 }
-                if yn < 0.46 && (xn < 0.15 || xn > 0.85) {
-                    let edgeDist = min(xn, 1.0 - xn)
-                    let tt = min(max((edgeDist - 0.03) / 0.12, 0.0), 1.0)
-                    mask[i] *= (tt * tt * (3.0 - 2.0 * tt))
-                }
-
-                if !hasAny { continue }
-                // Protect inner facial core (eyes, brows, nose, lips) 100%; anchor boundary & upper forehead smoothly
-                let edgeW = (m < 0.94) ? pow(1.0 - m, 0.72) * 0.82 : 0.0
-                let foreW = (yn < 0.30) ? (1.0 - yn / 0.30) * 0.48 : 0.0
-                let blendW = min(0.88, max(edgeW, foreW))
-                if blendW <= 0.01 { continue }
-
-                let wL = max(0.0, 1.0 - xn / 0.50)
-                let wR = max(0.0, (xn - 0.50) / 0.50)
-                let wTot = wTop + wBot + wL + wR + 1e-5
-                let dr = (dR[0] * wTop + dR[1] * wL + dR[2] * wR + dR[3] * wBot) / wTot
-                let dg = (dG[0] * wTop + dG[1] * wL + dG[2] * wR + dG[3] * wBot) / wTot
-                let db = (dB[0] * wTop + dB[1] * wL + dB[2] * wR + dB[3] * wBot) / wTot
-
-                gen[i]             = min(max(gen[i]             + dr * blendW, 0.0), 1.0)
-                gen[plane + i]     = min(max(gen[plane + i]     + dg * blendW, 0.0), 1.0)
-                gen[2 * plane + i] = min(max(gen[2 * plane + i] + db * blendW, 0.0), 1.0)
             }
         }
     }
