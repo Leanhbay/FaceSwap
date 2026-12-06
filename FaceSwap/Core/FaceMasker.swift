@@ -261,43 +261,127 @@ final class FaceFusionMasker {
               let res = try? model.prediction(from: provider),
               let outArr = res.featureValue(for: outName)?.multiArrayValue else { return (nil, nil) }
 
-        let logits = MLUtil.readFloats(outArr)
         let shape = outArr.shape.map { $0.intValue }
-        guard shape.count == 4 else { return (nil, nil) }
+        let strides = outArr.strides.map { $0.intValue }
+        guard shape.count == 4, strides.count == 4 else { return (nil, nil) }
         let classes = shape[1]
         let outH = shape[2], outW = shape[3]
         let outPlane = outH * outW
-        guard classes >= 14, logits.count >= classes * outPlane else { return (nil, nil) }
+        guard classes >= 14, outH > 0, outW > 0 else { return (nil, nil) }
 
-        // Bitmask for classes {1,2,3,4,5,10,11,12,13} -> 10x faster than Set<Int>.contains in 5M-iter loop!
+        // v19.3 Zero-Copy Multi-Core BiSeNet Parser: reads directly from MLMultiArray dataPointer
+        // across all 6 CPU cores without allocating or converting a 20MB 5-million-float buffer!
         let allowedBits: UInt32 = 0x3C3E // bits {1,2,3,4,5,10,11,12,13}
         var rawMask = [Float](repeating: 0, count: outPlane)
         var rawMouth = preserveInnerMouth ? [Float](repeating: 0, count: outPlane) : []
-        var mouthCount = 0
+        var rowMouthCounts = preserveInnerMouth ? [Int](repeating: 0, count: outH) : []
+        let sC = strides[1], sY = strides[2], sX = strides[3]
 
-        for i in 0..<outPlane {
-            var maxL: Float = -1e9
-            var bestC = 0
-            for c in 0..<classes {
-                let v = logits[c * outPlane + i]
-                if v > maxL { maxL = v; bestC = c }
+        if outArr.dataType == .float16 || outArr.dataType == .float32 {
+            let isF16 = (outArr.dataType == .float16)
+            rawMask.withUnsafeMutableBufferPointer { rmBuf in
+                rawMouth.withUnsafeMutableBufferPointer { mmBuf in
+                    rowMouthCounts.withUnsafeMutableBufferPointer { rcBuf in
+                        guard let rmp = rmBuf.baseAddress else { return }
+                        let mmp = mmBuf.baseAddress
+                        let rcp = rcBuf.baseAddress
+                        if isF16 {
+                            let p16 = outArr.dataPointer.bindMemory(to: Float16.self, capacity: max(outArr.count, 1))
+                            DispatchQueue.concurrentPerform(iterations: outH) { y in
+                                let rowBase = y * outW
+                                let yOff = y * sY
+                                var localMouth = 0
+                                for x in 0..<outW {
+                                    let xyOff = yOff + x * sX
+                                    var maxL: Float = -1e9
+                                    var bestC = 0
+                                    for c in 0..<classes {
+                                        let v = Float(p16[c * sC + xyOff])
+                                        if v > maxL { maxL = v; bestC = c }
+                                    }
+                                    let i = rowBase + x
+                                    if preserveInnerMouth && bestC == 11 {
+                                        mmp?[i] = 1.0
+                                        localMouth += 1
+                                    }
+                                    var sumFace: Float = 0
+                                    var sumAll: Float = 1e-6
+                                    for c in 0..<classes {
+                                        let v = Float(p16[c * sC + xyOff])
+                                        let e = exp(max(-16.0, (v - maxL) * 2.2))
+                                        sumAll += e
+                                        if c < 32 && (allowedBits & (1 << UInt32(c))) != 0 { sumFace += e }
+                                    }
+                                    var faceProb = sumFace / sumAll
+                                    if bestC == 17 { faceProb = min(faceProb, 0.08) }
+                                    rmp[i] = faceProb
+                                }
+                                if preserveInnerMouth { rcp?[y] = localMouth }
+                            }
+                        } else {
+                            let p32 = outArr.dataPointer.bindMemory(to: Float.self, capacity: max(outArr.count, 1))
+                            DispatchQueue.concurrentPerform(iterations: outH) { y in
+                                let rowBase = y * outW
+                                let yOff = y * sY
+                                var localMouth = 0
+                                for x in 0..<outW {
+                                    let xyOff = yOff + x * sX
+                                    var maxL: Float = -1e9
+                                    var bestC = 0
+                                    for c in 0..<classes {
+                                        let v = p32[c * sC + xyOff]
+                                        if v > maxL { maxL = v; bestC = c }
+                                    }
+                                    let i = rowBase + x
+                                    if preserveInnerMouth && bestC == 11 {
+                                        mmp?[i] = 1.0
+                                        localMouth += 1
+                                    }
+                                    var sumFace: Float = 0
+                                    var sumAll: Float = 1e-6
+                                    for c in 0..<classes {
+                                        let v = p32[c * sC + xyOff]
+                                        let e = exp(max(-16.0, (v - maxL) * 2.2))
+                                        sumAll += e
+                                        if c < 32 && (allowedBits & (1 << UInt32(c))) != 0 { sumFace += e }
+                                    }
+                                    var faceProb = sumFace / sumAll
+                                    if bestC == 17 { faceProb = min(faceProb, 0.08) }
+                                    rmp[i] = faceProb
+                                }
+                                if preserveInnerMouth { rcp?[y] = localMouth }
+                            }
+                        }
+                    }
+                }
             }
-            if preserveInnerMouth && bestC == 11 {
-                rawMouth[i] = 1.0
-                mouthCount += 1
+        } else {
+            let logits = MLUtil.readFloats(outArr)
+            guard logits.count >= classes * outPlane else { return (nil, nil) }
+            for i in 0..<outPlane {
+                var maxL: Float = -1e9
+                var bestC = 0
+                for c in 0..<classes {
+                    let v = logits[c * outPlane + i]
+                    if v > maxL { maxL = v; bestC = c }
+                }
+                if preserveInnerMouth && bestC == 11 {
+                    rawMouth[i] = 1.0
+                    rowMouthCounts[i / outW] += 1
+                }
+                var sumFace: Float = 0
+                var sumAll: Float = 1e-6
+                for c in 0..<classes {
+                    let e = exp(max(-16.0, (logits[c * outPlane + i] - maxL) * 2.2))
+                    sumAll += e
+                    if c < 32 && (allowedBits & (1 << UInt32(c))) != 0 { sumFace += e }
+                }
+                var faceProb = sumFace / sumAll
+                if bestC == 17 { faceProb = min(faceProb, 0.08) }
+                rawMask[i] = faceProb
             }
-            var sumFace: Float = 0
-            var sumAll: Float = 1e-6
-            for c in 0..<classes {
-                let e = exp(max(-16.0, (logits[c * outPlane + i] - maxL) * 2.2))
-                sumAll += e
-                if c < 32 && (allowedBits & (1 << UInt32(c))) != 0 { sumFace += e }
-            }
-            var faceProb = sumFace / sumAll
-            // v15.1: BiSeNet class 17 = hair -> keep bangs & wispy strands crisp (never painted over by swapped forehead!)
-            if bestC == 17 { faceProb = min(faceProb, 0.08) }
-            rawMask[i] = faceProb
         }
+        let mouthCount = rowMouthCounts.reduce(0, +)
 
         let resized = (outW == size && outH == size) ? rawMask : Self.resizeMask(rawMask, fromSize: outW, toSize: size)
         let closed = Self.closeMask(resized, size: size, radius: max(2, size / 128))

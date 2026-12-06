@@ -93,22 +93,70 @@ enum MLUtil {
             return
         }
 
+        // v19.3 Zero-Copy Float16/Float32 fast paths (eliminates NSNumber boxing & MLShapedArray copies!)
+        if arr.dataType == .float16, isContiguous(arr) {
+            let dst = arr.dataPointer.bindMemory(to: Float16.self, capacity: arr.count)
+            values.withUnsafeBufferPointer { src in
+                guard let sp = src.baseAddress else { return }
+                if n >= 65536 {
+                    let chunks = 6
+                    let per = (n + chunks - 1) / chunks
+                    DispatchQueue.concurrentPerform(iterations: chunks) { c in
+                        let s = c * per, e = min(n, s + per)
+                        if s < e {
+                            for i in s..<e { dst[i] = Float16(sp[i]) }
+                        }
+                    }
+                } else {
+                    for i in 0..<n { dst[i] = Float16(sp[i]) }
+                }
+            }
+            return
+        }
+
         let dims = arr.shape.map { $0.intValue }
         let strides = arr.strides.map { $0.intValue }
-        let basePtr = arr.dataPointer.bindMemory(to: Float.self, capacity: max(arr.count, 1))
 
-        if arr.dataType == .float32 && dims.count == 4 {
+        if arr.dataType == .float16 && dims.count == 4 {
+            let basePtr = arr.dataPointer.bindMemory(to: Float16.self, capacity: max(arr.count, 1))
             let d1 = dims[1], d2 = dims[2], d3 = dims[3]
             let s1 = strides[1], s2 = strides[2], s3 = strides[3]
-            var srcIdx = 0
-            for c in 0..<d1 {
-                let cOff = c * s1
-                for y in 0..<d2 {
-                    let yOff = cOff + y * s2
-                    for x in 0..<d3 {
-                        if srcIdx >= n { return }
-                        basePtr[yOff + x * s3] = values[srcIdx]
-                        srcIdx += 1
+            values.withUnsafeBufferPointer { src in
+                guard let sp = src.baseAddress else { return }
+                let plane = d2 * d3
+                DispatchQueue.concurrentPerform(iterations: d1) { c in
+                    let cOff = c * s1
+                    let srcBase = c * plane
+                    for y in 0..<d2 {
+                        let yOff = cOff + y * s2
+                        let rowBase = srcBase + y * d3
+                        for x in 0..<d3 {
+                            let idx = rowBase + x
+                            if idx < n { basePtr[yOff + x * s3] = Float16(sp[idx]) }
+                        }
+                    }
+                }
+            }
+            return
+        }
+
+        if arr.dataType == .float32 && dims.count == 4 {
+            let basePtr = arr.dataPointer.bindMemory(to: Float.self, capacity: max(arr.count, 1))
+            let d1 = dims[1], d2 = dims[2], d3 = dims[3]
+            let s1 = strides[1], s2 = strides[2], s3 = strides[3]
+            values.withUnsafeBufferPointer { src in
+                guard let sp = src.baseAddress else { return }
+                let plane = d2 * d3
+                DispatchQueue.concurrentPerform(iterations: d1) { c in
+                    let cOff = c * s1
+                    let srcBase = c * plane
+                    for y in 0..<d2 {
+                        let yOff = cOff + y * s2
+                        let rowBase = srcBase + y * d3
+                        for x in 0..<d3 {
+                            let idx = rowBase + x
+                            if idx < n { basePtr[yOff + x * s3] = sp[idx] }
+                        }
                     }
                 }
             }
@@ -116,6 +164,7 @@ enum MLUtil {
         }
 
         if arr.dataType == .float32 && dims.count == 3 {
+            let basePtr = arr.dataPointer.bindMemory(to: Float.self, capacity: max(arr.count, 1))
             let d1 = dims[1], d2 = dims[2]
             let s1 = strides[1], s2 = strides[2]
             var srcIdx = 0
@@ -131,6 +180,7 @@ enum MLUtil {
         }
 
         if arr.dataType == .float32 && dims.count == 2 {
+            let basePtr = arr.dataPointer.bindMemory(to: Float.self, capacity: max(arr.count, 1))
             let d1 = dims[1], s1 = strides[1]
             for j in 0..<min(d1, n) {
                 basePtr[j * s1] = values[j]
@@ -144,7 +194,7 @@ enum MLUtil {
         }
     }
 
-    /// Reads an MLMultiArray into a flat [Float], tolerating float16 and non-contiguous strides.
+    /// Reads an MLMultiArray into a flat [Float], with v19.3 Zero-Copy multi-core Float16/Float32 fast paths!
     static func readFloats(_ arr: MLMultiArray) -> [Float] {
         let count = arr.count
         guard count > 0 else { return [] }
@@ -156,6 +206,62 @@ enum MLUtil {
                 dst.baseAddress!.update(from: p, count: count)
             }
             return out
+        }
+
+        if arr.dataType == .float16, isContiguous(arr) {
+            var out = [Float](repeating: 0, count: count)
+            let p = arr.dataPointer.bindMemory(to: Float16.self, capacity: count)
+            out.withUnsafeMutableBufferPointer { dst in
+                guard let dp = dst.baseAddress else { return }
+                if count >= 65536 {
+                    let chunks = 6
+                    let per = (count + chunks - 1) / chunks
+                    DispatchQueue.concurrentPerform(iterations: chunks) { c in
+                        let s = c * per, e = min(count, s + per)
+                        if s < e {
+                            for i in s..<e { dp[i] = Float(p[i]) }
+                        }
+                    }
+                } else {
+                    for i in 0..<count { dp[i] = Float(p[i]) }
+                }
+            }
+            return out
+        }
+
+        let dims = arr.shape.map { $0.intValue }
+        let strides = arr.strides.map { $0.intValue }
+        if dims.count == 4 && (arr.dataType == .float16 || arr.dataType == .float32) {
+            let d1 = dims[1], d2 = dims[2], d3 = dims[3]
+            let s1 = strides[1], s2 = strides[2], s3 = strides[3]
+            let plane = d2 * d3
+            if d1 * plane == count {
+                var out = [Float](repeating: 0, count: count)
+                let isF16 = (arr.dataType == .float16)
+                out.withUnsafeMutableBufferPointer { dst in
+                    guard let dp = dst.baseAddress else { return }
+                    if isF16 {
+                        let p16 = arr.dataPointer.bindMemory(to: Float16.self, capacity: max(count, 1))
+                        DispatchQueue.concurrentPerform(iterations: d1) { c in
+                            let cOff = c * s1, dstBase = c * plane
+                            for y in 0..<d2 {
+                                let yOff = cOff + y * s2, rowBase = dstBase + y * d3
+                                for x in 0..<d3 { dp[rowBase + x] = Float(p16[yOff + x * s3]) }
+                            }
+                        }
+                    } else {
+                        let p32 = arr.dataPointer.bindMemory(to: Float.self, capacity: max(count, 1))
+                        DispatchQueue.concurrentPerform(iterations: d1) { c in
+                            let cOff = c * s1, dstBase = c * plane
+                            for y in 0..<d2 {
+                                let yOff = cOff + y * s2, rowBase = dstBase + y * d3
+                                for x in 0..<d3 { dp[rowBase + x] = p32[yOff + x * s3] }
+                            }
+                        }
+                    }
+                }
+                return out
+            }
         }
 
         switch arr.dataType {
