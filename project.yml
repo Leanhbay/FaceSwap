@@ -63,3 +63,8 @@ targets:
         ITSAppUsesNonExemptEncryption: false
         UIBackgroundModes:
           - audio
+        CFBundleURLTypes:
+          - CFBundleTypeRole: Editor
+            CFBundleURLName: com.leanhbay.faceswap.pro
+            CFBundleURLSchemes:
+              - faceswap
