@@ -58,6 +58,7 @@ struct RootView: View {
                     VStack(spacing: 12) {
                         switch activeTab {
                         case .create:
+                            engineModeCard
                             quickReadinessStrip
                             sourceAnglesCard
                             if !vm.savedFaces.isEmpty { quickSavedFacesStrip }
@@ -123,6 +124,11 @@ struct RootView: View {
         }
         .sheet(isPresented: $showAdvancedTuning) {
             advancedTuningSheetView
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .fsColabDeepLink)) { note in
+            if let url = note.object as? URL {
+                vm.handleColabDeepLink(url)
+            }
         }
     }
 
@@ -308,7 +314,7 @@ struct RootView: View {
                         Circle()
                             .fill(vm.phase == .processing ? Color.cyan : (vm.modelsReady ? Color.green : Color.orange))
                             .frame(width: 6, height: 6)
-                        Text(vm.phase == .processing ? "Đang xử lý \(Int(vm.progress * 100))%" : (vm.modelsReady ? "Offline AI · Sẵn sàng" : "Thiếu model AI"))
+                        Text(vm.phase == .processing ? "Đang xử lý \(Int(vm.progress * 100))%" : (vm.engineMode == .onlineColab ? (vm.colabConnected ? "Online · Colab GPU sẵn sàng" : "Online · Chưa nối Colab") : (vm.modelsReady ? "Offline AI · Sẵn sàng" : "Thiếu model AI")))
                             .font(.system(size: 10, weight: .medium))
                             .foregroundStyle(.white.opacity(0.65))
                     }
@@ -333,6 +339,87 @@ struct RootView: View {
         }
         .padding(.horizontal, 16)
         .padding(.top, 6)
+    }
+
+    /// v18.0: Clean separation between 100% Offline (iPhone) and Online (Colab GPU GHOST 2.0)
+    private var engineModeCard: some View {
+        VStack(spacing: 8) {
+            Picker("Chế độ xử lý", selection: $vm.engineMode) {
+                ForEach(ComputeEngineMode.allCases) { mode in
+                    Text(mode.title).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+
+            if vm.engineMode == .onlineColab {
+                VStack(spacing: 8) {
+                    HStack(spacing: 8) {
+                        Circle()
+                            .fill(vm.colabConnected ? Color.green : Color.orange)
+                            .frame(width: 7, height: 7)
+                        Text(vm.colabStatusText)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.90))
+                            .lineLimit(1)
+                        Spacer()
+                        Button {
+                            UIApplication.shared.open(CloudColabClient.notebookURL)
+                        } label: {
+                            HStack(spacing: 4) {
+                                FSIcon(kind: .spark, size: 11, lineWidth: 1.8)
+                                Text("Mở Colab GPU")
+                                    .font(.system(size: 10.5, weight: .bold))
+                            }
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Capsule().fill(Color.cyan))
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    HStack(spacing: 6) {
+                        TextField("Link https://...trycloudflare.com", text: $vm.colabURL)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.white)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled(true)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.white.opacity(0.08)))
+
+                        TextField("PIN", text: $vm.colabPIN)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.cyan)
+                            .keyboardType(.numberPad)
+                            .frame(width: 58)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 7)
+                            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.white.opacity(0.08)))
+
+                        Button {
+                            vm.testColabConnection()
+                        } label: {
+                            Text(vm.isTestingColab ? "…" : "Nối")
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 7)
+                                .background(Capsule().fill(Color.cyan.opacity(0.28)))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(vm.isTestingColab)
+                    }
+
+                    Text("Mẹo iPhone: Bấm \"Mở Colab GPU\" → chọn T4 GPU → chạy ▶ → chạm nút kết nối 1 chạm để tự điền Link & PIN.")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(.white.opacity(0.58))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(10)
+                .liquidGlassCard(cornerRadius: 16, tint: .cyan)
+            }
+        }
     }
 
     /// v14.3 Compact 3-step readiness strip: shows progress at a glance and lets you jump directly to any step.
