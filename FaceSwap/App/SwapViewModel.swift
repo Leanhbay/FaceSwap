@@ -1279,6 +1279,42 @@ final class SwapViewModel: ObservableObject {
         colabPIN = UserDefaults.standard.string(forKey: "faceswap.colab.pin") ?? ""
     }
 
+    func pasteColabFromClipboard() {
+        guard let raw = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            hint = "Bộ nhớ tạm đang trống — hãy sao chép Link + PIN từ Colab trước."
+            return
+        }
+        // Format 1: faceswap://colab?url=...&pin=...
+        if raw.lowercased().hasPrefix("faceswap://"), let deep = URL(string: raw) {
+            handleColabDeepLink(deep)
+            return
+        }
+        // Format 2: https://xxxx.trycloudflare.com|4829
+        if raw.contains("|") {
+            let parts = raw.split(separator: "|", maxSplits: 1).map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+            if let u = parts.first, !u.isEmpty { colabURL = u }
+            if parts.count > 1, !parts[1].isEmpty { colabPIN = parts[1] }
+            engineMode = .onlineColab
+            hint = "Đã tự điền Link & PIN — đang kết nối Colab GPU…"
+            testColabConnection()
+            return
+        }
+        // Format 3: Multi-line or plain URL + optional 4-digit PIN
+        if let range = raw.range(of: #"https?://[A-Za-z0-9\-\.]+(?:\:[0-9]+)?(?:/[^\s|]*)?"#, options: .regularExpression) {
+            colabURL = String(raw[range])
+        } else if raw.contains("trycloudflare.com") {
+            colabURL = raw
+        }
+        if let pinRange = raw.range(of: #"(?:PIN\s*[:=]?\s*|\b)([0-9]{4})\b"#, options: .regularExpression) {
+            let digits = String(raw[pinRange]).filter { $0.isNumber }
+            if digits.count == 4 { colabPIN = digits }
+        }
+        engineMode = .onlineColab
+        hint = "Đã dán Link từ bộ nhớ tạm — đang kiểm tra kết nối…"
+        testColabConnection()
+    }
+
     func handleColabDeepLink(_ url: URL) {
         guard url.scheme?.lowercased() == "faceswap",
               let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
