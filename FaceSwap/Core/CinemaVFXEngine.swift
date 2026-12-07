@@ -197,7 +197,7 @@ enum CinemaVFXEngine {
                                 for x in 0..<size {
                                     let i = row + x
                                     let m = mp[i]
-                                    if m <= 0.02 { continue }
+                                    if m <= 0.18 { continue }
                                     let xn = (Float(x) * invS - 0.50) * 2.0
                                     let r2 = min(0.95, xn * xn + yn * yn)
                                     let nz = sqrt(max(0.05, 1.0 - r2))
@@ -2005,6 +2005,28 @@ extension CinemaVFXEngine {
                         let bot = patch[po + i01] * (1.0 - ax) + patch[po + i11] * ax
                         gen[c * plane + di] = top * (1.0 - ay) + bot * ay
                     }
+                }
+            }
+        }
+    }
+
+    /// [v21.8] Smoothly feathers out the outer 4% edge of the aligned face mask so HyperSwap's
+    /// outer boundary pixels never create a dark outline around the cheeks or jawline.
+    static func cleanOuterMaskBorder(_ mask: inout [Float], size: Int) {
+        guard size >= 64, mask.count == size * size else { return }
+        let border = max(4, size / 24) // ~10px at 256, ~21px at 512
+        let invB = 1.0 / Float(border)
+        for y in 0..<size {
+            let dy = Float(min(y, size - 1 - y))
+            let wy = dy < Float(border) ? (dy * invB) : 1.0
+            let row = y * size
+            for x in 0..<size {
+                let dx = Float(min(x, size - 1 - x))
+                let wx = dx < Float(border) ? (dx * invB) : 1.0
+                let w = min(wx, wy)
+                if w < 1.0 {
+                    let smoothW = w * w * (3.0 - 2.0 * w)
+                    mask[row + x] *= smoothW
                 }
             }
         }

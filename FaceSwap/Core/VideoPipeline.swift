@@ -969,16 +969,11 @@ final class VideoPipeline {
                                         CinemaVFXEngine.applyEyelidClosureSync(orig: orig512, gen: &face, mask: mask, size: 512,
                                                                                meshLeftEye: mEyeL512, meshRightEye: mEyeR512,
                                                                                visionLeftEye: vEyeL512, visionRightEye: vEyeR512, targetIndex: m.targetIndex)
-                                        // [v21.4] Automatic Cross-Eye & Gaze Convergence Lock (always-on, zero double pupils)
-                                        CinemaVFXEngine.applyAutoStraightIrisLock(orig: orig512, gen: &face, size: 512,
-                                                                                  leftEye: !mEyeL512.isEmpty ? mEyeL512 : vEyeL512,
-                                                                                  rightEye: !mEyeR512.isEmpty ? mEyeR512 : vEyeR512,
-                                                                                  leftIris: mIrisL512, rightIris: mIrisR512)
                                         // [v21.0] 3D Hybrid Mesh Normal + Spherical Harmonics Relighting & Volume Sculpting
                                         let srcGeo512 = srcInfo.fusedGeo3D
-                                        CinemaVFXEngine.apply3DBoneSculpting(gen: &face, mask: mask, size: 512, sourceGeo: srcGeo512, targetGeo: m.face.geometry)
                                         var effYaw512 = m.face.yawDeg
                                         var effPitch512 = m.face.pitchDeg
+                                        CinemaVFXEngine.cleanOuterMaskBorder(&mask, size: 512)
                                         if let lm512 = lm512 {
                                             if let pose3D = CinemaVFXEngine.estimate3DPoseDegrees(meshPoints: lm512.points, zDepths: lm512.zDepths, size: 512, meshScale: 1.0) {
                                                 effYaw512 = effYaw512 * 0.45 + pose3D.yawDeg * 0.55
@@ -1364,16 +1359,11 @@ final class VideoPipeline {
                                         CinemaVFXEngine.applyEyelidClosureSync(orig: activeOrig, gen: &face, mask: activeMask, size: outSize,
                                                                                meshLeftEye: mEyeL, meshRightEye: mEyeR,
                                                                                visionLeftEye: vEyeL, visionRightEye: vEyeR, targetIndex: m.targetIndex)
-                                        // [v21.4] Automatic Cross-Eye & Gaze Convergence Lock (always-on, zero double pupils)
-                                        CinemaVFXEngine.applyAutoStraightIrisLock(orig: activeOrig, gen: &face, size: outSize,
-                                                                                  leftEye: !mEyeL.isEmpty ? mEyeL : vEyeL,
-                                                                                  rightEye: !mEyeR.isEmpty ? mEyeR : vEyeR,
-                                                                                  leftIris: mIrisL, rightIris: mIrisR)
                                         // [v21.0] 3D Hybrid Mesh Normal + Spherical Harmonics Relighting & Volume Sculpting
                                         let srcGeo256 = srcInfo.fusedGeo3D
-                                        CinemaVFXEngine.apply3DBoneSculpting(gen: &face, mask: activeMask, size: outSize, sourceGeo: srcGeo256, targetGeo: m.face.geometry)
                                         var effYaw256 = m.face.yawDeg
                                         var effPitch256 = m.face.pitchDeg
+                                        CinemaVFXEngine.cleanOuterMaskBorder(&activeMask, size: outSize)
                                         if let lm = lm68 {
                                             if let pose3D = CinemaVFXEngine.estimate3DPoseDegrees(meshPoints: lm.points, zDepths: lm.zDepths, size: outSize, meshScale: meshScale) {
                                                 effYaw256 = effYaw256 * 0.45 + pose3D.yawDeg * 0.55
