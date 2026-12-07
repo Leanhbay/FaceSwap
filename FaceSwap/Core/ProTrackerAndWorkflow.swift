@@ -1035,7 +1035,7 @@ enum AutoSceneCalibrator {
         opts.useCodeFormer = false
         opts.codeFormerFidelity = 0.68
         opts.identityAnchor = true
-        opts.expressionRestorer = true
+        opts.expressionRestorer = false // v20.0: NEVER auto-enable LivePortrait (prevents cross-eyed gaze & broken winking!)
         opts.laplacianBlend = true
         opts.opticalFlowSmooth = true
         opts.colorMatch = true
@@ -1101,7 +1101,7 @@ enum AutoSceneCalibrator {
 
         // 4. Eyewear / Hair Occlusion Auto-Lock
         if hasEyewear {
-            opts.glassesReflection = true
+            opts.glassesReflection = false // v20.0: Keep OFF unless user picks Glasses preset
             opts.differencingMask = true
             opts.maskBlur = min(opts.maskBlur, 0.24)
             tags.append("Khóa kính/tóc")

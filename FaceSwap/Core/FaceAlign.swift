@@ -110,14 +110,15 @@ enum FaceAlign {
         // v19.8 Anti-Scale-Pump Singing/Laughing Lock:
         // When singing, talking, or laughing wide, mouth corners stretch strongly; drop mouth weight
         // cleanly down to 0.02 so the rigid upper skull (2 eyes + nose bridge) locks scale & roll rock-steady!
+        // v20.0 Balanced Skull + Lower-Face Lock:
+        // Keeps mouthW >= 0.24 so closing one eye during a wink NEVER turns the nose & mouth into a shaking lever arm!
         let open = Double(min(max(mouthOpenRatio, 0.0), 1.0))
-        let mouthW = max(0.02, 0.40 - open * 0.46)
-        let baseWeights: [Double] = [1.0, 1.0, 0.96, mouthW, mouthW]
+        let mouthW = max(0.24, 0.54 - open * 0.30)
+        let baseWeights: [Double] = [1.0, 1.0, 0.95, mouthW, mouthW]
         var weights = baseWeights
 
-        // Tighter Huber residual threshold (~2.0% of inter-ocular distance) rejects stretched mouth / occluded corner outliers
         let dstEyeDist = max(12.0, hypot(Double(dst[1].x - dst[0].x), Double(dst[1].y - dst[0].y)))
-        let huberDelta = dstEyeDist * 0.020
+        let huberDelta = dstEyeDist * 0.028
 
         var bestSim: Similarity? = nil
         for iter in 0..<3 {

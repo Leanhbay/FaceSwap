@@ -1151,33 +1151,6 @@ final class VideoPipeline {
                                         }
                                     }
 
-                                    // v19.6 Anti-Glitter & Anti-Spiky-Fake-Lash Pre-Filter (0.2ms on 256x256):
-                                    // Gently damps isolated 1-2px bright glitter dots & vertical fake-lash needles on the upper eyelid
-                                    // (`y: 0.33..0.40`) before ReSwapper so they never shimmer/alias on the swapped eyelid!
-                                    if swapInput256.count == 256 * 256 * 3 {
-                                        let p256 = 256 * 256
-                                        let ey0 = 84, ey1 = 104, ex0 = 48, ex1 = 208
-                                        let srcCopy = swapInput256
-                                        for y in ey0..<ey1 {
-                                            let row = y * 256
-                                            for x in ex0..<ex1 {
-                                                let i = row + x
-                                                let lC = 0.299 * srcCopy[i] + 0.587 * srcCopy[p256 + i] + 0.114 * srcCopy[2 * p256 + i]
-                                                let lL = 0.299 * srcCopy[i - 2] + 0.587 * srcCopy[p256 + i - 2] + 0.114 * srcCopy[2 * p256 + i - 2]
-                                                let lR = 0.299 * srcCopy[i + 2] + 0.587 * srcCopy[p256 + i + 2] + 0.114 * srcCopy[2 * p256 + i + 2]
-                                                let hAvg = (lL + lR) * 0.5
-                                                // Isolated bright glitter dot OR thin vertical dark fake-lash needle
-                                                if (lC - hAvg) > 0.085 || (hAvg - lC) > 0.115 {
-                                                    for c in 0..<3 {
-                                                        let off = c * p256
-                                                        let nb = (srcCopy[off + i - 2] + srcCopy[off + i + 2]) * 0.5
-                                                        swapInput256[off + i] = srcCopy[off + i] * 0.25 + nb * 0.75
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-
                                     let swapRes256: ([Float], [Float]?)? = {
                                         if let ok = try? hSwap.swap(targetPlanarRGB: swapInput256) { return ok }
                                         guard let prev = prevFaceCache[m.targetIndex] else { return nil }
@@ -1822,14 +1795,23 @@ final class VideoPipeline {
         guard cnt >= 32, sumClean > 1e-3 else { return }
         let gain = min(1.45, max(0.65, sumOrig / sumClean))
 
-        for i in 0..<plane {
-            let m = pm[i]
-            if m < 0.55 {
-                let fillW = min(0.85, (0.55 - m) / 0.55)
-                let invW = 1.0 - fillW
-                out[i]             = orig[i] * invW + min(1.0, clean[i] * gain) * fillW
-                out[plane + i]     = orig[plane + i] * invW + min(1.0, clean[plane + i] * gain) * fillW
-                out[2 * plane + i] = orig[2 * plane + i] * invW + min(1.0, clean[2 * plane + i] * gain) * fillW
+        // v20.0 Expression-Safe Infill: NEVER overwrite live winking/blinking eyes (y: 0.30..0.54)
+        // or talking/smiling lips (y: 0.66..0.88) with stale cached open-eye pixels!
+        let eyeY0 = Int(Float(size) * 0.30), eyeY1 = Int(Float(size) * 0.54)
+        let mouthY0 = Int(Float(size) * 0.66), mouthY1 = Int(Float(size) * 0.88)
+        for y in 0..<size {
+            if (y >= eyeY0 && y <= eyeY1) || (y >= mouthY0 && y <= mouthY1) { continue }
+            let row = y * size
+            for x in 0..<size {
+                let i = row + x
+                let m = pm[i]
+                if m < 0.55 {
+                    let fillW = min(0.85, (0.55 - m) / 0.55)
+                    let invW = 1.0 - fillW
+                    out[i]             = orig[i] * invW + min(1.0, clean[i] * gain) * fillW
+                    out[plane + i]     = orig[plane + i] * invW + min(1.0, clean[plane + i] * gain) * fillW
+                    out[2 * plane + i] = orig[2 * plane + i] * invW + min(1.0, clean[2 * plane + i] * gain) * fillW
+                }
             }
         }
     }
