@@ -263,8 +263,8 @@ enum CinemaVFXEngine {
                 let row = y * size
                 for x in x0..<x1 {
                     let xn = Float(x) * invS
-                    let dLE = hypot((xn - 0.34) / 0.075, (yn - 0.40) / 0.042)
-                    let dRE = hypot((xn - 0.66) / 0.075, (yn - 0.40) / 0.042)
+                    let dLE = hypot((xn - 0.362) / 0.075, (yn - 0.404) / 0.042)
+                    let dRE = hypot((xn - 0.637) / 0.075, (yn - 0.402) / 0.042)
                     if dLE >= 1.0 && dRE >= 1.0 { continue }
                     let i = row + x
                     let r = orig[i], g = orig[plane + i], b = orig[2 * plane + i]
@@ -658,8 +658,8 @@ enum CinemaVFXEngine {
             for x in x0..<x1 {
                 let xn = Float(x) * invS
                 // Exclude inner eye/eyelash ellipses so eyelashes & eyelids stay 100% crisp
-                let dLE = hypot((xn - 0.34) / 0.092, (yn - 0.40) / 0.052)
-                let dRE = hypot((xn - 0.66) / 0.092, (yn - 0.40) / 0.052)
+                let dLE = hypot((xn - 0.362) / 0.092, (yn - 0.404) / 0.052)
+                let dRE = hypot((xn - 0.637) / 0.092, (yn - 0.402) / 0.052)
                 if dLE < 1.0 || dRE < 1.0 { continue }
 
                 let i = row + x
@@ -900,8 +900,8 @@ enum CinemaVFXEngine {
                 var w = mask[i] * 0.22
                 if w <= 0.01 { continue }
                 let xn = Float(xIdx) * invS
-                let dLE = hypot((xn - 0.34) / 0.085, (yn - 0.40) / 0.048)
-                let dRE = hypot((xn - 0.66) / 0.085, (yn - 0.40) / 0.048)
+                let dLE = hypot((xn - 0.362) / 0.085, (yn - 0.404) / 0.048)
+                let dRE = hypot((xn - 0.637) / 0.085, (yn - 0.402) / 0.048)
                 if dLE < 1.0 || dRE < 1.0 { w *= 0.25 }
                 let y  = yBuf[i]
                 let cb = cbBuf[i] * (1 - w) + cbSoft[i] * w
@@ -1031,8 +1031,8 @@ enum CinemaVFXEngine {
                 if m < 0.12 { continue }
                 let xn = Float(x) * invS
                 // Exclude eyes, eyebrows & inner mouth so pores ONLY enrich skin (cheeks, forehead, chin, nose)!
-                if hypot((xn - 0.34) / 0.10, (yn - 0.39) / 0.065) < 1.0 { continue }
-                if hypot((xn - 0.66) / 0.10, (yn - 0.39) / 0.065) < 1.0 { continue }
+                if hypot((xn - 0.362) / 0.10, (yn - 0.404) / 0.065) < 1.0 { continue }
+                if hypot((xn - 0.637) / 0.10, (yn - 0.402) / 0.065) < 1.0 { continue }
                 if hypot((xn - 0.50) / 0.18, (yn - 0.76) / 0.085) < 1.0 { continue }
 
                 let oHF = oLuma[i] - oLow[i]
@@ -1274,12 +1274,19 @@ extension CinemaVFXEngine {
     private static let eyelidStateLock = NSLock()
     private static var prevEyelidClosure: [Int: Float] = [:]
 
-    private static func smoothEyelidClosureState(eyeIndex: Int, raw: Float) -> Float {
+    static func resetEyelidClosureState() {
+        eyelidStateLock.lock()
+        prevEyelidClosure.removeAll()
+        eyelidStateLock.unlock()
+    }
+
+    private static func smoothEyelidClosureState(targetIndex: Int, eyeIndex: Int, raw: Float) -> Float {
         eyelidStateLock.lock()
         defer { eyelidStateLock.unlock() }
-        let prev = prevEyelidClosure[eyeIndex] ?? raw
+        let key = (targetIndex << 2) | (eyeIndex & 3)
+        let prev = prevEyelidClosure[key] ?? raw
         let smoothed = (abs(raw - prev) > 0.45) ? raw : (raw * 0.72 + prev * 0.28)
-        prevEyelidClosure[eyeIndex] = smoothed
+        prevEyelidClosure[key] = smoothed
         return smoothed
     }
 
@@ -1298,7 +1305,8 @@ extension CinemaVFXEngine {
                                        meshLeftEye: [CGPoint] = [],
                                        meshRightEye: [CGPoint] = [],
                                        visionLeftEye: [CGPoint] = [],
-                                       visionRightEye: [CGPoint] = []) {
+                                       visionRightEye: [CGPoint] = [],
+                                       targetIndex: Int = 0) {
         let plane = size * size
         guard size >= 128, orig.count == plane * 3, gen.count == plane * 3, mask.count == plane else { return }
 
@@ -1443,7 +1451,7 @@ extension CinemaVFXEngine {
                             : pixelClose
                         var closureW = rawClose * rawClose * (3.0 - 2.0 * rawClose)
                         // [v20.7] Temporal closure smoothing prevents 1-frame eyelid threshold flicker
-                        closureW = Self.smoothEyelidClosureState(eyeIndex: eyeIdx, raw: closureW)
+                        closureW = Self.smoothEyelidClosureState(targetIndex: targetIndex, eyeIndex: eyeIdx, raw: closureW)
                         if closureW <= 0.05 { continue }
 
                         // 3. Periorbital skin-tone adaptation gain

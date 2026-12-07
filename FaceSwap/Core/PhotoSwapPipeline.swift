@@ -45,6 +45,8 @@ final class PhotoSwapPipeline {
         var orig256 = [Float](repeating: 0, count: 256 * 256 * 3)
 
         metalProcessor.resetColorTemporalState()
+        CinemaVFXEngine.resetEyelidClosureState()
+        let photoLandmarker = DenseFaceLandmarker()
         // v9.6 Back-to-Front Depth Ordering for multi-face photos
         let indexedFaces = faces.enumerated().sorted { $0.element.area < $1.element.area }
         for (idx, face) in indexedFaces {
@@ -99,7 +101,7 @@ final class PhotoSwapPipeline {
                         targetIndex: idx
                     )
                     // [v20.9] Full Dual-Model (face_mesh_478 + Vision 76-pt) sync for still photos
-                    let photoLM = DenseFaceLandmarker().detect(planarRGB: orig256, size: 256)
+                    let photoLM = photoLandmarker.detect(planarRGB: orig256, size: 256)
                     let pmEyeL = photoLM?.leftEye ?? []
                     let pmEyeR = photoLM?.rightEye ?? []
                     let pmIrisL = photoLM?.leftIris ?? []
@@ -122,7 +124,7 @@ final class PhotoSwapPipeline {
                     }
                     CinemaVFXEngine.applyEyelidClosureSync(orig: orig256, gen: &faceOut, mask: mask, size: 256,
                                                            meshLeftEye: pmEyeL, meshRightEye: pmEyeR,
-                                                           visionLeftEye: pvEyeL, visionRightEye: pvEyeR)
+                                                           visionLeftEye: pvEyeL, visionRightEye: pvEyeR, targetIndex: idx)
                     CinemaVFXEngine.applyPerPartAndMakeup(orig: orig256, gen: &faceOut, size: 256,
                                                           lipSaturationBoost: options.lipSaturationBoost,
                                                           makeupTransfer: options.makeupTransfer)

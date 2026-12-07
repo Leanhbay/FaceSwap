@@ -744,6 +744,7 @@ final class VideoPipeline {
         var encodeError: Error? = nil
         var prevFrameLumaSample: [Float] = []
         metalProcessor.resetColorTemporalState()
+        CinemaVFXEngine.resetEyelidClosureState()
         var frameIndex = 0
         var lastOutPTS: CMTime = .invalid
 
@@ -946,7 +947,7 @@ final class VideoPipeline {
                                         }
                                         CinemaVFXEngine.applyEyelidClosureSync(orig: orig512, gen: &face, mask: mask, size: 512,
                                                                                meshLeftEye: mEyeL512, meshRightEye: mEyeR512,
-                                                                               visionLeftEye: vEyeL512, visionRightEye: vEyeR512)
+                                                                               visionLeftEye: vEyeL512, visionRightEye: vEyeR512, targetIndex: m.targetIndex)
                                         CinemaVFXEngine.applyPerPartAndMakeup(orig: orig512, gen: &face, size: 512,
                                                                               lipSaturationBoost: options.lipSaturationBoost,
                                                                               makeupTransfer: options.makeupTransfer)
@@ -1319,7 +1320,7 @@ final class VideoPipeline {
                                         let vEyeR = m.face.rightEyePoints.map { activeToFace.apply($0) }
                                         CinemaVFXEngine.applyEyelidClosureSync(orig: activeOrig, gen: &face, mask: activeMask, size: outSize,
                                                                                meshLeftEye: mEyeL, meshRightEye: mEyeR,
-                                                                               visionLeftEye: vEyeL, visionRightEye: vEyeR)
+                                                                               visionLeftEye: vEyeL, visionRightEye: vEyeR, targetIndex: m.targetIndex)
                                         // [08] & [09] Per-Part Lip Grading + Layered Makeup Preservation (only when enabled)
                                         if options.makeupTransfer > 0.01 || abs(options.lipSaturationBoost) > 0.01 {
                                             CinemaVFXEngine.applyPerPartAndMakeup(orig: activeOrig, gen: &face, size: outSize,
