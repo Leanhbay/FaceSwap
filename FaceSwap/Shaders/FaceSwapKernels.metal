@@ -151,9 +151,12 @@ kernel void liveFacePostProcessKernel(
                     illumBuf[2 * plane + idx]
                 );
                 if (isfinite(iDelta.x) && isfinite(iDelta.y) && isfinite(iDelta.z)) {
-                    lab.x += clamp(iDelta.x, -8.0f, 8.0f) * p.illumStrength;
-                    lab.y += clamp(iDelta.y, -8.0f, 8.0f) * (p.illumStrength * 0.65f);
-                    lab.z += clamp(iDelta.z, -8.0f, 8.0f) * (p.illumStrength * 0.65f);
+                    // [v22.3] Restrict low-freq illum delta to solid inner skin so dark hair/neck borders NEVER paint a dark rim!
+                    float innerSkin = smoothstep(0.45f, 0.90f, m);
+                    float effIllum = p.illumStrength * innerSkin;
+                    lab.x += clamp(iDelta.x, -5.0f, 6.0f) * effIllum;
+                    lab.y += clamp(iDelta.y, -5.0f, 5.0f) * (effIllum * 0.65f);
+                    lab.z += clamp(iDelta.z, -5.0f, 5.0f) * (effIllum * 0.65f);
                 }
             }
 
