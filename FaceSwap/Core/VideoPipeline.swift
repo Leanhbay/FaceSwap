@@ -1326,6 +1326,12 @@ final class VideoPipeline {
                                                                                   lipSaturationBoost: options.lipSaturationBoost,
                                                                                   makeupTransfer: options.makeupTransfer)
                                         }
+                                        // [v20.9] Independent Gaze Alignment on 256/outSize branch (driven by face_mesh_478 3D iris)
+                                        if options.gazeAlignment {
+                                            CinemaVFXEngine.applyGazeAlignment(orig: activeOrig, gen: &face, size: outSize, strength: 0.50,
+                                                                               eyeOpenRatio: m.face.expression.eyeOpenRatio,
+                                                                               leftIris: mIrisL, rightIris: mIrisR)
+                                        }
                                         // [10] 3D Micro-Feature Lock: gated by restoreEyes/gazeAlignment so target eyes/nose never bleed over source!
                                         if options.restoreEyes || options.gazeAlignment {
                                             CinemaVFXEngine.apply3DMicroFeatureLock(

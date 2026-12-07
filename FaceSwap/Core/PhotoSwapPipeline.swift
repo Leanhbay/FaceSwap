@@ -98,12 +98,21 @@ final class PhotoSwapPipeline {
                         grainAmount: options.textureTransfer,
                         targetIndex: idx
                     )
+                    // [v20.9] Full Dual-Model (face_mesh_478 + Vision 76-pt) sync for still photos
+                    let photoLM = DenseFaceLandmarker().detect(planarRGB: orig256, size: 256)
+                    let pmEyeL = photoLM?.leftEye ?? []
+                    let pmEyeR = photoLM?.rightEye ?? []
+                    let pmIrisL = photoLM?.leftIris ?? []
+                    let pmIrisR = photoLM?.rightIris ?? []
+                    let pvEyeL = face.leftEyePoints.map { to256.apply($0) }
+                    let pvEyeR = face.rightEyePoints.map { to256.apply($0) }
                     if options.restoreEyes && options.restoreEyesBlend > 0.01 {
                         ImageOps.restoreNaturalEyes(orig: orig256, gen: &faceOut,
-                                                    leftEyePoints: face.leftEyePoints,
-                                                    rightEyePoints: face.rightEyePoints,
-                                                    toFace: to256, size: 256,
-                                                    blend: options.restoreEyesBlend)
+                                                    leftEyePoints: !pmEyeL.isEmpty ? pmEyeL : face.leftEyePoints,
+                                                    rightEyePoints: !pmEyeR.isEmpty ? pmEyeR : face.rightEyePoints,
+                                                    toFace: !pmEyeL.isEmpty ? .identity : to256, size: 256,
+                                                    blend: options.restoreEyesBlend,
+                                                    leftIris: pmIrisL, rightIris: pmIrisR)
                     }
                     if options.mklColorTransfer && options.colorMatch {
                         CinemaVFXEngine.applyMKLColorTransfer(orig: orig256, gen: &faceOut, mask: mask, size: 256, blend: 0.55)
@@ -111,18 +120,26 @@ final class PhotoSwapPipeline {
                     if options.physicsRelighting {
                         CinemaVFXEngine.applyPhysicsRelighting(orig: orig256, gen: &faceOut, mask: mask, size: 256, strength: 0.42)
                     }
+                    CinemaVFXEngine.applyEyelidClosureSync(orig: orig256, gen: &faceOut, mask: mask, size: 256,
+                                                           meshLeftEye: pmEyeL, meshRightEye: pmEyeR,
+                                                           visionLeftEye: pvEyeL, visionRightEye: pvEyeR)
                     CinemaVFXEngine.applyPerPartAndMakeup(orig: orig256, gen: &faceOut, size: 256,
                                                           lipSaturationBoost: options.lipSaturationBoost,
                                                           makeupTransfer: options.makeupTransfer)
                     if options.gazeAlignment {
-                        CinemaVFXEngine.applyGazeAlignment(orig: orig256, gen: &faceOut, size: 256, strength: 0.55, eyeOpenRatio: face.expression.eyeOpenRatio)
+                        CinemaVFXEngine.applyGazeAlignment(orig: orig256, gen: &faceOut, size: 256, strength: 0.55,
+                                                           eyeOpenRatio: face.expression.eyeOpenRatio,
+                                                           leftIris: pmIrisL, rightIris: pmIrisR)
                     }
                     if options.glassesReflection {
                         CinemaVFXEngine.preserveGlassesReflection(orig: orig256, gen: &faceOut, size: 256)
                     }
                     if options.preserveInnerMouth {
                         let mouthMask = cachedPhotoMouth
-                        ImageOps.restoreNaturalMouthInterior(orig: orig256, gen: &faceOut, innerMouthMask: mouthMask, size: 256)
+                        let lipPoly: [CGPoint] = (photoLM != nil && !photoLM!.innerLips.isEmpty)
+                            ? photoLM!.innerLips
+                            : face.innerMouthPoints.map { to256.apply($0) }
+                        ImageOps.restoreNaturalMouthInterior(orig: orig256, gen: &faceOut, innerMouthMask: mouthMask, size: 256, innerLipPolygon: lipPoly)
                     }
                     if options.differencingMask {
                         CinemaVFXEngine.applyDifferencingMask(orig: orig256, gen: faceOut, mask: &mask, size: 256, threshold: 0.42)
