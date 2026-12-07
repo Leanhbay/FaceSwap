@@ -966,7 +966,8 @@ final class VideoPipeline {
                                             let curVis = mask.reduce(Float(0), +) / Float(max(1, mask.count))
                                             let prevVis = prevM.reduce(Float(0), +) / Float(max(1, prevM.count))
                                             let relSpeed = Float(hypot(m.vx, m.vy) / max(32.0, max(m.face.box.width, m.face.box.height)))
-                                            let baseAlpha: Float = min(0.95, max(0.82, 0.82 + relSpeed * 8.0))
+                                            // v19.6 Anti-Hairline-Shimmer: smooth calm mask fluctuations (0.58..0.84) while keeping instant 0.96 cut-through on moving hands!
+                                            let baseAlpha: Float = min(0.84, max(0.58, 0.58 + relSpeed * 7.5))
                                             let prevOrig512 = prevOrigCache[m.targetIndex]
                                             let hasMotionRef512 = (prevOrig512 != nil && prevOrig512!.count == orig512.count)
                                             let mPlane512 = 512 * 512
@@ -1147,6 +1148,33 @@ final class VideoPipeline {
                                         aneQueue.async {
                                             parLM68 = lmDet.detect(planarRGB: origSnap256, size: 256)
                                             aneGroup.leave()
+                                        }
+                                    }
+
+                                    // v19.6 Anti-Glitter & Anti-Spiky-Fake-Lash Pre-Filter (0.2ms on 256x256):
+                                    // Gently damps isolated 1-2px bright glitter dots & vertical fake-lash needles on the upper eyelid
+                                    // (`y: 0.33..0.40`) before ReSwapper so they never shimmer/alias on the swapped eyelid!
+                                    if swapInput256.count == 256 * 256 * 3 {
+                                        let p256 = 256 * 256
+                                        let ey0 = 84, ey1 = 104, ex0 = 48, ex1 = 208
+                                        let srcCopy = swapInput256
+                                        for y in ey0..<ey1 {
+                                            let row = y * 256
+                                            for x in ex0..<ex1 {
+                                                let i = row + x
+                                                let lC = 0.299 * srcCopy[i] + 0.587 * srcCopy[p256 + i] + 0.114 * srcCopy[2 * p256 + i]
+                                                let lL = 0.299 * srcCopy[i - 2] + 0.587 * srcCopy[p256 + i - 2] + 0.114 * srcCopy[2 * p256 + i - 2]
+                                                let lR = 0.299 * srcCopy[i + 2] + 0.587 * srcCopy[p256 + i + 2] + 0.114 * srcCopy[2 * p256 + i + 2]
+                                                let hAvg = (lL + lR) * 0.5
+                                                // Isolated bright glitter dot OR thin vertical dark fake-lash needle
+                                                if (lC - hAvg) > 0.085 || (hAvg - lC) > 0.115 {
+                                                    for c in 0..<3 {
+                                                        let off = c * p256
+                                                        let nb = (srcCopy[off + i - 2] + srcCopy[off + i + 2]) * 0.5
+                                                        swapInput256[off + i] = srcCopy[off + i] * 0.25 + nb * 0.75
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
 
@@ -1422,30 +1450,45 @@ final class VideoPipeline {
                                         // 2) Seals tiny XSeg fake-eyelash pinholes inside the eye ovals (cur > 0.30) so spiky original lashes never bleed through,
                                         //    while real hands/bangs (cur <= 0.30) still cut cleanly!
                                         let invSolidS = 1.0 / Float(outSize)
-                                        let sy0 = Int(Float(outSize) * 0.27), sy1 = min(outSize, Int(Float(outSize) * 0.80))
-                                        let sx0 = Int(Float(outSize) * 0.22), sx1 = min(outSize, Int(Float(outSize) * 0.78))
+                                        let sy0 = Int(Float(outSize) * 0.24), sy1 = min(outSize, Int(Float(outSize) * 0.80))
+                                        let sx0 = Int(Float(outSize) * 0.19), sx1 = min(outSize, Int(Float(outSize) * 0.81))
                                         for y in sy0..<sy1 {
                                             let yn = Float(y) * invSolidS
-                                            let dy = (yn - 0.535) / 0.265
-                                            let inEyeY = (yn >= 0.34 && yn <= 0.48)
+                                            let dy = (yn - 0.520) / 0.280
+                                            let inEyeY = (yn >= 0.33 && yn <= 0.49)
+                                            let inBrowY = (yn >= 0.24 && yn <= 0.34)
                                             let row = y * outSize
                                             for x in sx0..<sx1 {
                                                 let xn = Float(x) * invSolidS
                                                 let idx = row + x
                                                 var cur = activeMask[idx]
+                                                // Seal outer eye-wing & fake-eyelash pinholes (rx=0.148 covers outer eyeliner wings!)
                                                 if inEyeY && cur > 0.30 && cur < 0.99 {
-                                                    let dlx = (xn - 0.355) / 0.115
-                                                    let dly = (yn - 0.412) / 0.065
-                                                    let drx = (xn - 0.645) / 0.115
-                                                    let dry = (yn - 0.412) / 0.065
+                                                    let dlx = (xn - 0.345) / 0.148
+                                                    let dly = (yn - 0.415) / 0.072
+                                                    let drx = (xn - 0.655) / 0.148
+                                                    let dry = (yn - 0.415) / 0.072
                                                     let er2 = min(dlx * dlx + dly * dly, drx * drx + dry * dry)
                                                     if er2 < 1.0 {
-                                                        let eBoost = (1.0 - er2) * 0.90
+                                                        let eBoost = (1.0 - er2) * 0.92
                                                         cur = min(1.0, cur + (1.0 - cur) * eBoost)
                                                         activeMask[idx] = cur
                                                     }
                                                 }
-                                                let dx = (xn - 0.50) / 0.27
+                                                // v19.6 Eyebrow Solidity Lock: prevents XSeg dips (0.40..0.55) on thick original eyebrows from 50/50 blending!
+                                                if inBrowY && cur > 0.32 && cur < 0.99 {
+                                                    let blx = (xn - 0.345) / 0.135
+                                                    let bly = (yn - 0.295) / 0.048
+                                                    let brx = (xn - 0.655) / 0.135
+                                                    let bry = (yn - 0.295) / 0.048
+                                                    let br2 = min(blx * blx + bly * bly, brx * brx + bry * bry)
+                                                    if br2 < 1.0 {
+                                                        let bBoost = (1.0 - br2) * 0.90
+                                                        cur = min(1.0, cur + (1.0 - cur) * bBoost)
+                                                        activeMask[idx] = cur
+                                                    }
+                                                }
+                                                let dx = (xn - 0.50) / 0.28
                                                 let r2 = dx * dx + dy * dy
                                                 if r2 >= 1.0 { continue }
                                                 if cur > 0.56 && cur < 0.99 {

@@ -637,10 +637,11 @@ enum TwoPassBidirectionalSmoother {
                 var hasFull5 = true
                 for (kIdx, offset) in (-2...2).enumerated() {
                     if offset == 0 { continue }
-                    let j = i + offset
-                    if j >= 0, j < n, let nb = despiked[j], nb.sceneId == sid, nb.smoothPoints.count == 5 {
+                    // v19.6 Mirror Boundary Clamp: keeps full 5-frame smoothness on first 2 & last 2 frames of the video!
+                    let j = min(n - 1, max(0, i + offset))
+                    if let nb = despiked[j], nb.sceneId == sid, nb.smoothPoints.count == 5 {
                         let dist = hypot(nb.face.center.x - cur.face.center.x, nb.face.center.y - cur.face.center.y)
-                        if dist <= faceScale * CGFloat(abs(offset)) * 0.55 {
+                        if dist <= faceScale * CGFloat(max(1, abs(offset))) * 0.55 {
                             window[kIdx] = nb
                         } else {
                             hasFull5 = false

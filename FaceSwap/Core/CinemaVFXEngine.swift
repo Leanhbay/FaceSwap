@@ -202,15 +202,28 @@ enum CinemaVFXEngine {
                                     let r2 = min(0.95, xn * xn + yn * yn)
                                     let nz = sqrt(max(0.05, 1.0 - r2))
 
+                                    let xFrac = Float(x) * invS
+                                    let inNoseZone = (yFrac >= 0.48 && yFrac <= 0.68 && xFrac >= 0.37 && xFrac <= 0.63)
                                     let shDelta = (sd0 + sd1 * xn + sd2 * yn + sd3 * (nz - 0.65)) * (str55 * m)
-                                    let ratio = min(max((osp[i] + 0.06) / (gsp[i] + 0.06), 0.65), 1.42)
-                                    let shadeGain = 1.0 + (ratio - 1.0) * (str60 * m)
+                                    // v19.6 Anti-Nose-Flicker: tighten ratio & damp specular highlight on nose bridge so nose NEVER flashes white!
+                                    let rawRatio = (osp[i] + 0.06) / (gsp[i] + 0.06)
+                                    let ratio = inNoseZone ? min(max(rawRatio, 0.84), 1.18) : min(max(rawRatio, 0.65), 1.42)
+                                    let shadeGain = 1.0 + (ratio - 1.0) * ((inNoseZone ? str60 * 0.45 : str60) * m)
 
-                                    // v19.5 Anti-Glitter Bleed: NEVER stamp original eyelid glitter dots or sclera catchlights onto swapped eyes!
-                                    let oSpec: Float = inEyeLidBand ? 0.0 : max(0.0, olp[i] - osp[i] - 0.09)
+                                    let oSpec: Float
+                                    let specScale: Float
+                                    if inEyeLidBand {
+                                        oSpec = 0.0; specScale = 0.0
+                                    } else if inNoseZone {
+                                        oSpec = min(0.05, max(0.0, olp[i] - osp[i] - 0.12))
+                                        specScale = str60 * 0.22
+                                    } else {
+                                        oSpec = max(0.0, olp[i] - osp[i] - 0.09)
+                                        specScale = str60
+                                    }
                                     let oneMinusNz = max(0.0, 1.0 - nz)
                                     let fresnel = (oneMinusNz * oneMinusNz) * 0.25 + 0.75
-                                    let specAdd = oSpec * fresnel * (str60 * m)
+                                    let specAdd = oSpec * fresnel * (specScale * m)
                                     let add = shDelta + specAdd
 
                                     gp[i]             = min(max(gp[i]             * shadeGain + add, 0), 1)

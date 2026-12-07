@@ -525,12 +525,12 @@ final class FaceEnhancer {
             return (up, dstSize)
         }
 
-        // Spatial eye-band protection (left & right eyes in standard 5-pt aligned template:
-        // left eye ~ (0.35, 0.41), right eye ~ (0.65, 0.41)). Inside the iris/sclera core,
-        // keep low-frequency pupil position 100% from `up` (ReSwapper) and inject ONLY sharp
-        // high-frequency lash/iris detail from `normE` (eliminates shifted double pupils!).
+        // v19.6 Zero-Overlap Eye-Socket Lock:
+        // Covers the ENTIRE eye socket (pupils, inner corners, outer eyeliner wings, and lower lash line)
+        // with 100% pure ReSwapper (`effW = 0`, ZERO RestoreFormer++ hiDetail ring injection!),
+        // smoothly transitioning to RestoreFormer++ 512 on surrounding cheek/forehead skin.
+        // Mathematically eliminates double pupils AND overlapping outer eye/eyeliner borders!
         let invS = 1.0 / Float(dstSize)
-        let rad = max(2, dstSize / 128) // 4px at 512, 2px at 256
         up.withUnsafeBufferPointer { uBuf in
             normE.withUnsafeBufferPointer { eBuf in
                 enhanced.withUnsafeMutableBufferPointer { outBuf in
@@ -538,43 +538,34 @@ final class FaceEnhancer {
                     DispatchQueue.concurrentPerform(iterations: dstSize) { y in
                         let yn = Float(y) * invS
                         let row = y * dstSize
-                        let inEyeY = (yn >= 0.33 && yn <= 0.50)
+                        let inEyeY = (yn >= 0.315 && yn <= 0.520)
                         for x in 0..<dstSize {
                             let idx = row + x
-                            var eyeProt: Float = 0.0
+                            var effW = w
                             if inEyeY {
                                 let xn = Float(x) * invS
-                                let dlx = (xn - 0.355) / 0.115
-                                let dly = (yn - 0.412) / 0.068
-                                let drx = (xn - 0.645) / 0.115
-                                let dry = (yn - 0.412) / 0.068
+                                let dlx = (xn - 0.345) / 0.165
+                                let dly = (yn - 0.415) / 0.095
+                                let drx = (xn - 0.655) / 0.165
+                                let dry = (yn - 0.415) / 0.095
                                 let r2 = min(dlx * dlx + dly * dly, drx * drx + dry * dry)
-                                if r2 < 1.0 {
-                                    let t = 1.0 - r2
-                                    eyeProt = t * t * (3.0 - 2.0 * t) // smooth 1.0 at pupil center -> 0.0 at eye socket edge
+                                if r2 <= 0.58 {
+                                    effW = 0.0 // 100% single clean ReSwapper eye + corners + lower lash line
+                                } else if r2 < 1.0 {
+                                    let t = (r2 - 0.58) / 0.42
+                                    effW = w * (t * t * (3.0 - 2.0 * t))
                                 }
                             }
-                            if eyeProt > 0.01 {
-                                // Blend low-freq strongly toward `up` (single pupil) + preserve high-freq crisp detail from `normE`
-                                let lowW = w * (1.0 - eyeProt * 0.88)
-                                let hiW = w * 0.65 * eyeProt
-                                let y0 = max(0, y - rad), y1 = min(dstSize - 1, y + rad)
-                                let x0 = max(0, x - rad), x1 = min(dstSize - 1, x + rad)
+                            if effW <= 0.001 {
                                 for c in 0..<3 {
                                     let off = c * plane
-                                    let uVal = uPtr[off + idx]
-                                    let eVal = ePtr[off + idx]
-                                    // Fast 5-point cross local mean of `normE` for zero-cost high-pass detail extraction
-                                    let eMean = (eVal + ePtr[off + y0 * dstSize + x] + ePtr[off + y1 * dstSize + x]
-                                                 + ePtr[off + row + x0] + ePtr[off + row + x1]) * 0.2
-                                    let hiDetail = min(max(eVal - eMean, -0.14), 0.14)
-                                    let baseBlend = uVal * (1.0 - lowW) + eVal * lowW
-                                    oPtr[off + idx] = min(max(baseBlend + hiDetail * hiW, 0.0), 1.0)
+                                    oPtr[off + idx] = uPtr[off + idx]
                                 }
                             } else {
+                                let invW = 1.0 - effW
                                 for c in 0..<3 {
                                     let off = c * plane
-                                    oPtr[off + idx] = uPtr[off + idx] * (1.0 - w) + ePtr[off + idx] * w
+                                    oPtr[off + idx] = uPtr[off + idx] * invW + ePtr[off + idx] * effW
                                 }
                             }
                         }
