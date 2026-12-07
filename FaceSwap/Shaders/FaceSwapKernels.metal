@@ -314,17 +314,30 @@ kernel void opticalFlowTemporalKernel(
     float3 dG = abs(cg - pg);
     float genMove = (dG.r + dG.g + dG.b) * 0.333333f;
 
-    // v17.0 Zero-Stiffness Fluid Optical Flow: 0% previous-frame lag on any real expression/head motion (origMove > 0.032),
-    // gentle anti-flicker only on truly static pixels!
+    // v19.4 Zero-Ghost Eye & Expression Optical Flow:
+    // Pupils, eyelids, and lips move subtly (origMove 0.005..0.02); blending 22% of the previous frame
+    // creates ghost double-pupils! Suppress temporal lag on eyes/lips while keeping cheek/forehead smooth.
+    float xn = (float(gid.x) + 0.5f) / float(p.size);
+    float yn = (float(gid.y) + 0.5f) / float(p.size);
+    bool inEyeZone = (yn >= 0.32f && yn <= 0.52f && xn >= 0.18f && xn <= 0.82f);
+    bool inLipZone = (yn >= 0.65f && yn <= 0.85f && xn >= 0.28f && xn <= 0.72f);
+
     float invA = 1.0f - clamp(p.baseAlpha, 0.50f, 0.90f);
     float effInvA;
-    if (origMove > 0.032f) {
+    if (inEyeZone || inLipZone) {
+        // Ultra-crisp expression lock: zero ghosting on any eye gaze, blink, or lip motion!
+        if (origMove > 0.006f || genMove > 0.028f) {
+            effInvA = 0.0f;
+        } else {
+            effInvA = min(invA * 0.20f, 0.045f);
+        }
+    } else if (origMove > 0.028f) {
         effInvA = 0.0f;
-    } else if (origMove > 0.012f) {
-        float t = (origMove - 0.012f) / (0.032f - 0.012f);
+    } else if (origMove > 0.010f) {
+        float t = (origMove - 0.010f) / (0.028f - 0.010f);
         effInvA = mix(invA, 0.0f, t);
-    } else if (genMove > 0.10f) {
-        effInvA = invA * 0.25f;
+    } else if (genMove > 0.08f) {
+        effInvA = invA * 0.20f;
     } else {
         effInvA = invA;
     }
