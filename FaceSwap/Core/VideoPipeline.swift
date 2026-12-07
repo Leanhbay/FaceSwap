@@ -966,6 +966,13 @@ final class VideoPipeline {
                                         if options.physicsRelighting {
                                             CinemaVFXEngine.applyPhysicsRelighting(orig: orig512, gen: &face, mask: mask, size: 512, strength: 0.42)
                                         }
+                                        if options.gazeAlignment {
+                                            CinemaVFXEngine.applyGazeAlignment(orig: orig512, gen: &face, size: 512, strength: 0.45,
+                                                                               eyeOpenRatio: m.face.expression.eyeOpenRatio,
+                                                                               leftIris: mIrisL512, rightIris: mIrisR512,
+                                                                               meshLeftEye: mEyeL512, meshRightEye: mEyeR512,
+                                                                               visionLeftEye: vEyeL512, visionRightEye: vEyeR512)
+                                        }
                                         CinemaVFXEngine.applyEyelidClosureSync(orig: orig512, gen: &face, mask: mask, size: 512,
                                                                                meshLeftEye: mEyeL512, meshRightEye: mEyeR512,
                                                                                visionLeftEye: vEyeL512, visionRightEye: vEyeR512, targetIndex: m.targetIndex)
@@ -989,11 +996,6 @@ final class VideoPipeline {
                                         CinemaVFXEngine.applyPerPartAndMakeup(orig: orig512, gen: &face, size: 512,
                                                                               lipSaturationBoost: options.lipSaturationBoost,
                                                                               makeupTransfer: options.makeupTransfer)
-                                        if options.gazeAlignment {
-                                            CinemaVFXEngine.applyGazeAlignment(orig: orig512, gen: &face, size: 512, strength: 0.55,
-                                                                               eyeOpenRatio: m.face.expression.eyeOpenRatio,
-                                                                               leftIris: mIrisL512, rightIris: mIrisR512)
-                                        }
                                         CinemaVFXEngine.apply3DMicroFeatureLock(
                                             orig: orig512, gen: &face, mask: mask, size: 512,
                                             yawDeg: effYaw512,
@@ -1356,6 +1358,14 @@ final class VideoPipeline {
                                         let mEyeR = lm68?.rightEye.map { CGPoint(x: $0.x * meshScale, y: $0.y * meshScale) } ?? []
                                         let vEyeL = m.face.leftEyePoints.map { activeToFace.apply($0) }
                                         let vEyeR = m.face.rightEyePoints.map { activeToFace.apply($0) }
+                                        // [v21.9] Run per-eye gated Gaze Alignment BEFORE Eyelid Closure so winking/blinking eyes NEVER twitch sideways!
+                                        if options.gazeAlignment {
+                                            CinemaVFXEngine.applyGazeAlignment(orig: activeOrig, gen: &face, size: outSize, strength: 0.42,
+                                                                               eyeOpenRatio: m.face.expression.eyeOpenRatio,
+                                                                               leftIris: mIrisL, rightIris: mIrisR,
+                                                                               meshLeftEye: mEyeL, meshRightEye: mEyeR,
+                                                                               visionLeftEye: vEyeL, visionRightEye: vEyeR)
+                                        }
                                         CinemaVFXEngine.applyEyelidClosureSync(orig: activeOrig, gen: &face, mask: activeMask, size: outSize,
                                                                                meshLeftEye: mEyeL, meshRightEye: mEyeR,
                                                                                visionLeftEye: vEyeL, visionRightEye: vEyeR, targetIndex: m.targetIndex)
@@ -1381,12 +1391,6 @@ final class VideoPipeline {
                                             CinemaVFXEngine.applyPerPartAndMakeup(orig: activeOrig, gen: &face, size: outSize,
                                                                                   lipSaturationBoost: options.lipSaturationBoost,
                                                                                   makeupTransfer: options.makeupTransfer)
-                                        }
-                                        // [v20.9] Independent Gaze Alignment on 256/outSize branch (driven by face_mesh_478 3D iris)
-                                        if options.gazeAlignment {
-                                            CinemaVFXEngine.applyGazeAlignment(orig: activeOrig, gen: &face, size: outSize, strength: 0.50,
-                                                                               eyeOpenRatio: m.face.expression.eyeOpenRatio,
-                                                                               leftIris: mIrisL, rightIris: mIrisR)
                                         }
                                         // [10] 3D Micro-Feature Lock: gated by restoreEyes/gazeAlignment so target eyes/nose never bleed over source!
                                         if options.restoreEyes || options.gazeAlignment {

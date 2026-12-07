@@ -281,8 +281,9 @@ enum CinemaVFXEngine {
             }
         }
 
-        // 2. Upper/Lower Teeth Crisp Micro-Detail Lock when mouth is open/smiling
-        if mouthOpenRatio > 0.16 {
+        // 2. [v21.9] Teeth restoration is handled strictly by inner-lip-polygon-gated restoreNaturalMouthInterior;
+        // skipping raw orig luma bleed here prevents lip-edge blur & noise.
+        if false && mouthOpenRatio > 0.16 {
             let mGate = min(1.0, (mouthOpenRatio - 0.16) / 0.25)
             let y0 = Int(Float(size) * 0.68), y1 = min(size, Int(Float(size) * 0.84))
             let x0 = Int(Float(size) * 0.34), x1 = min(size, Int(Float(size) * 0.66))
@@ -438,14 +439,25 @@ enum CinemaVFXEngine {
             return (u * 2.0 - 1.0)
         }
 
-        for i in 0..<plane {
-            let m = mask[i]
-            if m <= 0.05 { continue }
-            let nLuma = nextSignedFloat() * sigma * m
-            let nChroma = nextSignedFloat() * (sigma * 0.35 * m)
-            gen[i]             = min(max(gen[i]             + nLuma + nChroma, 0), 1)
-            gen[plane + i]     = min(max(gen[plane + i]     + nLuma,           0), 1)
-            gen[2 * plane + i] = min(max(gen[2 * plane + i] + nLuma - nChroma, 0), 1)
+        let invS = 1.0 / Float(size)
+        for y in 0..<size {
+            let yn = Float(y) * invS
+            let inNoseLip = (yn >= 0.46 && yn <= 0.84)
+            let row = y * size
+            for x in 0..<size {
+                let i = row + x
+                let m = mask[i]
+                if m <= 0.05 { continue }
+                let xn = Float(x) * invS
+                // [v21.9] Keep nose bridge, nostrils, philtrum & lips 85% cleaner so sharpen NEVER amplifies grain
+                let featureAtten: Float = (inNoseLip && xn >= 0.30 && xn <= 0.70) ? 0.15 : 1.0
+                let w = m * featureAtten
+                let nLuma = nextSignedFloat() * sigma * w
+                let nChroma = nextSignedFloat() * (sigma * 0.35 * w)
+                gen[i]             = min(max(gen[i]             + nLuma + nChroma, 0), 1)
+                gen[plane + i]     = min(max(gen[plane + i]     + nLuma,           0), 1)
+                gen[2 * plane + i] = min(max(gen[2 * plane + i] + nLuma - nChroma, 0), 1)
+            }
         }
     }
 
@@ -538,20 +550,50 @@ enum CinemaVFXEngine {
 
     /// Aligns the dark pupil center inside each eye ellipse of `gen` toward the real actor's pupil in `orig`
     /// using a smooth radial sub-pixel warp (eliminates subtle gaze drift / crossed-eye feel!).
-    static func applyGazeAlignment(orig: [Float], gen: inout [Float], size: Int, strength: Float = 0.60, eyeOpenRatio: Float = 1.0, leftIris: [CGPoint] = [], rightIris: [CGPoint] = []) {
+    static func applyGazeAlignment(orig: [Float], gen: inout [Float], size: Int, strength: Float = 0.60, eyeOpenRatio: Float = 1.0, leftIris: [CGPoint] = [], rightIris: [CGPoint] = [], meshLeftEye: [CGPoint] = [], meshRightEye: [CGPoint] = [], visionLeftEye: [CGPoint] = [], visionRightEye: [CGPoint] = []) {
         let plane = size * size
-        // v9.6 Blink Gate: smoothly disable pupil gaze warp when eyes close/squint so closed eyelids NEVER jitter!
-        let openGate = min(1.0, max(0.0, (eyeOpenRatio - 0.30) / 0.25))
-        let effStrength = strength * openGate
-        guard effStrength > 0.01, orig.count == plane * 3, gen.count == plane * 3 else { return }
+        // [v21.9] Independent per-eye wink gate: if ONE eye winks/blinks, freeze gaze warp ONLY on that winking eye!
+        func perEyeOpenGate(meshPts: [CGPoint], visionPts: [CGPoint]) -> Float {
+            var earScore: Float? = nil
+            if meshPts.count >= 16 {
+                let w = Float(hypot(meshPts[8].x - meshPts[0].x, meshPts[8].y - meshPts[0].y))
+                if w > Float(size) * 0.03 {
+                    let d1 = Float(hypot(meshPts[12].x - meshPts[4].x, meshPts[12].y - meshPts[4].y))
+                    let d2 = Float(hypot(meshPts[11].x - meshPts[5].x, meshPts[11].y - meshPts[5].y))
+                    let d3 = Float(hypot(meshPts[13].x - meshPts[3].x, meshPts[13].y - meshPts[3].y))
+                    let ear = (d1 + d2 + d3) / (3.0 * w)
+                    earScore = min(1.0, max(0.0, (ear - 0.145) / 0.065))
+                }
+            }
+            if earScore == nil && visionPts.count >= 4 {
+                var minX = Float.greatestFiniteMagnitude, maxX = -Float.greatestFiniteMagnitude
+                var minY = Float.greatestFiniteMagnitude, maxY = -Float.greatestFiniteMagnitude
+                for p in visionPts {
+                    let x = Float(p.x), y = Float(p.y)
+                    if x < minX { minX = x }; if x > maxX { maxX = x }
+                    if y < minY { minY = y }; if y > maxY { maxY = y }
+                }
+                let w = maxX - minX
+                if w > Float(size) * 0.03 {
+                    let earV = (maxY - minY) / w
+                    earScore = min(1.0, max(0.0, (earV - 0.165) / 0.075))
+                }
+            }
+            let globalGate = min(1.0, max(0.0, (eyeOpenRatio - 0.35) / 0.25))
+            return earScore != nil ? min(globalGate, earScore!) : globalGate
+        }
+        let gateL = perEyeOpenGate(meshPts: meshLeftEye, visionPts: visionLeftEye)
+        let gateR = perEyeOpenGate(meshPts: meshRightEye, visionPts: visionRightEye)
+        guard max(gateL, gateR) * strength > 0.01, orig.count == plane * 3, gen.count == plane * 3 else { return }
         let src = gen
-        let eyeCenters: [(Float, Float, CGPoint?)] = [
-            (0.362 * Float(size), 0.404 * Float(size), leftIris.first),
-            (0.637 * Float(size), 0.402 * Float(size), rightIris.first)
+        let eyeCenters: [(Float, Float, CGPoint?, Float)] = [
+            (0.362 * Float(size), 0.404 * Float(size), leftIris.first,  strength * gateL),
+            (0.637 * Float(size), 0.402 * Float(size), rightIris.first, strength * gateR)
         ]
         let rx = Float(size) * 0.072, ry = Float(size) * 0.038
 
-        for (ecx, ecy, irisPt) in eyeCenters {
+        for (ecx, ecy, irisPt, effStrength) in eyeCenters {
+            if effStrength <= 0.02 { continue }
             let x0 = max(1, Int(ecx - rx)), x1 = min(size - 2, Int(ecx + rx))
             let y0 = max(1, Int(ecy - ry)), y1 = min(size - 2, Int(ecy + ry))
             guard x1 > x0, y1 > y0 else { continue }
@@ -1258,9 +1300,24 @@ extension CinemaVFXEngine {
                         let dg = (dg0 * wTop + dg1 * wL + dg2 * wR + dg3 * wBot) * invTot
                         let db = (db0 * wTop + db1 * wL + db2 * wR + db3 * wBot) * invTot
 
-                        gp[i]             = min(max(gp[i]             + dr * blendW, 0.0), 1.0)
-                        gp[plane + i]     = min(max(gp[plane + i]     + dg * blendW, 0.0), 1.0)
-                        gp[2 * plane + i] = min(max(gp[2 * plane + i] + db * blendW, 0.0), 1.0)
+                        var nr = min(max(gp[i]             + dr * blendW, 0.0), 1.0)
+                        var ng = min(max(gp[plane + i]     + dg * blendW, 0.0), 1.0)
+                        var nb = min(max(gp[2 * plane + i] + db * blendW, 0.0), 1.0)
+                        // [v21.9] Anti-Black-Jawline Rim: if GAN boundary shadow is darker than orig along jaw/chin (yn > 0.62), lift smoothly
+                        if yn > 0.62 && m < 0.60 {
+                            let jawFade = (1.0 - m / 0.60) * min(1.0, (yn - 0.62) / 0.14)
+                            let gLum = 0.299 * nr + 0.587 * ng + 0.114 * nb
+                            let oLum = 0.299 * orig[i] + 0.587 * orig[plane + i] + 0.114 * orig[2 * plane + i]
+                            if gLum < oLum - 0.03 {
+                                let liftW = jawFade * 0.72
+                                nr = nr * (1.0 - liftW) + orig[i] * liftW
+                                ng = ng * (1.0 - liftW) + orig[plane + i] * liftW
+                                nb = nb * (1.0 - liftW) + orig[2 * plane + i] * liftW
+                            }
+                        }
+                        gp[i]             = nr
+                        gp[plane + i]     = ng
+                        gp[2 * plane + i] = nb
                     }
                 }
             }

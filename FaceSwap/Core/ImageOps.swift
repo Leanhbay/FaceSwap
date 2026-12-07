@@ -698,29 +698,37 @@ enum ImageOps {
         }
 
         if let m = innerMouthMask, m.count == plane {
+            let lipW = max(8.0, lipMaxX - lipMinX)
+            let cornerTrim = useLipPoly ? (lipW * 0.10) : 0.0
+            let safeMinX = lipMinX + cornerTrim
+            let safeMaxX = lipMaxX - cornerTrim
+            let margin = max(1.2, Float(size) / 170.0)
             for y in yStart..<yEnd {
                 let row = y * size
                 for x in xStart..<xEnd {
                     let i = row + x
                     var w = min(max(m[i], 0.0), 1.0)
-                    // [v21.2] Soft lip-polygon edge check (1.5px tolerance) prevents hard 0/1 border shimmer on lips
+                    // [v21.9] Strict inward-only lip-polygon gate + mouth-corner exclusion:
+                    // NEVER bleeds dark original mouth corners or lip borders onto swapped lips!
                     if useLipPoly {
                         let px = Float(x) + 0.5, py = Float(y) + 0.5
-                        if !pointInLipPoly(px, py) {
-                            let nearEdge = pointInLipPoly(px - 1.5, py) || pointInLipPoly(px + 1.5, py)
-                                        || pointInLipPoly(px, py - 1.5) || pointInLipPoly(px, py + 1.5)
-                            w = nearEdge ? (w * 0.35) : 0.0
+                        if px < safeMinX || px > safeMaxX || !pointInLipPoly(px, py) {
+                            w = 0.0
+                        } else {
+                            let deepInside = pointInLipPoly(px - margin, py) && pointInLipPoly(px + margin, py)
+                                          && pointInLipPoly(px, py - margin) && pointInLipPoly(px, py + margin)
+                            if !deepInside { w *= 0.28 }
                         }
                     }
-                    if w <= 0.08 { continue }
+                    if w <= 0.12 { continue }
                     let r = orig[i], g = orig[plane + i], b = orig[2 * plane + i]
                     let luma = 0.299 * r + 0.587 * g + 0.114 * b
                     let maxC = max(r, max(g, b)), minC = min(r, min(g, b))
                     let sat = maxC > 1e-4 ? (maxC - minC) / maxC : 0
-                    let teethW: Float = (luma > 0.38 && sat < 0.28) ? min(1.0, (luma - 0.38) / 0.22) : 0.0
-                    let tongueW: Float = (r > g * 1.16 && r > b * 1.14 && luma > 0.14 && luma < 0.75) ? 0.85 : 0.0
-                    let softW: Float = (luma > 0.10 && luma < 0.32) ? 0.35 : 0.0
-                    rawMask[i] = max(rawMask[i], max(teethW, max(tongueW, softW)) * w)
+                    // Restore ONLY real bright teeth or clearly visible tongue — NEVER dark mouth-corner shadows (softW removed!)
+                    let teethW: Float = (luma > 0.38 && sat < 0.26) ? min(1.0, (luma - 0.38) / 0.22) : 0.0
+                    let tongueW: Float = (r > g * 1.18 && r > b * 1.16 && luma > 0.18 && luma < 0.72) ? 0.85 : 0.0
+                    rawMask[i] = max(rawMask[i], max(teethW, tongueW) * w)
                 }
             }
         }
@@ -749,14 +757,14 @@ enum ImageOps {
                 closed[i] = m
             }
         }
-        let blurRad = max(2, size / 72)
+        let blurRad = max(1, size / 128)
         let smoothMask = FaceFusionMasker.boxBlurMask(closed, size: size, radius: blurRad)
 
         for y in yStart..<yEnd {
             let row = y * size
             for x in xStart..<xEnd {
                 let i = row + x
-                let rawW = min(max(smoothMask[i] * 1.25, 0.0), 1.0)
+                let rawW = min(max(smoothMask[i], 0.0), 1.0)
                 if rawW > 0.015 {
                     let w = rawW * rawW * (3.0 - 2.0 * rawW)
                     gen[i]             = gen[i]             * (1.0 - w) + orig[i]             * w
@@ -1330,9 +1338,21 @@ enum ImageOps {
                                                         let b1 = oL1 * (1 - m1p[i]) + fL1 * m1p[i]
                                                         let b2 = og2p[i] * (1 - m2p[i]) + fg2p[i] * m2p[i]
                                                         let lap = b0 + b1 + b2
+                                                        // [v21.9] Zero-Dark-Jaw-Outline Guard:
+                                                        // Suppresses Laplacian multi-band negative overshoot along high-contrast skin-to-hair/neck borders!
                                                         let bgDiff = abs(og2p[i] - fg2p[i])
-                                                        let directW = min(max((bgDiff - 0.12) / 0.16, 0.0), 1.0)
-                                                        dstC[i] = min(max(lap * (1.0 - directW) + direct * directW, 0.0), 1.0)
+                                                        let edgeContrast = abs(oC[i] - og2p[i]) + abs(og1p[i] - og2p[i])
+                                                        let diffW = min(max((bgDiff - 0.10) / 0.14, 0.0), 1.0)
+                                                        let edgeW = min(max((edgeContrast - 0.05) / 0.10, 0.0), 1.0)
+                                                        let rimW = (mm0 < 0.22) ? (1.0 - mm0 / 0.22) : 0.0
+                                                        let directW = max(diffW, max(edgeW, rimW * 0.85))
+                                                        var blended = lap * (1.0 - directW) + direct * directW
+                                                        // Never allow pyramid ringing to dip darker than both inputs near boundary
+                                                        if mm0 < 0.55 {
+                                                            let floorVal = min(oC[i], fC[i]) - 0.010
+                                                            if blended < floorVal { blended = floorVal }
+                                                        }
+                                                        dstC[i] = min(max(blended, 0.0), 1.0)
                                                     }
                                                 }
                                             }
