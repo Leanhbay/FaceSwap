@@ -543,12 +543,14 @@ enum ImageOps {
                 // CASE A — EYE IS OPEN: Zero-Double-Pupil Gaze Warp + Specular Catchlight ONLY!
                 // Never alpha-blend `orig` dark iris onto `gen` (which creates 2 black pupils!).
                 if (irisCenter != nil || oIrisW > 1e-3) && gIrisW > 1e-3 {
-                    let ox = irisCenter != nil ? Float(irisCenter!.x) : (oIrisX / oIrisW)
-                    let oy = irisCenter != nil ? Float(irisCenter!.y) : (oIrisY / oIrisW)
+                    // [v21.2] Spatial sanity guard: reject irisCenter if outside THIS eye socket (prevents cross-eye!)
+                    let validIris = (irisCenter != nil && abs(Float(irisCenter!.x) - e.cx) < e.rx * 0.95 && abs(Float(irisCenter!.y) - e.cy) < e.ry * 1.15)
+                    let ox = validIris ? Float(irisCenter!.x) : (oIrisW > 1e-3 ? (oIrisX / oIrisW) : (gIrisX / gIrisW))
+                    let oy = validIris ? Float(irisCenter!.y) : (oIrisW > 1e-3 ? (oIrisY / oIrisW) : (gIrisY / gIrisW))
                     let gx = gIrisX / gIrisW, gy = gIrisY / gIrisW
-                    let openFactor = (1.0 - closureW) * min(0.75, strength * 1.15)
-                    let shiftX = min(max((ox - gx) * openFactor, -e.rx * 0.28), e.rx * 0.28)
-                    let shiftY = min(max((oy - gy) * openFactor, -e.ry * 0.26), e.ry * 0.26)
+                    let openFactor = (1.0 - closureW) * min(0.55, strength * 0.85)
+                    let shiftX = min(max((ox - gx) * openFactor, -e.rx * 0.15), e.rx * 0.15)
+                    let shiftY = min(max((oy - gy) * openFactor, -e.ry * 0.15), e.ry * 0.15)
                     if hypot(shiftX, shiftY) >= 0.30 {
                         // Snapshot only the small eye patch to warp `gen`'s single iris cleanly
                         let pw = x1 - x0 + 1
@@ -701,8 +703,14 @@ enum ImageOps {
                 for x in xStart..<xEnd {
                     let i = row + x
                     var w = min(max(m[i], 0.0), 1.0)
-                    if useLipPoly && !pointInLipPoly(Float(x) + 0.5, Float(y) + 0.5) {
-                        w = 0.0
+                    // [v21.2] Soft lip-polygon edge check (1.5px tolerance) prevents hard 0/1 border shimmer on lips
+                    if useLipPoly {
+                        let px = Float(x) + 0.5, py = Float(y) + 0.5
+                        if !pointInLipPoly(px, py) {
+                            let nearEdge = pointInLipPoly(px - 1.5, py) || pointInLipPoly(px + 1.5, py)
+                                        || pointInLipPoly(px, py - 1.5) || pointInLipPoly(px, py + 1.5)
+                            w = nearEdge ? (w * 0.35) : 0.0
+                        }
                     }
                     if w <= 0.08 { continue }
                     let r = orig[i], g = orig[plane + i], b = orig[2 * plane + i]

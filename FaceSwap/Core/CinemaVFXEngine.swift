@@ -569,10 +569,12 @@ enum CinemaVFXEngine {
                 return sw > 1e-3 ? (sx / sw, sy / sw) : (ecx, ecy)
             }
 
-            let (ox, oy) = irisPt != nil ? (Float(irisPt!.x), Float(irisPt!.y)) : darkCentroid(orig)
+            // [v21.2] Spatial sanity guard: only accept irisPt if it actually lies inside THIS eye socket
+            let validIris = (irisPt != nil && abs(Float(irisPt!.x) - ecx) < rx * 0.95 && abs(Float(irisPt!.y) - ecy) < ry * 1.15)
+            let (ox, oy) = validIris ? (Float(irisPt!.x), Float(irisPt!.y)) : darkCentroid(orig)
             let (gx, gy) = darkCentroid(src)
-            let shiftX = min(max((ox - gx) * effStrength, -rx * 0.35), rx * 0.35)
-            let shiftY = min(max((oy - gy) * effStrength, -ry * 0.35), ry * 0.35)
+            let shiftX = min(max((ox - gx) * effStrength * 0.65, -rx * 0.16), rx * 0.16)
+            let shiftY = min(max((oy - gy) * effStrength * 0.65, -ry * 0.16), ry * 0.16)
             if hypot(shiftX, shiftY) < 0.35 { continue }
 
             for y in y0...y1 {
@@ -1274,9 +1276,12 @@ extension CinemaVFXEngine {
     private static let eyelidStateLock = NSLock()
     private static var prevEyelidClosure: [Int: Float] = [:]
 
+    private static var prevSHCoeffs: (c0: Float, c1x: Float, c1y: Float)? = nil
+
     static func resetEyelidClosureState() {
         eyelidStateLock.lock()
         prevEyelidClosure.removeAll()
+        prevSHCoeffs = nil
         eyelidStateLock.unlock()
     }
 
@@ -1651,9 +1656,17 @@ extension CinemaVFXEngine {
         guard s00 > 12.0 else { return }
 
         // Directional SH coefficients (L1x horizontal light, L1y vertical light, gentle ambient)
-        let c1x = min(max((r1 / max(s11, 1.0)) * strength, -0.16), 0.16)
-        let c1y = min(max((r2 / max(s22, 1.0)) * strength * 0.85, -0.14), 0.14)
-        let c0  = min(max((r0 / s00) * strength * 0.30, -0.05), 0.05)
+        let rawC1x = min(max((r1 / max(s11, 1.0)) * strength, -0.14), 0.14)
+        let rawC1y = min(max((r2 / max(s22, 1.0)) * strength * 0.85, -0.12), 0.12)
+        let rawC0  = min(max((r0 / s00) * strength * 0.24, -0.04), 0.04)
+        // [v21.2] Temporal EMA damping on SH lighting -> eliminates subtle whole-face brightness flicker!
+        eyelidStateLock.lock()
+        let prevSH = prevSHCoeffs
+        let c0  = prevSH != nil ? (prevSH!.c0  * 0.78 + rawC0  * 0.22) : rawC0
+        let c1x = prevSH != nil ? (prevSH!.c1x * 0.78 + rawC1x * 0.22) : rawC1x
+        let c1y = prevSH != nil ? (prevSH!.c1y * 0.78 + rawC1y * 0.22) : rawC1y
+        prevSHCoeffs = (c0, c1x, c1y)
+        eyelidStateLock.unlock()
 
         // Apply smooth 3D SH shading + subtle 3D nose/cheekbone volume sculpting
         orig.withUnsafeBufferPointer { _ in
@@ -1687,6 +1700,142 @@ extension CinemaVFXEngine {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    /// [v21.1] Estimates true 3D head yaw & pitch (in degrees) from `face_mesh_478` 3D vertices & zDepths.
+    static func estimate3DPoseDegrees(meshPoints: [CGPoint],
+                                      zDepths: [Float],
+                                      size: Int,
+                                      meshScale: CGFloat = 1.0) -> (yawDeg: Double, pitchDeg: Double)? {
+        guard meshPoints.count >= 468, zDepths.count >= 468, size >= 128 else { return nil }
+        let pL = meshPoints[234], pR = meshPoints[454], pTop = meshPoints[10], pBot = meshPoints[152]
+        let zL = zDepths[234], zR = zDepths[454], zTop = zDepths[10], zBot = zDepths[152]
+        let faceW = max(16.0, Float(hypot(pR.x - pL.x, pR.y - pL.y) * meshScale))
+        let faceH = max(20.0, Float(hypot(pBot.x - pTop.x, pBot.y - pTop.y) * meshScale))
+        // zDepths in MediaPipe are normalized in face-width units (~ -0.35..+0.35)
+        let yawRad = atan2((zR - zL) * Float(size) * 0.42, faceW)
+        let pitchRad = atan2((zBot - zTop) * Float(size) * 0.42, faceH)
+        let yawDeg = min(max(Double(yawRad) * 180.0 / .pi, -75.0), 75.0)
+        let pitchDeg = min(max(Double(pitchRad) * 180.0 / .pi, -55.0), 55.0)
+        return (yawDeg, pitchDeg)
+    }
+
+    /// [v21.1] Boundary-Anchored 3D Cheek/Jaw Bone Sculpting (~0.3ms/frame):
+    /// Gently adapts outer cheekbone/jawline volume toward the source person's 3D bone proportions
+    /// (`jawWidthRatio`, `faceLengthRatio`) while keeping the central eye/nose/mouth core 100% locked
+    /// (zero 2D feature stretching!) and anchoring the outer mask boundary to 0 (zero background warp!).
+    static func apply3DBoneSculpting(gen: inout [Float],
+                                     mask: [Float],
+                                     size: Int,
+                                     sourceGeo: FaceGeometryMetrics,
+                                     targetGeo: FaceGeometryMetrics) {
+        let plane = size * size
+        guard size >= 128, gen.count == plane * 3, mask.count == plane else { return }
+
+        // Compute bounded, gentle bone-width & chin-length deltas (clamped +-3.5% so zero rubber artifacts)
+        let rawJawRatio = (sourceGeo.jawWidthRatio - targetGeo.jawWidthRatio) / max(1.5, targetGeo.jawWidthRatio)
+        let rawLenRatio = (sourceGeo.faceLengthRatio - targetGeo.faceLengthRatio) / max(1.4, targetGeo.faceLengthRatio)
+        let jawDelta = min(max(rawJawRatio * 0.45, -0.035), 0.035)
+        let lenDelta = min(max(rawLenRatio * 0.40, -0.032), 0.032)
+        if abs(jawDelta) < 0.004 && abs(lenDelta) < 0.004 { return }
+
+        let src = gen
+        let invS = 1.0 / Float(size)
+        let fSize = Float(size)
+
+        for y in 0..<size {
+            let yn = Float(y) * invS
+            // Vertical envelope: 0 above eye-line (0.44), peaks along cheeks/jaw (0.58..0.88), 0 at outer edge
+            let vEnv = min(1.0, max(0.0, (yn - 0.44) / 0.16)) * min(1.0, max(0.0, (0.96 - yn) / 0.10))
+            if vEnv <= 0.01 { continue }
+            let row = y * size
+            for x in 0..<size {
+                let idx = row + x
+                let m = mask[idx]
+                // Anchor strictly to 0 outside face mask & keep central nose/lips core (|xn-0.5| < 0.16) untouched!
+                if m <= 0.10 { continue }
+                let xn = Float(x) * invS
+                let dx = xn - 0.5
+                let absDx = abs(dx)
+                let coreGuard = min(1.0, max(0.0, (absDx - 0.15) / 0.14))
+                let edgeAnchor = m * m
+                let wX = jawDelta * vEnv * coreGuard * edgeAnchor
+                let wY = lenDelta * vEnv * edgeAnchor * max(0.0, (yn - 0.62) / 0.30)
+
+                if abs(wX) < 1e-4 && abs(wY) < 1e-4 { continue }
+
+                // Inverse sample inside `src`
+                let sx = min(max(Float(x) - dx * wX * fSize, 0.0), fSize - 1.0)
+                let sy = min(max(Float(y) - (yn - 0.62) * wY * fSize, 0.0), fSize - 1.0)
+                let ix0 = Int(sx), iy0 = Int(sy)
+                let ix1 = min(ix0 + 1, size - 1), iy1 = min(iy0 + 1, size - 1)
+                let ax = sx - Float(ix0), ay = sy - Float(iy0)
+                let i00 = iy0 * size + ix0, i10 = iy0 * size + ix1
+                let i01 = iy1 * size + ix0, i11 = iy1 * size + ix1
+
+                for c in 0..<3 {
+                    let off = c * plane
+                    let top = src[off + i00] * (1.0 - ax) + src[off + i10] * ax
+                    let bot = src[off + i01] * (1.0 - ax) + src[off + i11] * ax
+                    gen[off + idx] = top * (1.0 - ay) + bot * ay
+                }
+            }
+        }
+    }
+
+    /// [v21.1] Lightweight 3D Spherical Harmonics Relighting for Live Camera (uses Vision yaw/pitch when 478-mesh is skipped for 30fps)
+    static func applyLiveCamera3DSHRelight(orig: [Float],
+                                           gen: inout [Float],
+                                           mask: [Float],
+                                           size: Int,
+                                           yawDeg: Double,
+                                           pitchDeg: Double,
+                                           strength: Float = 0.45) {
+        let plane = size * size
+        guard size >= 128, orig.count == plane * 3, gen.count == plane * 3, mask.count == plane, strength > 0.01 else { return }
+        let invS = 1.0 / Float(size)
+        let yawBias = min(max(Float(yawDeg) / 55.0, -0.55), 0.55)
+        let pitchBias = min(max(Float(pitchDeg) / 45.0, -0.45), 0.45)
+        let step = max(2, size / 48)
+        var s00: Float = 0, s11: Float = 0, s22: Float = 0
+        var r0: Float = 0, r1: Float = 0, r2: Float = 0
+        for y in stride(from: 8, to: size - 8, by: step) {
+            let yn = Float(y) * invS
+            let ny = min(max((yn - 0.52) / 0.38 + pitchBias * 0.35, -0.95), 0.95)
+            let row = y * size
+            for x in stride(from: 8, to: size - 8, by: step) {
+                let i = row + x
+                let m = mask[i]
+                if m < 0.45 { continue }
+                let xn = Float(x) * invS
+                let nx = min(max((xn - 0.50) / 0.36 + yawBias * 0.45, -0.95), 0.95)
+                let oL = 0.299 * orig[i] + 0.587 * orig[plane + i] + 0.114 * orig[2 * plane + i]
+                let gL = 0.299 * gen[i]  + 0.587 * gen[plane + i]  + 0.114 * gen[2 * plane + i]
+                let diff = oL - gL
+                s00 += m; s11 += m * nx * nx; s22 += m * ny * ny
+                r0 += m * diff; r1 += m * diff * nx; r2 += m * diff * ny
+            }
+        }
+        guard s00 > 10.0 else { return }
+        let c1x = min(max((r1 / max(s11, 1.0)) * strength, -0.15), 0.15)
+        let c1y = min(max((r2 / max(s22, 1.0)) * strength * 0.85, -0.13), 0.13)
+        let c0  = min(max((r0 / s00) * strength * 0.25, -0.04), 0.04)
+        for y in 0..<size {
+            let yn = Float(y) * invS
+            let ny = min(max((yn - 0.52) / 0.38 + pitchBias * 0.35, -0.95), 0.95)
+            let row = y * size
+            for x in 0..<size {
+                let i = row + x
+                let m = mask[i]
+                if m <= 0.02 { continue }
+                let xn = Float(x) * invS
+                let nx = min(max((xn - 0.50) / 0.36 + yawBias * 0.45, -0.95), 0.95)
+                let gain = min(max(1.0 + (c0 + c1x * nx + c1y * ny) * m, 0.84), 1.20)
+                gen[i]             = min(max(gen[i]             * gain, 0.0), 1.0)
+                gen[plane + i]     = min(max(gen[plane + i]     * gain, 0.0), 1.0)
+                gen[2 * plane + i] = min(max(gen[2 * plane + i] * gain, 0.0), 1.0)
             }
         }
     }

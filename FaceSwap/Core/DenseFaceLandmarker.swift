@@ -96,11 +96,16 @@ final class DenseFaceLandmarker {
             }
             return points.count >= 48 ? Array(points[42...47]) : []
         }
+        // [v21.2] Spatially sorted iris clusters: guarantees `leftIris` is ALWAYS screen-left (smaller X)
+        // and `rightIris` is ALWAYS screen-right (larger X), preventing MediaPipe anatomical L/R inversion
+        // that pulled the right eye inward (cross-eyed)!
         var leftIris: [CGPoint] {
-            (isMesh478 && points.count >= 478) ? Array(points[468...472]) : []
+            guard isMesh478 && points.count >= 478 else { return [] }
+            return points[468].x <= points[473].x ? Array(points[468...472]) : Array(points[473...477])
         }
         var rightIris: [CGPoint] {
-            (isMesh478 && points.count >= 478) ? Array(points[473...477]) : []
+            guard isMesh478 && points.count >= 478 else { return [] }
+            return points[468].x <= points[473].x ? Array(points[473...477]) : Array(points[468...472])
         }
         var outerLips: [CGPoint] {
             if isMesh478 && points.count >= 468 {
