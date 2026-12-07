@@ -538,17 +538,20 @@ enum CinemaVFXEngine {
 
     /// Aligns the dark pupil center inside each eye ellipse of `gen` toward the real actor's pupil in `orig`
     /// using a smooth radial sub-pixel warp (eliminates subtle gaze drift / crossed-eye feel!).
-    static func applyGazeAlignment(orig: [Float], gen: inout [Float], size: Int, strength: Float = 0.60, eyeOpenRatio: Float = 1.0) {
+    static func applyGazeAlignment(orig: [Float], gen: inout [Float], size: Int, strength: Float = 0.60, eyeOpenRatio: Float = 1.0, leftIris: [CGPoint] = [], rightIris: [CGPoint] = []) {
         let plane = size * size
         // v9.6 Blink Gate: smoothly disable pupil gaze warp when eyes close/squint so closed eyelids NEVER jitter!
         let openGate = min(1.0, max(0.0, (eyeOpenRatio - 0.30) / 0.25))
         let effStrength = strength * openGate
         guard effStrength > 0.01, orig.count == plane * 3, gen.count == plane * 3 else { return }
         let src = gen
-        let eyeCenters: [(Float, Float)] = [(0.34 * Float(size), 0.40 * Float(size)), (0.66 * Float(size), 0.40 * Float(size))]
-        let rx = Float(size) * 0.068, ry = Float(size) * 0.036
+        let eyeCenters: [(Float, Float, CGPoint?)] = [
+            (0.362 * Float(size), 0.404 * Float(size), leftIris.first),
+            (0.637 * Float(size), 0.402 * Float(size), rightIris.first)
+        ]
+        let rx = Float(size) * 0.072, ry = Float(size) * 0.038
 
-        for (ecx, ecy) in eyeCenters {
+        for (ecx, ecy, irisPt) in eyeCenters {
             let x0 = max(1, Int(ecx - rx)), x1 = min(size - 2, Int(ecx + rx))
             let y0 = max(1, Int(ecy - ry)), y1 = min(size - 2, Int(ecy + ry))
             guard x1 > x0, y1 > y0 else { continue }
@@ -566,7 +569,7 @@ enum CinemaVFXEngine {
                 return sw > 1e-3 ? (sx / sw, sy / sw) : (ecx, ecy)
             }
 
-            let (ox, oy) = darkCentroid(orig)
+            let (ox, oy) = irisPt != nil ? (Float(irisPt!.x), Float(irisPt!.y)) : darkCentroid(orig)
             let (gx, gy) = darkCentroid(src)
             let shiftX = min(max((ox - gx) * effStrength, -rx * 0.35), rx * 0.35)
             let shiftY = min(max((oy - gy) * effStrength, -ry * 0.35), ry * 0.35)

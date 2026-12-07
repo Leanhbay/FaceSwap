@@ -922,12 +922,21 @@ final class VideoPipeline {
                                             grainAmount: options.textureTransfer,
                                             targetIndex: m.targetIndex
                                         )
+                                        // [v20.6] Full Dual-Model (face_mesh_478 + Vision 76-pt) on 512 HD path
+                                        let lm512 = landmarker68?.detect(planarRGB: orig512, size: 512)
+                                        let mEyeL512 = lm512?.leftEye ?? []
+                                        let mEyeR512 = lm512?.rightEye ?? []
+                                        let mIrisL512 = lm512?.leftIris ?? []
+                                        let mIrisR512 = lm512?.rightIris ?? []
+                                        let vEyeL512 = m.face.leftEyePoints.map { to512.apply($0) }
+                                        let vEyeR512 = m.face.rightEyePoints.map { to512.apply($0) }
                                         if options.restoreEyes && effEyes512 > 0.01 {
                                             ImageOps.restoreNaturalEyes(orig: orig512, gen: &face,
-                                                                        leftEyePoints: m.face.leftEyePoints,
-                                                                        rightEyePoints: m.face.rightEyePoints,
-                                                                        toFace: to512, size: 512,
-                                                                        blend: effEyes512)
+                                                                        leftEyePoints: !mEyeL512.isEmpty ? mEyeL512 : m.face.leftEyePoints,
+                                                                        rightEyePoints: !mEyeR512.isEmpty ? mEyeR512 : m.face.rightEyePoints,
+                                                                        toFace: !mEyeL512.isEmpty ? .identity : to512, size: 512,
+                                                                        blend: effEyes512,
+                                                                        leftIris: mIrisL512, rightIris: mIrisR512)
                                         }
                                         if options.mklColorTransfer && options.colorMatch {
                                             CinemaVFXEngine.applyMKLColorTransfer(orig: orig512, gen: &face, mask: mask, size: 512, blend: 0.55)
@@ -935,16 +944,16 @@ final class VideoPipeline {
                                         if options.physicsRelighting {
                                             CinemaVFXEngine.applyPhysicsRelighting(orig: orig512, gen: &face, mask: mask, size: 512, strength: 0.42)
                                         }
-                                        // [v20.5] Dual-Model Geometric EAR Eyelid Closure Sync (512 path)
-                                        let vEyeL512 = m.face.leftEyePoints.map { to512.apply($0) }
-                                        let vEyeR512 = m.face.rightEyePoints.map { to512.apply($0) }
                                         CinemaVFXEngine.applyEyelidClosureSync(orig: orig512, gen: &face, mask: mask, size: 512,
+                                                                               meshLeftEye: mEyeL512, meshRightEye: mEyeR512,
                                                                                visionLeftEye: vEyeL512, visionRightEye: vEyeR512)
                                         CinemaVFXEngine.applyPerPartAndMakeup(orig: orig512, gen: &face, size: 512,
                                                                               lipSaturationBoost: options.lipSaturationBoost,
                                                                               makeupTransfer: options.makeupTransfer)
                                         if options.gazeAlignment {
-                                            CinemaVFXEngine.applyGazeAlignment(orig: orig512, gen: &face, size: 512, strength: 0.55, eyeOpenRatio: m.face.expression.eyeOpenRatio)
+                                            CinemaVFXEngine.applyGazeAlignment(orig: orig512, gen: &face, size: 512, strength: 0.55,
+                                                                               eyeOpenRatio: m.face.expression.eyeOpenRatio,
+                                                                               leftIris: mIrisL512, rightIris: mIrisR512)
                                         }
                                         CinemaVFXEngine.apply3DMicroFeatureLock(
                                             orig: orig512, gen: &face, mask: mask, size: 512,
@@ -957,7 +966,10 @@ final class VideoPipeline {
                                         }
                                         if options.preserveInnerMouth {
                                             let mouthMask = cachedMouth512
-                                            ImageOps.restoreNaturalMouthInterior(orig: orig512, gen: &face, innerMouthMask: mouthMask, size: 512)
+                                            let lipPoly512: [CGPoint] = (lm512 != nil && !lm512!.innerLips.isEmpty)
+                                                ? lm512!.innerLips
+                                                : m.face.innerMouthPoints.map { to512.apply($0) }
+                                            ImageOps.restoreNaturalMouthInterior(orig: orig512, gen: &face, innerMouthMask: mouthMask, size: 512, innerLipPolygon: lipPoly512)
                                         }
                                         CinemaVFXEngine.applyPoseAwareJawContour(mask: &mask, size: 512, yawDeg: m.face.yawDeg, pitchDeg: m.face.pitchDeg)
                                         if !frontHeads.isEmpty {
@@ -1279,14 +1291,18 @@ final class VideoPipeline {
                                             grainAmount: options.textureTransfer,
                                             targetIndex: m.targetIndex
                                         )
+                                        let meshScale = CGFloat(outSize) / 256.0
+                                        let mIrisL = lm68?.leftIris.map { CGPoint(x: $0.x * meshScale, y: $0.y * meshScale) } ?? []
+                                        let mIrisR = lm68?.rightIris.map { CGPoint(x: $0.x * meshScale, y: $0.y * meshScale) } ?? []
                                         if options.restoreEyes && effEyesBlend > 0.01 {
-                                            let eyeL = lm68 != nil ? lm68!.leftEye.map { CGPoint(x: $0.x * CGFloat(outSize) / 256.0, y: $0.y * CGFloat(outSize) / 256.0) } : m.face.leftEyePoints
-                                            let eyeR = lm68 != nil ? lm68!.rightEye.map { CGPoint(x: $0.x * CGFloat(outSize) / 256.0, y: $0.y * CGFloat(outSize) / 256.0) } : m.face.rightEyePoints
+                                            let eyeL = lm68 != nil ? lm68!.leftEye.map { CGPoint(x: $0.x * meshScale, y: $0.y * meshScale) } : m.face.leftEyePoints
+                                            let eyeR = lm68 != nil ? lm68!.rightEye.map { CGPoint(x: $0.x * meshScale, y: $0.y * meshScale) } : m.face.rightEyePoints
                                             let eyeTransform: Similarity = (lm68 != nil) ? .identity : activeToFace
                                             ImageOps.restoreNaturalEyes(orig: activeOrig, gen: &face,
                                                                         leftEyePoints: eyeL, rightEyePoints: eyeR,
                                                                         toFace: eyeTransform, size: outSize,
-                                                                        blend: effEyesBlend)
+                                                                        blend: effEyesBlend,
+                                                                        leftIris: mIrisL, rightIris: mIrisR)
                                         }
                                         // [04] MKL 3x3 Covariance Color Transfer (handles neon / colored lights)
                                         if options.mklColorTransfer && options.colorMatch {
@@ -1296,8 +1312,7 @@ final class VideoPipeline {
                                         if options.physicsRelighting && speedMode != .turbo {
                                             CinemaVFXEngine.applyPhysicsRelighting(orig: activeOrig, gen: &face, mask: activeMask, size: outSize, strength: 0.22)
                                         }
-                                        // [v20.5] Dual-Model Geometric EAR Eyelid Closure Sync (face_mesh_478 + Vision 76-pt)
-                                        let meshScale = CGFloat(outSize) / 256.0
+                                        // [v20.6] Dual-Model Geometric EAR Eyelid Closure Sync (face_mesh_478 + Vision 76-pt)
                                         let mEyeL = lm68?.leftEye.map { CGPoint(x: $0.x * meshScale, y: $0.y * meshScale) } ?? []
                                         let mEyeR = lm68?.rightEye.map { CGPoint(x: $0.x * meshScale, y: $0.y * meshScale) } ?? []
                                         let vEyeL = m.face.leftEyePoints.map { activeToFace.apply($0) }
@@ -1326,7 +1341,10 @@ final class VideoPipeline {
                                         }
                                         if options.preserveInnerMouth {
                                             let mouthMask: [Float]? = cachedMouth256.map { outSize == 256 ? $0 : FaceFusionMasker.resizeMask($0, fromSize: 256, toSize: outSize) }
-                                            ImageOps.restoreNaturalMouthInterior(orig: activeOrig, gen: &face, innerMouthMask: mouthMask, size: outSize)
+                                            let lipPoly: [CGPoint] = (lm68 != nil && !lm68!.innerLips.isEmpty)
+                                                ? lm68!.innerLips.map { CGPoint(x: $0.x * meshScale, y: $0.y * meshScale) }
+                                                : m.face.innerMouthPoints.map { activeToFace.apply($0) }
+                                            ImageOps.restoreNaturalMouthInterior(orig: activeOrig, gen: &face, innerMouthMask: mouthMask, size: outSize, innerLipPolygon: lipPoly)
                                         }
                                         // [11] VisoMaster Differencing Mask for thin accessories/hair strands
                                         if options.differencingMask {

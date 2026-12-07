@@ -439,7 +439,9 @@ enum ImageOps {
                                    rightEyePoints: [CGPoint],
                                    toFace: Similarity,
                                    size: Int,
-                                   blend: Float) {
+                                   blend: Float,
+                                   leftIris: [CGPoint] = [],
+                                   rightIris: [CGPoint] = []) {
         let strength = min(max(blend, 0.0), 0.85)
         let plane = size * size
         guard strength > 0.01, orig.count == plane * 3, gen.count == plane * 3 else { return }
@@ -463,15 +465,15 @@ enum ImageOps {
             return (fallbackCX * Float(size), fallbackCY * Float(size), Float(size) * 0.095, Float(size) * 0.052)
         }
 
-        let eyes = [
-            eyeEllipse(points: leftEyePoints, fallbackCX: 0.362, fallbackCY: 0.404),
-            eyeEllipse(points: rightEyePoints, fallbackCX: 0.637, fallbackCY: 0.402)
+        let eyes: [(e: (cx: Float, cy: Float, rx: Float, ry: Float), iris: CGPoint?)] = [
+            (eyeEllipse(points: leftEyePoints, fallbackCX: 0.362, fallbackCY: 0.404), leftIris.first.map { toFace.apply($0) }),
+            (eyeEllipse(points: rightEyePoints, fallbackCX: 0.637, fallbackCY: 0.402), rightIris.first.map { toFace.apply($0) })
         ]
         let hRad = max(2, size / 110)
         let invSpan = 1.0 / Float(hRad * 2 + 1)
         let step = max(1, size / 256)
 
-        for e in eyes {
+        for (e, irisCenter) in eyes {
             let x0 = max(hRad, Int(floor(e.cx - e.rx)))
             let x1 = min(size - 1 - hRad, Int(ceil(e.cx + e.rx)))
             let y0 = max(1, Int(floor(e.cy - e.ry)))
@@ -540,8 +542,9 @@ enum ImageOps {
             if closureW < 0.25 {
                 // CASE A — EYE IS OPEN: Zero-Double-Pupil Gaze Warp + Specular Catchlight ONLY!
                 // Never alpha-blend `orig` dark iris onto `gen` (which creates 2 black pupils!).
-                if oIrisW > 1e-3 && gIrisW > 1e-3 {
-                    let ox = oIrisX / oIrisW, oy = oIrisY / oIrisW
+                if (irisCenter != nil || oIrisW > 1e-3) && gIrisW > 1e-3 {
+                    let ox = irisCenter != nil ? Float(irisCenter!.x) : (oIrisX / oIrisW)
+                    let oy = irisCenter != nil ? Float(irisCenter!.y) : (oIrisY / oIrisW)
                     let gx = gIrisX / gIrisW, gy = gIrisY / gIrisW
                     let openFactor = (1.0 - closureW) * min(0.75, strength * 1.15)
                     let shiftX = min(max((ox - gx) * openFactor, -e.rx * 0.28), e.rx * 0.28)
@@ -646,7 +649,8 @@ enum ImageOps {
     static func restoreNaturalMouthInterior(orig: [Float],
                                             gen: inout [Float],
                                             innerMouthMask: [Float]?,
-                                            size: Int) {
+                                            size: Int,
+                                            innerLipPolygon: [CGPoint] = []) {
         let plane = size * size
         guard orig.count == plane * 3, gen.count == plane * 3 else { return }
 
@@ -662,12 +666,44 @@ enum ImageOps {
         let xStart = Int(Float(size) * 0.28)
         let xEnd = min(size, Int(Float(size) * 0.72))
 
+        // [v20.6] When face_mesh_478 / Vision provides >= 6 inner-lip polygon points, strictly gate
+        // mouth-interior restoration inside the exact inner-lip contour (zero lip-edge / philtrum bleed!)
+        let useLipPoly = innerLipPolygon.count >= 6
+        var lipMinX: Float = 0, lipMaxX: Float = Float(size)
+        var lipMinY: Float = Float(yStart), lipMaxY: Float = Float(yEnd)
+        if useLipPoly {
+            lipMinX = Float.greatestFiniteMagnitude; lipMaxX = -Float.greatestFiniteMagnitude
+            lipMinY = Float.greatestFiniteMagnitude; lipMaxY = -Float.greatestFiniteMagnitude
+            for p in innerLipPolygon {
+                let px = Float(p.x), py = Float(p.y)
+                if px < lipMinX { lipMinX = px }; if px > lipMaxX { lipMaxX = px }
+                if py < lipMinY { lipMinY = py }; if py > lipMaxY { lipMaxY = py }
+            }
+        }
+        func pointInLipPoly(_ px: Float, _ py: Float) -> Bool {
+            guard px >= lipMinX - 1 && px <= lipMaxX + 1 && py >= lipMinY - 1 && py <= lipMaxY + 1 else { return false }
+            var inside = false
+            var j = innerLipPolygon.count - 1
+            for i in 0..<innerLipPolygon.count {
+                let xi = Float(innerLipPolygon[i].x), yi = Float(innerLipPolygon[i].y)
+                let xj = Float(innerLipPolygon[j].x), yj = Float(innerLipPolygon[j].y)
+                if ((yi > py) != (yj > py)) && (px < (xj - xi) * (py - yi) / ((yj - yi) + 1e-6) + xi) {
+                    inside.toggle()
+                }
+                j = i
+            }
+            return inside
+        }
+
         if let m = innerMouthMask, m.count == plane {
             for y in yStart..<yEnd {
                 let row = y * size
                 for x in xStart..<xEnd {
                     let i = row + x
-                    let w = min(max(m[i], 0.0), 1.0)
+                    var w = min(max(m[i], 0.0), 1.0)
+                    if useLipPoly && !pointInLipPoly(Float(x) + 0.5, Float(y) + 0.5) {
+                        w = 0.0
+                    }
                     if w <= 0.08 { continue }
                     let r = orig[i], g = orig[plane + i], b = orig[2 * plane + i]
                     let luma = 0.299 * r + 0.587 * g + 0.114 * b
