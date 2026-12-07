@@ -37,6 +37,8 @@ final class ExpressionRestorer {
     private let motionModel: BackgroundSafeMLModel?
     private let generatorModel: BackgroundSafeMLModel?
     private let stitcherModel: BackgroundSafeMLModel?
+    private let eyeRetargetModel: BackgroundSafeMLModel?
+    private let lipRetargetModel: BackgroundSafeMLModel?
 
     private let featureInName: String
     private let featureOutName: String
@@ -115,6 +117,8 @@ final class ExpressionRestorer {
         let mMod = canRunLP ? FaceModels.lpMotion.flatMap { try? BackgroundSafeMLModel(url: $0, foregroundUnits: .cpuAndGPU) } : nil
         let gMod = canRunLP ? FaceModels.lpGenerator.flatMap { try? BackgroundSafeMLModel(url: $0, foregroundUnits: .cpuAndGPU) } : nil
         self.stitcherModel = canRunLP ? FaceModels.lpStitcher.flatMap { try? BackgroundSafeMLModel(url: $0, foregroundUnits: .cpuAndGPU) } : nil
+        self.eyeRetargetModel = canRunLP ? FaceModels.lpEyeRetargeter.flatMap { try? BackgroundSafeMLModel(url: $0, foregroundUnits: .cpuAndGPU) } : nil
+        self.lipRetargetModel = canRunLP ? FaceModels.lpLipRetargeter.flatMap { try? BackgroundSafeMLModel(url: $0, foregroundUnits: .cpuAndGPU) } : nil
 
         if let fMod, let mMod, let gMod,
            let fIn = fMod.modelDescription.inputDescriptionsByName.first?.key,
@@ -319,6 +323,41 @@ final class ExpressionRestorer {
               let dstArr = try? MLUtil.makeInput(shape: [1, 21, 3]) else { return nil }
         MLUtil.fill(srcArr, with: targetPoints)
         MLUtil.fill(dstArr, with: tempPoints)
+
+        // 4a. [v20.8] Apply LivePortrait Eye & Lip Retargeting MLPs when bundled (fixes incomplete wink closure & lip sync)
+        func applyRetargetMLP(_ mod: BackgroundSafeMLModel?, extraScalars: [Float], weight: Float) {
+            guard let mod,
+                  let inDesc = mod.modelDescription.inputDescriptionsByName.first,
+                  let outKey = mod.modelDescription.outputDescriptionsByName.first?.key else { return }
+            let shape = inDesc.value.multiArrayConstraint?.shape.map { $0.intValue } ?? [1, 63 + extraScalars.count]
+            let total = shape.reduce(1) { $0 * max(1, $1) }
+            guard total >= 63, total <= 128,
+                  let arr = try? MLUtil.makeInput(shape: shape.map { NSNumber(value: max(1, $0)) }) else { return }
+            var vec = [Float](repeating: 0, count: total)
+            for i in 0..<min(63, total) { vec[i] = tempPoints[i] }
+            for (k, val) in extraScalars.enumerated() where (63 + k) < total { vec[63 + k] = val }
+            MLUtil.fill(arr, with: vec)
+            guard let prov = try? MLDictionaryFeatureProvider(dictionary: [inDesc.key: MLFeatureValue(multiArray: arr)]),
+                  let res = try? mod.prediction(from: prov),
+                  let dArr = res.featureValue(for: outKey)?.multiArrayValue else { return }
+            let dVals = MLUtil.readFloats(dArr)
+            guard dVals.count >= 63 else { return }
+            for i in 0..<63 {
+                let d = min(max(dVals[i], -0.045), 0.045) * weight
+                targetPoints[i] += d
+            }
+            MLUtil.fill(srcArr, with: targetPoints)
+        }
+        if upperFace, let eyeMod = eyeRetargetModel {
+            // Compute vertical eyelid closure delta on eye landmarks (indices 11, 13, 15, 16)
+            let eyeDeltaL = targetPoints[11 * 3 + 1] - tempPoints[11 * 3 + 1]
+            let eyeDeltaR = targetPoints[15 * 3 + 1] - tempPoints[15 * 3 + 1]
+            applyRetargetMLP(eyeMod, extraScalars: [eyeDeltaL, eyeDeltaR, 0.0], weight: 0.65)
+        }
+        if lowerFace, let lipMod = lipRetargetModel {
+            let lipDelta = targetPoints[19 * 3 + 1] - tempPoints[19 * 3 + 1]
+            applyRetargetMLP(lipMod, extraScalars: [lipDelta, 0.0], weight: 0.55)
+        }
 
         // 4b. Apply LivePortrait Stitching MLP when bundled (aligns transformed jaw/head seamlessly)
         if let stMod = stitcherModel,
