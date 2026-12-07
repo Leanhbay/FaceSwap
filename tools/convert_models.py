@@ -543,7 +543,8 @@ def convert_single(onnx_path: Path, out_pkg: Path, size_override=None, fp32=Fals
     # Cuts RAM bandwidth & IPA size by ~50% on ANE while keeping FP16 activations (~99.8% visual fidelity).
     # Automatically falls back to pure FP16 if quantization fails or numerical self-test rejects it!
     quantized_ok = False
-    if (not fp32) and onnx_path.stat().st_size >= 15_000_000:
+    is_primary_swapper = out_pkg.name in ("reswapper_256.mlpackage", "hyperswap_256.mlpackage", "inswapper.mlpackage")
+    if (not fp32) and (not is_primary_swapper) and onnx_path.stat().st_size >= 15_000_000:
         try:
             import coremltools.optimize as cto
             op_cfg = cto.coreml.OpLinearQuantizerConfig(
@@ -713,36 +714,36 @@ def main():
         else:
             try_optional_model(SCRFD_FALLBACK_URLS, scrfd_onnx, scrfd_pkg, size=640, min_bytes=5_000_000, out_root=out)
 
-    # 2a. [v21.5] PRIMARY SWAPPER: HyperSwap 1B 256px (FaceFusion 3.3.0) — eliminates ReSwapper cross-eye & lip/eyelid shimmer!
-    hyper_pkg = out / "hyperswap_256.mlpackage"
+    # 2a. [v21.6] PRIMARY SWAPPER: ReSwapper 256px in PURE FP16 (NO INT8 quantization -> zero grainy skin, crisp lips, maximum source likeness!)
     reswap_pkg = out / "reswapper_256.mlpackage"
+    hyper_pkg = out / "hyperswap_256.mlpackage"
     emap_bin = out / "emap.bin"
-    hyper_ok = try_optional_model(
-        HYPERSWAP_URLS, work / "hyperswap_256.onnx", hyper_pkg,
-        size=256, min_bytes=250_000_000, out_root=out, expect_non_black=True
-    )
-    if hyper_ok:
-        shutil.rmtree(reswap_pkg, ignore_errors=True)
-        emap_bin.unlink(missing_ok=True)
-    else:
-        reswap_ok = reswap_pkg.exists() and emap_bin.exists()
-        if not reswap_ok:
-            reswap_onnx = work / "reswapper_256.onnx"
-            for url in RESWAPPER_256_URLS:
-                if download(url, reswap_onnx, 400_000_000):
-                    break
-            if reswap_onnx.exists():
-                log("Trích xuất emap.bin (512x512) từ reswapper_256.onnx...")
-                if extract_emap(reswap_onnx, emap_bin):
-                    if run_isolated_convert(reswap_onnx, reswap_pkg, size=256, fp32=False, expect_non_black=True):
-                        reswap_ok = True
-                    else:
-                        shutil.rmtree(reswap_pkg, ignore_errors=True)
-                        emap_bin.unlink(missing_ok=True)
+    shutil.rmtree(hyper_pkg, ignore_errors=True)
+    reswap_ok = reswap_pkg.exists() and emap_bin.exists()
+    if not reswap_ok:
+        reswap_onnx = work / "reswapper_256.onnx"
+        for url in RESWAPPER_256_URLS:
+            if download(url, reswap_onnx, 400_000_000):
+                break
+        if reswap_onnx.exists():
+            log("Trích xuất emap.bin (512x512) từ reswapper_256.onnx...")
+            if extract_emap(reswap_onnx, emap_bin):
+                if run_isolated_convert(reswap_onnx, reswap_pkg, size=256, fp32=False, expect_non_black=True):
+                    reswap_ok = True
                 else:
+                    shutil.rmtree(reswap_pkg, ignore_errors=True)
                     emap_bin.unlink(missing_ok=True)
-                reswap_onnx.unlink(missing_ok=True)
-        hyper_ok = reswap_ok
+            else:
+                emap_bin.unlink(missing_ok=True)
+            reswap_onnx.unlink(missing_ok=True)
+
+    # 2b. Fallback: HyperSwap 1B 256px (pure FP16, used only if ReSwapper 256 fails)
+    hyper_ok = reswap_ok
+    if not hyper_ok:
+        hyper_ok = try_optional_model(
+            HYPERSWAP_URLS, work / "hyperswap_256.onnx", hyper_pkg,
+            size=256, min_bytes=250_000_000, out_root=out, expect_non_black=True
+        )
 
     if not hyper_ok:
         log("Dự phòng sang inswapper_128 (FP32)...")
