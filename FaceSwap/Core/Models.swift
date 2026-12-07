@@ -153,14 +153,15 @@ final class HyperSwapper {
 
     /// v16.4 Factory: prefers ReSwapper 256 (InSwapper-lineage 256x256 + emap) for superior identity & expression lock,
     /// seamlessly falling back to HyperSwap 1A 256 if ReSwapper is absent.
+    /// [v21.5] Prefer HyperSwap 1B 256 (FaceFusion 3.3.0) for straighter eyes & cleaner lips; fallback to ReSwapper 256.
     static func makeBestAvailable() -> HyperSwapper? {
-        if let rURL = FaceModels.reSwapper, let eURL = FaceModels.emap,
-           let rs = try? HyperSwapper(url: rURL, emapURL: eURL) {
-            return rs
-        }
         if let hURL = FaceModels.hyperSwapper,
            let hs = try? HyperSwapper(url: hURL, emapURL: nil) {
             return hs
+        }
+        if let rURL = FaceModels.reSwapper, let eURL = FaceModels.emap,
+           let rs = try? HyperSwapper(url: rURL, emapURL: eURL) {
+            return rs
         }
         return nil
     }
