@@ -500,97 +500,29 @@ enum ImageOps {
         // ZERO jagged pixels, ZERO dark blotches on the tongue, and silky transitions at every angle!
         var rawMask = [Float](repeating: 0.0, count: plane)
 
+        // v19.7 Zero-Nose/Philtrum Bleed:
+        // Strictly restrict mouth-interior restoration to BiSeNet class-11 open-mouth pixels
+        // strictly below y >= 0.69 (NEVER touches nose tip, nostrils, or philtrum at y=0.58..0.68!).
+        let yStart = Int(Float(size) * 0.69)
+        let yEnd = min(size, Int(Float(size) * 0.90))
+        let xStart = Int(Float(size) * 0.28)
+        let xEnd = min(size, Int(Float(size) * 0.72))
+
         if let m = innerMouthMask, m.count == plane {
-            for i in 0..<plane {
-                let w = min(max(m[i], 0.0), 1.0)
-                if w <= 0.01 { continue }
-                let r = orig[i], g = orig[plane + i], b = orig[2 * plane + i]
-                let luma = 0.299 * r + 0.587 * g + 0.114 * b
-                let maxC = max(r, max(g, b)), minC = min(r, min(g, b))
-                let sat = maxC > 1e-4 ? (maxC - minC) / maxC : 0
-                let teethW: Float = (luma > 0.36 && sat < 0.30) ? min(1.0, (luma - 0.36) / 0.22) : 0.0
-                let tongueW: Float = (r > g * 1.12 && r > b * 1.10 && luma > 0.14) ? 0.90 : 0.0
-                let softW: Float = luma > 0.12 ? 0.42 : 0.0
-                rawMask[i] = max(rawMask[i], max(teethW, max(tongueW, softW)) * w)
-            }
-        }
-
-        // v10.2: 5-Lobe Omnidirectional Tongue & Lip-Licking Engine (Nose-to-Chin, Cheek-to-Cheek)
-        // Grounded in YCbCr Cr/Cb + HSV Hue Tongue Gamut (PMC3659485 / PMC4258337) + Morphological Closing!
-        // Covers: (1) Upper-lip/philtrum lick, (2) Left corner/cheek lick, (3) Right corner/cheek lick,
-        //         (4) Deep chin protruding tongue, (5) Inner mouth & teeth cavity.
-        let invS = 1.0 / Float(size)
-        let yStart = Int(Float(size) * 0.58)
-        let yEnd = min(size, Int(Float(size) * 0.97))
-        let xStart = Int(Float(size) * 0.17)
-        let xEnd = min(size, Int(Float(size) * 0.83))
-
-        for y in yStart..<yEnd {
-            let yn = Float(y) * invS
-            let dyUp   = (yn - 0.675) / 0.088  // Lobe 1: Upper-lip & philtrum licking (y: 0.587..0.763)
-            let dySide = (yn - 0.755) / 0.115  // Lobes 2 & 3: Left/Right corner & cheek licking (y: 0.640..0.870)
-            let dyDown = (yn - 0.825) / 0.145  // Lobe 4: Lower lip & deep chin protruding tongue (y: 0.680..0.970)
-            let dyTeeth = (yn - 0.745) / 0.108 // Lobe 5: Inner mouth & teeth cavity
-            let row = y * size
-            for x in xStart..<xEnd {
-                let xn = Float(x) * invS
-                let dxUp    = (xn - 0.50) / 0.245
-                let dxLeft  = (xn - 0.32) / 0.155
-                let dxRight = (xn - 0.68) / 0.155
-                let dxDown  = (xn - 0.50) / 0.265
-                let dxTeeth = (xn - 0.50) / 0.215
-
-                let r2Up    = dxUp * dxUp + dyUp * dyUp
-                let r2Left  = dxLeft * dxLeft + dySide * dySide
-                let r2Right = dxRight * dxRight + dySide * dySide
-                let r2Down  = dxDown * dxDown + dyDown * dyDown
-                let r2Teeth = dxTeeth * dxTeeth + dyTeeth * dyTeeth
-
-                let minTongueR2 = min(min(r2Up, r2Down), min(r2Left, r2Right))
-                if minTongueR2 >= 1.0 && r2Teeth >= 1.0 { continue }
-
-                let i = row + x
-                let r = orig[i], g = orig[plane + i], b = orig[2 * plane + i]
-                let gr = gen[i], gg = gen[plane + i], gb = gen[2 * plane + i]
-                let luma = 0.299 * r + 0.587 * g + 0.114 * b
-                let maxC = max(r, max(g, b)), minC = min(r, min(g, b))
-                let chroma = maxC - minC
-                let sat = maxC > 1e-4 ? chroma / maxC : 0
-
-                if minTongueR2 < 1.0 {
-                    // YCbCr Cr/Cb + Hue tongue gamut (separates pink/coral/coated tongue from normal cheek/chin skin)
-                    let cr =  0.500000 * r - 0.418688 * g - 0.081312 * b
-                    let cb = -0.168736 * r - 0.331264 * g + 0.500000 * b
-                    let crScore = min(1.0, max(0.0, (cr - 0.055) / 0.095))
-                    let cbOk: Float = (cb > -0.14 && cb < 0.07) ? 1.0 : 0.35
-                    let redDomG = min(1.0, max(0.0, ((r / max(g, 0.02)) - 1.08) / 0.22))
-                    let redDomB = min(1.0, max(0.0, ((r / max(b, 0.02)) - 1.06) / 0.22))
-                    let lumaOk = min(1.0, max(0.0, (luma - 0.12) / 0.14)) * min(1.0, max(0.0, (0.93 - luma) / 0.14))
-
-                    // Wet saliva specular gloss on tongue surface (even when coating/glare makes pixel pale pink/white)
-                    let wetTongue: Float = (luma > 0.58 && cr > 0.032 && sat < 0.42) ? 0.45 : 0.0
-                    let gamutW = min(1.0, max(crScore * cbOk * 0.6 + redDomG * redDomB * 0.6, wetTongue)) * lumaOk
-
-                    let diffRG = abs(r - gr) + abs(g - gg) + abs(b - gb)
-                    let diffDown = min(1.0, max(0.0, (diffRG - 0.050) / 0.16))
-                    let diffOuter = min(1.0, max(0.0, (diffRG - 0.070) / 0.16))
-
-                    if r2Down < 1.0 {
-                        let s = gamutW * (0.45 + 0.55 * diffDown) * pow(1.0 - r2Down, 1.05)
-                        if s > rawMask[i] { rawMask[i] = s }
-                    }
-                    let outerR2 = min(r2Up, min(r2Left, r2Right))
-                    if outerR2 < 1.0 {
-                        // Outer lobes (upper lip, left/right corner lick): gate with diffOuter + wetTongue so resting skin is NEVER touched!
-                        let s = gamutW * min(1.0, diffOuter + wetTongue * 0.55) * pow(1.0 - outerR2, 1.10)
-                        if s > rawMask[i] { rawMask[i] = s }
-                    }
-                }
-
-                // Continuous bright teeth score inside inner mouth cavity
-                if r2Teeth < 1.0 {
-                    let teethW = min(1.0, max(0.0, (luma - 0.40) / 0.22)) * min(1.0, max(0.0, (0.30 - sat) / 0.14)) * pow(1.0 - r2Teeth, 1.3)
-                    if teethW > rawMask[i] { rawMask[i] = teethW }
+            for y in yStart..<yEnd {
+                let row = y * size
+                for x in xStart..<xEnd {
+                    let i = row + x
+                    let w = min(max(m[i], 0.0), 1.0)
+                    if w <= 0.08 { continue }
+                    let r = orig[i], g = orig[plane + i], b = orig[2 * plane + i]
+                    let luma = 0.299 * r + 0.587 * g + 0.114 * b
+                    let maxC = max(r, max(g, b)), minC = min(r, min(g, b))
+                    let sat = maxC > 1e-4 ? (maxC - minC) / maxC : 0
+                    let teethW: Float = (luma > 0.38 && sat < 0.28) ? min(1.0, (luma - 0.38) / 0.22) : 0.0
+                    let tongueW: Float = (r > g * 1.16 && r > b * 1.14 && luma > 0.14 && luma < 0.75) ? 0.85 : 0.0
+                    let softW: Float = (luma > 0.10 && luma < 0.32) ? 0.35 : 0.0
+                    rawMask[i] = max(rawMask[i], max(teethW, max(tongueW, softW)) * w)
                 }
             }
         }
