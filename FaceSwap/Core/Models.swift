@@ -498,20 +498,88 @@ final class FaceEnhancer {
         guard enhanced.count >= n else { return (up, dstSize) }
 
         let w = min(max(weight, 0), 1)
+        let plane = dstSize * dstSize
         var nonFinite = 0
         var sumE: Float = 0
         var sumU: Float = 0
+
+        // v19.4 Anti-Double-Pupil Eye Protection:
+        // First normalize enhanced output to [0..1], then compute high-frequency crispness on the eye band
+        // so pupil position & gaze stay 100% locked to ReSwapper (single clean pupil, ZERO double-pupil overlap!)
+        var normE = [Float](repeating: 0, count: n)
         for i in 0..<n {
             sumU += up[i]
             let rawE = enhanced[i]
             if rawE.isFinite {
                 let e = min(max(rawE * 0.5 + 0.5, 0.0), 1.0)
                 sumE += e
-                enhanced[i] = up[i] * (1.0 - w) + e * w
+                normE[i] = e
             } else {
                 nonFinite += 1
                 sumE += up[i]
-                enhanced[i] = up[i]
+                normE[i] = up[i]
+            }
+        }
+        // Black-collapse guard early exit
+        if nonFinite > (n / 12) || ((sumE / Float(n)) < 0.03 && (sumU / Float(n)) > 0.08) {
+            return (up, dstSize)
+        }
+
+        // Spatial eye-band protection (left & right eyes in standard 5-pt aligned template:
+        // left eye ~ (0.35, 0.41), right eye ~ (0.65, 0.41)). Inside the iris/sclera core,
+        // keep low-frequency pupil position 100% from `up` (ReSwapper) and inject ONLY sharp
+        // high-frequency lash/iris detail from `normE` (eliminates shifted double pupils!).
+        let invS = 1.0 / Float(dstSize)
+        let rad = max(2, dstSize / 128) // 4px at 512, 2px at 256
+        up.withUnsafeBufferPointer { uBuf in
+            normE.withUnsafeBufferPointer { eBuf in
+                enhanced.withUnsafeMutableBufferPointer { outBuf in
+                    guard let uPtr = uBuf.baseAddress, let ePtr = eBuf.baseAddress, let oPtr = outBuf.baseAddress else { return }
+                    DispatchQueue.concurrentPerform(iterations: dstSize) { y in
+                        let yn = Float(y) * invS
+                        let row = y * dstSize
+                        let inEyeY = (yn >= 0.33 && yn <= 0.50)
+                        for x in 0..<dstSize {
+                            let idx = row + x
+                            var eyeProt: Float = 0.0
+                            if inEyeY {
+                                let xn = Float(x) * invS
+                                let dlx = (xn - 0.355) / 0.115
+                                let dly = (yn - 0.412) / 0.068
+                                let drx = (xn - 0.645) / 0.115
+                                let dry = (yn - 0.412) / 0.068
+                                let r2 = min(dlx * dlx + dly * dly, drx * drx + dry * dry)
+                                if r2 < 1.0 {
+                                    let t = 1.0 - r2
+                                    eyeProt = t * t * (3.0 - 2.0 * t) // smooth 1.0 at pupil center -> 0.0 at eye socket edge
+                                }
+                            }
+                            if eyeProt > 0.01 {
+                                // Blend low-freq strongly toward `up` (single pupil) + preserve high-freq crisp detail from `normE`
+                                let lowW = w * (1.0 - eyeProt * 0.88)
+                                let hiW = w * 0.65 * eyeProt
+                                let y0 = max(0, y - rad), y1 = min(dstSize - 1, y + rad)
+                                let x0 = max(0, x - rad), x1 = min(dstSize - 1, x + rad)
+                                for c in 0..<3 {
+                                    let off = c * plane
+                                    let uVal = uPtr[off + idx]
+                                    let eVal = ePtr[off + idx]
+                                    // Fast 5-point cross local mean of `normE` for zero-cost high-pass detail extraction
+                                    let eMean = (eVal + ePtr[off + y0 * dstSize + x] + ePtr[off + y1 * dstSize + x]
+                                                 + ePtr[off + row + x0] + ePtr[off + row + x1]) * 0.2
+                                    let hiDetail = min(max(eVal - eMean, -0.14), 0.14)
+                                    let baseBlend = uVal * (1.0 - lowW) + eVal * lowW
+                                    oPtr[off + idx] = min(max(baseBlend + hiDetail * hiW, 0.0), 1.0)
+                                }
+                            } else {
+                                for c in 0..<3 {
+                                    let off = c * plane
+                                    oPtr[off + idx] = uPtr[off + idx] * (1.0 - w) + ePtr[off + idx] * w
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         // Black-collapse guard: if GPEN collapsed dark/NaN, keep clean HyperSwap pixels

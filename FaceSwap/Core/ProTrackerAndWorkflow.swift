@@ -505,8 +505,9 @@ enum TwoPassBidirectionalSmoother {
                         let span = Double(rightIdx - leftIdx)
                         for k in gapStart...gapEnd {
                             let u = Double(k - leftIdx) / span
-                            // Smoothstep ease for natural head acceleration/deceleration
-                            let s = CGFloat(u * u * (3.0 - 2.0 * u))
+                            // v19.4 Anti-Stutter: Use strictly linear interpolation for short gaps (<= 4 frames)
+                            // because smoothstep has zero endpoint velocity and creates 15Hz stop-go jitter on head turns!
+                            let s = (gapLen <= 4) ? CGFloat(u) : CGFloat(u * u * (3.0 - 2.0 * u))
                             let invS = 1.0 - s
                             let interpPts = zip(L.smoothPoints, R.smoothPoints).map { a, b in
                                 CGPoint(x: a.x * invS + b.x * s, y: a.y * invS + b.y * s)
@@ -620,50 +621,83 @@ enum TwoPassBidirectionalSmoother {
                 despiked[i] = cur
             }
 
-            // Step 2b (v12.3): Zero-Phase Symmetric 7-Frame Bilateral Bidirectional Smoothing
-            // Strong static anti-jitter on accessory-occluded faces while keeping zero lag on fast head turns!
-            let kernel: [CGFloat] = [0.06, 0.12, 0.20, 0.24, 0.20, 0.12, 0.06]
+            // Step 2b (v19.4): Velocity-Adaptive Zero-Lag Savitzky-Golay + Anti-Jitter Gaussian Smoother
+            // - Slow/still head -> tight Gaussian kills ±1.5px SCRFD landmark micro-jitter completely
+            // - Fast head rotation -> 2nd-order Savitzky-Golay [-3, 12, 17, 12, -3]/35 tracks velocity & curve with ZERO rubber-band lag!
+            let gaussK: [CGFloat] = [0.10, 0.22, 0.36, 0.22, 0.10]
+            let sgK: [CGFloat]    = [-3.0/35.0, 12.0/35.0, 17.0/35.0, 12.0/35.0, -3.0/35.0]
             var smoothed = despiked
             for i in 0..<n {
                 guard var cur = despiked[i], cur.smoothPoints.count == 5 else { continue }
                 let sid = cur.sceneId
                 let faceScale = max(24.0, max(cur.face.box.width, cur.face.box.height))
-                var sumPts = [CGPoint](repeating: .zero, count: 5)
-                var wPts = [CGFloat](repeating: 0, count: 5)
+
+                // Check if full 5-frame contiguous window exists in the same scene for exact Savitzky-Golay
+                var window: [PreScannedTargetMatch?] = [nil, nil, cur, nil, nil]
+                var hasFull5 = true
+                for (kIdx, offset) in (-2...2).enumerated() {
+                    if offset == 0 { continue }
+                    let j = i + offset
+                    if j >= 0, j < n, let nb = despiked[j], nb.sceneId == sid, nb.smoothPoints.count == 5 {
+                        let dist = hypot(nb.face.center.x - cur.face.center.x, nb.face.center.y - cur.face.center.y)
+                        if dist <= faceScale * CGFloat(abs(offset)) * 0.55 {
+                            window[kIdx] = nb
+                        } else {
+                            hasFull5 = false
+                        }
+                    } else {
+                        hasFull5 = false
+                    }
+                }
+
+                // Estimate normalized head speed from symmetric central difference (i-1 -> i+1)
+                var relSpeed: CGFloat = 0
+                if let pPrev = window[1], let pNext = window[3] {
+                    let span = hypot(pNext.face.center.x - pPrev.face.center.x, pNext.face.center.y - pPrev.face.center.y) * 0.5
+                    relSpeed = span / faceScale
+                }
+                // Blend smoothly from pure anti-jitter Gaussian (still) to zero-lag Savitzky-Golay (turning/moving)
+                let sgBlend: CGFloat = hasFull5 ? min(1.0, max(0.0, (relSpeed - 0.008) / 0.022)) : 0.0
+
+                var avgPts = [CGPoint](repeating: .zero, count: 5)
                 var sumYaw: Double = 0
                 var sumPitch: Double = 0
                 var wTotal: CGFloat = 0
 
-                for (kIdx, offset) in (-3...3).enumerated() {
-                    let j = i + offset
-                    guard j >= 0, j < n, let nb = despiked[j], nb.sceneId == sid, nb.smoothPoints.count == 5 else { continue }
-                    let dist = hypot(nb.face.center.x - cur.face.center.x, nb.face.center.y - cur.face.center.y)
-                    let maxJump = faceScale * CGFloat(max(1, abs(offset))) * 0.60
-                    if offset != 0 && dist > maxJump { continue }
-                    let baseW = kernel[kIdx]
-                    for p in 0..<5 {
-                        let pDiff = hypot(nb.smoothPoints[p].x - cur.smoothPoints[p].x, nb.smoothPoints[p].y - cur.smoothPoints[p].y)
-                        // Bilateral range attenuation: preserves real fast turns, suppresses micro-jitter
-                        let sigma = max(3.5, faceScale * 0.035 * CGFloat(max(1, abs(offset))))
+                for p in 0..<5 {
+                    var gx: CGFloat = 0, gy: CGFloat = 0, gw: CGFloat = 0
+                    var sx: CGFloat = 0, sy: CGFloat = 0
+                    for (kIdx, offset) in (-2...2).enumerated() {
+                        guard let nb = window[kIdx] else { continue }
+                        let pt = nb.smoothPoints[p]
+                        let pDiff = hypot(pt.x - cur.smoothPoints[p].x, pt.y - cur.smoothPoints[p].y)
+                        let sigma = max(2.2, faceScale * 0.022 * CGFloat(max(1, abs(offset))))
                         let rangeW = exp(-0.5 * (pDiff * pDiff) / (sigma * sigma))
-                        let w = baseW * max(0.25, rangeW)
-                        sumPts[p].x += nb.smoothPoints[p].x * w
-                        sumPts[p].y += nb.smoothPoints[p].y * w
-                        wPts[p] += w
+                        let w = gaussK[kIdx] * rangeW
+                        gx += pt.x * w; gy += pt.y * w; gw += w
+                        if hasFull5 {
+                            sx += pt.x * sgK[kIdx]
+                            sy += pt.y * sgK[kIdx]
+                        }
                     }
-                    sumYaw += nb.face.yawDeg * Double(baseW)
-                    sumPitch += nb.face.pitchDeg * Double(baseW)
-                    wTotal += baseW
+                    let gPt = gw > 1e-5 ? CGPoint(x: gx / gw, y: gy / gw) : cur.smoothPoints[p]
+                    if hasFull5 && sgBlend > 0.001 {
+                        avgPts[p] = CGPoint(x: gPt.x * (1.0 - sgBlend) + sx * sgBlend,
+                                            y: gPt.y * (1.0 - sgBlend) + sy * sgBlend)
+                    } else {
+                        avgPts[p] = gPt
+                    }
+                }
+                for (kIdx, _) in (-2...2).enumerated() {
+                    guard let nb = window[kIdx] else { continue }
+                    let bw = gaussK[kIdx]
+                    sumYaw += nb.face.yawDeg * Double(bw)
+                    sumPitch += nb.face.pitchDeg * Double(bw)
+                    wTotal += bw
                 }
 
                 if wTotal > 0.01 {
                     let invW = 1.0 / wTotal
-                    var avgPts: [CGPoint] = []
-                    avgPts.reserveCapacity(5)
-                    for p in 0..<5 {
-                        let pw = wPts[p] > 1e-5 ? (1.0 / wPts[p]) : invW
-                        avgPts.append(CGPoint(x: sumPts[p].x * pw, y: sumPts[p].y * pw))
-                    }
                     cur.smoothPoints = avgPts
                     let smYaw = sumYaw * Double(invW)
                     let smPitch = sumPitch * Double(invW)

@@ -1657,7 +1657,7 @@ final class VideoPipeline {
 
             // v16.1 Velocity-Adaptive Pass 1 Stride: skip odd frames ONLY when head is calm (move < 5.5%);
             // automatically switches to 100% full-frame scanning during fast head shakes/actions!
-            if idx > 1 && (idx & 1) == 1 && lastMoveRatio < 0.055 && !rawFrames.isEmpty && !rawFrames[rawFrames.count - 1].isEmpty {
+            if idx > 1 && (idx & 1) == 1 && lastMoveRatio < 0.018 && !rawFrames.isEmpty && !rawFrames[rawFrames.count - 1].isEmpty {
                 rawFrames.append([])
                 idx += 1
                 continue
