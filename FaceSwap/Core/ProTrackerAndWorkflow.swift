@@ -657,9 +657,9 @@ enum TwoPassBidirectionalSmoother {
                 despiked[i] = cur
             }
 
-            // Step 2b (v19.4): Velocity-Adaptive Zero-Lag Savitzky-Golay + Anti-Jitter Gaussian Smoother
-            // - Slow/still head -> tight Gaussian kills ±1.5px SCRFD landmark micro-jitter completely
-            // - Fast head rotation -> 2nd-order Savitzky-Golay [-3, 12, 17, 12, -3]/35 tracks velocity & curve with ZERO rubber-band lag!
+            // Step 2b (v20.7): Velocity-Adaptive One-Euro 7-Frame Anti-Jitter + Zero-Lag Savitzky-Golay
+            // - Static/slow head (velocity < 0.008 * faceScale): 7-frame zero-phase Gaussian crushes ±1px SCRFD nose/lip/eye jitter
+            // - Medium/fast head rotation: 2nd-order Savitzky-Golay [-3, 12, 17, 12, -3]/35 tracks curve with ZERO rubber-band lag!
             let gaussK: [CGFloat] = [0.10, 0.22, 0.36, 0.22, 0.10]
             let sgK: [CGFloat]    = [-3.0/35.0, 12.0/35.0, 17.0/35.0, 12.0/35.0, -3.0/35.0]
             var smoothed = despiked
@@ -769,6 +769,46 @@ enum TwoPassBidirectionalSmoother {
 
                 smoothed[i] = cur
             }
+
+            // Step 2c (v20.7): One-Euro Velocity-Adaptive 7-Frame Nose/Mouth/Eye Lock
+            // When nose & mouth are near-stationary across +-3 frames, widen smoothing to 7 frames
+            // to eliminate residual 0.3-1.0px SCRFD sub-pixel wobble without adding any lag during motion.
+            let gauss7K: [CGFloat] = [0.06, 0.12, 0.20, 0.24, 0.20, 0.12, 0.06]
+            var finalSmoothed = smoothed
+            for i in 0..<n {
+                guard var cur = smoothed[i], cur.smoothPoints.count == 5 else { continue }
+                let sid = cur.sceneId
+                let faceScale = max(24.0, max(cur.face.box.width, cur.face.box.height))
+                var pts = cur.smoothPoints
+                for p in 0..<5 {
+                    var maxStep: CGFloat = 0
+                    var sumX: CGFloat = 0, sumY: CGFloat = 0, wSum: CGFloat = 0
+                    for (kIdx, off) in (-3...3).enumerated() {
+                        let j = min(n - 1, max(0, i + off))
+                        guard let nb = smoothed[j], nb.sceneId == sid, nb.smoothPoints.count == 5 else { continue }
+                        let d = hypot(nb.smoothPoints[p].x - cur.smoothPoints[p].x, nb.smoothPoints[p].y - cur.smoothPoints[p].y)
+                        if abs(off) <= 1 && d > maxStep { maxStep = d }
+                        if d <= faceScale * 0.05 {
+                            let w = gauss7K[kIdx]
+                            sumX += nb.smoothPoints[p].x * w
+                            sumY += nb.smoothPoints[p].y * w
+                            wSum += w
+                        }
+                    }
+                    // One-Euro cutoff ramp: 100% 7-frame lock when motion < 0.45% faceScale, 0% when > 1.2%
+                    let velNorm = maxStep / faceScale
+                    let lockW = min(1.0, max(0.0, (0.012 - velNorm) / 0.0075))
+                    if lockW > 0.01 && wSum > 0.5 {
+                        let sx = sumX / wSum
+                        let sy = sumY / wSum
+                        pts[p] = CGPoint(x: pts[p].x * (1.0 - lockW) + sx * lockW,
+                                         y: pts[p].y * (1.0 - lockW) + sy * lockW)
+                    }
+                }
+                cur.smoothPoints = pts
+                finalSmoothed[i] = cur
+            }
+            smoothed = finalSmoothed
 
             for i in 0..<n {
                 if let m = smoothed[i] {

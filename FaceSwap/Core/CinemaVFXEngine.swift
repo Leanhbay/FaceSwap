@@ -1271,6 +1271,18 @@ extension CinemaVFXEngine {
 
     // MARK: - [v20.2] Independent Left/Right Upper & Lower Eyelid Closure Shading Sync
 
+    private static let eyelidStateLock = NSLock()
+    private static var prevEyelidClosure: [Int: Float] = [:]
+
+    private static func smoothEyelidClosureState(eyeIndex: Int, raw: Float) -> Float {
+        eyelidStateLock.lock()
+        defer { eyelidStateLock.unlock() }
+        let prev = prevEyelidClosure[eyeIndex] ?? raw
+        let smoothed = (abs(raw - prev) > 0.45) ? raw : (raw * 0.72 + prev * 0.28)
+        prevEyelidClosure[eyeIndex] = smoothed
+        return smoothed
+    }
+
     /// [v20.5] Dual-Model Geometric EAR + Skin-Tone-Adapted Independent Eyelid Closure (~0.20ms/frame).
     /// Driven by BOTH `face_mesh_478` (16-pt 3D eyelid contour) AND Apple Vision 76-pt (`leftEyePoints`/`rightEyePoints`):
     /// - Geometric Eye Aspect Ratio (EAR) measures actual upper-to-lower eyelid distance per eye
@@ -1371,7 +1383,7 @@ extension CinemaVFXEngine {
                     guard let op = oBuf.baseAddress, let mp = mBuf.baseAddress, let gp = gBuf.baseAddress else { return }
                     let step = max(1, size / 256)
 
-                    for eye in eyes {
+                    for (eyeIdx, eye) in eyes.enumerated() {
                         // 1. Sample periorbital skin ring around this eye
                         let ringX0 = max(2, Int((eye.cx - eye.rx * 1.38) * Float(size)))
                         let ringX1 = min(size - 3, Int((eye.cx + eye.rx * 1.38) * Float(size)))
@@ -1429,7 +1441,9 @@ extension CinemaVFXEngine {
                         let rawClose: Float = eye.earClosure != nil
                             ? min(1.0, eye.earClosure! * 0.85 + pixelClose * 0.15)
                             : pixelClose
-                        let closureW = rawClose * rawClose * (3.0 - 2.0 * rawClose)
+                        var closureW = rawClose * rawClose * (3.0 - 2.0 * rawClose)
+                        // [v20.7] Temporal closure smoothing prevents 1-frame eyelid threshold flicker
+                        closureW = Self.smoothEyelidClosureState(eyeIndex: eyeIdx, raw: closureW)
                         if closureW <= 0.05 { continue }
 
                         // 3. Periorbital skin-tone adaptation gain
