@@ -1228,16 +1228,20 @@ final class SwapViewModel: ObservableObject {
             headPitchDeg: s.editorHeadPitch
         )
 
-        // v19.9 One-Time Clean Migration: auto-disables legacy toggles that caused cross-eyed wink distortion,
-        // waxy 40% blur, and false white eye-glare reflections on saved UserDefaults profiles.
-        let migKey = "faceswap.tuning.migrated_v19_9"
+        // v20.1 Fixed One-Time Clean Migration: actually persists cleaned defaults to UserDefaults
+        // (v19.9 ran inside `isRestoringSettings = true` so `didSet` skipped saving and reloaded LivePortrait 100% on next launch!)
+        let migKey = "faceswap.tuning.migrated_v20_1"
+        var didMigrate = false
         if !UserDefaults.standard.bool(forKey: migKey) {
             o.expressionRestorer = false
             o.useCodeFormer = false
             o.glassesReflection = false
+            o.restoreEyes = false
+            o.gazeAlignment = false
             o.textureTransfer = 0.0
-            if o.skinSmoothing > 0.15 { o.skinSmoothing = 0.10 }
+            if o.skinSmoothing > 0.12 { o.skinSmoothing = 0.08 }
             UserDefaults.standard.set(true, forKey: migKey)
+            didMigrate = true
         }
 
         options = o
@@ -1246,6 +1250,10 @@ final class SwapViewModel: ObservableObject {
         }
         autoAITuning = s.autoAITuning
         backgroundEnabled = s.backgroundEnabled
+        if didMigrate {
+            isRestoringSettings = false
+            saveTuningSettingsIfReady()
+        }
     }
 
 }
