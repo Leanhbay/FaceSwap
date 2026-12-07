@@ -650,17 +650,20 @@ enum ImageOps {
 
         if let m = innerMouthMask, m.count == plane {
             let lipW = max(8.0, lipMaxX - lipMinX)
-            let cornerTrim = useLipPoly ? (lipW * 0.10) : 0.0
+            let lipH = max(0.0, lipMaxY - lipMinY)
+            // [v22.2] Zero-Double-Lip Guard:
+            // When mouth is closed or barely parted (lipH < 4.5% of face), NEVER copy pink/red pixels
+            // (which matched original pink lips and overlaid them on top of swapped lips!).
+            let mouthWideOpen = useLipPoly && (lipH > Float(size) * 0.052)
+            let cornerTrim = useLipPoly ? (lipW * 0.15) : 0.0
             let safeMinX = lipMinX + cornerTrim
             let safeMaxX = lipMaxX - cornerTrim
-            let margin = max(1.2, Float(size) / 170.0)
+            let margin = max(2.0, Float(size) / 115.0)
             for y in yStart..<yEnd {
                 let row = y * size
                 for x in xStart..<xEnd {
                     let i = row + x
                     var w = min(max(m[i], 0.0), 1.0)
-                    // [v21.9] Strict inward-only lip-polygon gate + mouth-corner exclusion:
-                    // NEVER bleeds dark original mouth corners or lip borders onto swapped lips!
                     if useLipPoly {
                         let px = Float(x) + 0.5, py = Float(y) + 0.5
                         if px < safeMinX || px > safeMaxX || !pointInLipPoly(px, py) {
@@ -668,17 +671,20 @@ enum ImageOps {
                         } else {
                             let deepInside = pointInLipPoly(px - margin, py) && pointInLipPoly(px + margin, py)
                                           && pointInLipPoly(px, py - margin) && pointInLipPoly(px, py + margin)
-                            if !deepInside { w *= 0.28 }
+                            if !deepInside { w = 0.0 }
                         }
+                    } else {
+                        // Without exact inner-lip polygon, never risk copying lip borders
+                        w = 0.0
                     }
-                    if w <= 0.12 { continue }
+                    if w <= 0.15 { continue }
                     let r = orig[i], g = orig[plane + i], b = orig[2 * plane + i]
                     let luma = 0.299 * r + 0.587 * g + 0.114 * b
                     let maxC = max(r, max(g, b)), minC = min(r, min(g, b))
                     let sat = maxC > 1e-4 ? (maxC - minC) / maxC : 0
-                    // Restore ONLY real bright teeth or clearly visible tongue — NEVER dark mouth-corner shadows (softW removed!)
-                    let teethW: Float = (luma > 0.38 && sat < 0.26) ? min(1.0, (luma - 0.38) / 0.22) : 0.0
-                    let tongueW: Float = (r > g * 1.18 && r > b * 1.16 && luma > 0.18 && luma < 0.72) ? 0.85 : 0.0
+                    // Restore strictly neutral white teeth; only restore tongue when mouth is genuinely wide open!
+                    let teethW: Float = (luma > 0.44 && sat < 0.20) ? min(1.0, (luma - 0.44) / 0.20) : 0.0
+                    let tongueW: Float = (mouthWideOpen && r > g * 1.24 && r > b * 1.22 && luma > 0.20 && luma < 0.62) ? 0.75 : 0.0
                     rawMask[i] = max(rawMask[i], max(teethW, tongueW) * w)
                 }
             }

@@ -540,10 +540,13 @@ final class ExpressionRestorer {
                 let xn = Float(x) * invS
                 if xn < 0.13 || xn > 0.87 || yn < 0.12 || yn > 0.92 { continue }
 
-                // Strict Anti-Double-Eyebrow Exclusion over left/right eyebrow hair arcs
+                // [v22.2] Strict Anti-Double-Eyebrow, Anti-Double-Lip & Anti-Double-Nostril Exclusion:
+                // Never emboss original video's eyebrows, nostrils, or lip contour over swapped face!
                 let inBrowL = hypot((xn - 0.33) / 0.135, (yn - 0.30) / 0.055) < 1.0
                 let inBrowR = hypot((xn - 0.67) / 0.135, (yn - 0.30) / 0.055) < 1.0
-                if inBrowL || inBrowR { continue }
+                let inLipBox = (yn >= 0.65 && yn <= 0.85 && xn >= 0.28 && xn <= 0.72)
+                let inNostrilBox = (yn >= 0.54 && yn <= 0.66 && xn >= 0.38 && xn <= 0.62)
+                if inBrowL || inBrowR || inLipBox || inNostrilBox { continue }
 
                 // Continuous full-face anatomical envelope (zero dead zones for compound/asymmetric expressions!)
                 let dFace = hypot((xn - 0.50) / 0.37, (yn - 0.52) / 0.40)

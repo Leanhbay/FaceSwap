@@ -81,7 +81,7 @@ struct SwapOptions {
     var physicsRelighting: Bool = true   // [06] 2.5D cast-shadow & Cook-Torrance specular transfer
     var glassesReflection: Bool = true   // [07] Preserve specular reflections on eyeglass lenses
     var lipSaturationBoost: Float = 0.0  // [08] Per-part lip color saturation (-0.5..+0.5)
-    var makeupTransfer: Float = 0.08     // v16.5 Pure Identity: minimal lip chroma transfer (prevents lip shape bleed)
+    var makeupTransfer: Float = 0.0      // [v22.2] Zero-Double-Lip: never bleed original lip color/shape over swapped lips!
     var gazeAlignment: Bool = false      // v16.5 Pure Identity: OFF by default (prevents target eye/nose-bridge overwrite)
     var differencingMask: Bool = false   // [11] VisoMaster differencing mask for fine accessories
     var autoRotation: Bool = true        // [12] Auto-rotate 90/180/270 deg for lying/tilted faces
