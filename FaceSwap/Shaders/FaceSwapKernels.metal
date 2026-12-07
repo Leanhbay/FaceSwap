@@ -361,19 +361,29 @@ kernel void opticalFlowTemporalKernel(
 
     float xn = (float(gid.x) + 0.5f) / float(p.size);
     float yn = (float(gid.y) + 0.5f) / float(p.size);
-    bool inEyeZone = (yn >= 0.31f && yn <= 0.49f && xn >= 0.20f && xn <= 0.80f);
-    bool inPhiltrumLipZone = (yn >= 0.59f && yn <= 0.79f && xn >= 0.32f && xn <= 0.68f);
+    // [v21.4] Separate inner eyeball (zero-ghost pupil) from upper-eyelid/lash rim (kills fake-lash flicker!)
+    float dEyeballL = length(float2((xn - 0.362f) / 0.072f, (yn - 0.404f) / 0.036f));
+    float dEyeballR = length(float2((xn - 0.637f) / 0.072f, (yn - 0.402f) / 0.036f));
+    bool inInnerEyeball = (min(dEyeballL, dEyeballR) < 1.0f);
+    bool inEyelidRim = (!inInnerEyeball && yn >= 0.30f && yn <= 0.49f && xn >= 0.19f && xn <= 0.81f);
+    bool inPhiltrumLipZone = (yn >= 0.59f && yn <= 0.80f && xn >= 0.30f && xn <= 0.70f);
 
     float baseInvA = 1.0f - clamp(p.baseAlpha, 0.50f, 0.88f);
     float ganFlicker = clamp((genMove - flowErr * 1.40f) / 0.025f, 0.0f, 1.0f);
 
     float effInvA;
-    if (inEyeZone) {
+    if (inInnerEyeball) {
         float motionRelease = smoothstep(0.003f, 0.009f, flowErr);
         effInvA = mix(min(baseInvA * 0.35f, 0.14f), 0.0f, motionRelease);
+    } else if (inEyelidRim) {
+        // Eyelid & lash rim: smooth out 1-frame fake-lash shimmer while still releasing fast on blinks
+        float motionRelease = smoothstep(0.006f, 0.018f, flowErr);
+        float rimLock = clamp(max(baseInvA, 0.36f) + ganFlicker * 0.10f, 0.0f, 0.46f);
+        effInvA = mix(rimLock, 0.0f, motionRelease);
     } else if (inPhiltrumLipZone) {
-        float motionRelease = smoothstep(0.008f, 0.024f, flowErr);
-        float staticLock = clamp(max(baseInvA, 0.42f) + ganFlicker * 0.12f, 0.0f, 0.54f);
+        // Stronger motion-compensated philtrum, lip & teeth-edge lock (0.50..0.62) -> zero lip jitter!
+        float motionRelease = smoothstep(0.009f, 0.026f, flowErr);
+        float staticLock = clamp(max(baseInvA, 0.50f) + ganFlicker * 0.12f, 0.0f, 0.62f);
         effInvA = mix(staticLock, 0.0f, motionRelease);
     } else {
         float motionRelease = smoothstep(0.010f, 0.032f, flowErr);
