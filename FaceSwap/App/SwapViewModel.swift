@@ -216,8 +216,11 @@ final class SwapViewModel: ObservableObject {
         }
     }
     @Published var phase: Phase = .idle
-    @Published var progress: Double = 0
+        @Published var progress: Double = 0
     @Published var progressDetail: String = ""
+    @Published var stageLabel: String = ""
+    @Published var etaCountdownText: String = ""
+    @Published var isScanningVideo: Bool = false
     @Published var thermalWarning: Bool = false
     @Published var outputURL: URL?
     @Published var targetPhoto: UIImage? = nil
@@ -326,8 +329,31 @@ final class SwapViewModel: ObservableObject {
                 let maxAllowedDuration = 300.0 // Tối đa 5 phút (300 giây)
                 // v12.3 Fast-Scan: 8-24 keyframe-snapped samples (12-40s videos scan in ~1-3s instead of 20s+)
                 let adaptiveSamples = min(24, max(8, Int(min(dur, maxAllowedDuration) / 4.0)))
-                let faces = try await FaceScanner().scan(url: url, maxFaces: 8, sampleCount: adaptiveSamples)
+                let estScanSecs = max(2, Int(Double(adaptiveSamples) * 0.22))
                 await MainActor.run {
+                    self.isScanningVideo = true
+                    self.stageLabel = "Đang quét khuôn mặt"
+                    self.etaCountdownText = "Còn ~\(estScanSecs)s"
+                    self.hint = "Đang quét \(adaptiveSamples) mốc khung hình trong video…"
+                }
+                let scanTimerTask = Task { [weak self] in
+                    var rem = estScanSecs
+                    while !Task.isCancelled && rem > 1 {
+                        try? await Task.sleep(nanoseconds: 1_000_000_000)
+                        rem -= 1
+                        await MainActor.run {
+                            if self?.isScanningVideo == true {
+                                self?.etaCountdownText = "Còn ~\(rem)s"
+                            }
+                        }
+                    }
+                }
+                let faces = try await FaceScanner().scan(url: url, maxFaces: 8, sampleCount: adaptiveSamples)
+                scanTimerTask.cancel()
+                await MainActor.run {
+                    self.isScanningVideo = false
+                    self.stageLabel = ""
+                    self.etaCountdownText = "" 
                     self.videoDuration = dur
                     self.videoMetaSummary = dur > maxAllowedDuration ? "\(meta) · Cắt tối đa 5p" : meta
                     self.options.trimStartSeconds = 0
@@ -606,8 +632,24 @@ final class SwapViewModel: ObservableObject {
             let inv = normSq > 1e-12 ? 1.0 / sqrt(normSq) : 1.0
             for i in 0..<emb.count { emb[i] *= inv }
 
+            // [v21.3] Scan full 478-point 3D facial anatomy (forehead, eyes, cheeks, nose, jaw, chin, lips) on EVERY uploaded source photo!
+            var detailedGeo = face.geometry
+            if let to256 = FaceAlign.similarity(from: face.points, to: FaceAlign.template(size: 256)) {
+                var crop256 = [Float](repeating: 0, count: 256 * 256 * 3)
+                CVPixelBufferLockBaseAddress(buffer, .readOnly)
+                if let base = CVPixelBufferGetBaseAddress(buffer) {
+                    let bpr = CVPixelBufferGetBytesPerRow(buffer)
+                    let ptr = base.bindMemory(to: UInt8.self, capacity: bpr * cg.height)
+                    ImageOps.warpToFace(base: UnsafePointer(ptr), srcWidth: cg.width, srcHeight: cg.height, srcBPR: bpr,
+                                        dstToSrc: to256.inverse(), size: 256, out: &crop256)
+                }
+                CVPixelBufferUnlockBaseAddress(buffer, .readOnly)
+                if let lm478 = DenseFaceLandmarker().detect(planarRGB: crop256, size: 256) {
+                    detailedGeo = FaceGeometryMetrics.fromMesh478(points: lm478.points, zDepths: lm478.zDepths, fallback: face.geometry)
+                }
+            }
             let thumb = FrameImage.thumbnail(from: buffer, face: face.box, size: 220) ?? image
-            results.append(ExtractedPhotoFace(thumb: thumb, embedding: emb, yawDeg: face.yawDeg, pitchDeg: face.pitchDeg, geometry: face.geometry))
+            results.append(ExtractedPhotoFace(thumb: thumb, embedding: emb, yawDeg: face.yawDeg, pitchDeg: face.pitchDeg, geometry: detailedGeo))
         }
         return results
     }
@@ -665,8 +707,23 @@ final class SwapViewModel: ObservableObject {
         }
         let emb = try recognizer.embedding(planarRGB: crop)
 
+        var detailedGeo = face.geometry
+        if let to256 = FaceAlign.similarity(from: face.points, to: FaceAlign.template(size: 256)) {
+            var crop256 = [Float](repeating: 0, count: 256 * 256 * 3)
+            CVPixelBufferLockBaseAddress(buffer, .readOnly)
+            if let base = CVPixelBufferGetBaseAddress(buffer) {
+                let bpr = CVPixelBufferGetBytesPerRow(buffer)
+                let ptr = base.bindMemory(to: UInt8.self, capacity: bpr * cg.height)
+                ImageOps.warpToFace(base: UnsafePointer(ptr), srcWidth: cg.width, srcHeight: cg.height, srcBPR: bpr,
+                                    dstToSrc: to256.inverse(), size: 256, out: &crop256)
+            }
+            CVPixelBufferUnlockBaseAddress(buffer, .readOnly)
+            if let lm478 = DenseFaceLandmarker().detect(planarRGB: crop256, size: 256) {
+                detailedGeo = FaceGeometryMetrics.fromMesh478(points: lm478.points, zDepths: lm478.zDepths, fallback: face.geometry)
+            }
+        }
         let thumb = FrameImage.thumbnail(from: buffer, face: face.box, size: 220) ?? image
-        return (emb, thumb, face.yawDeg, face.pitchDeg, face.geometry)
+        return (emb, thumb, face.yawDeg, face.pitchDeg, detailedGeo)
     }
 
     // MARK: - Vault (Saved Faces & Saved Videos)
@@ -867,12 +924,15 @@ final class SwapViewModel: ObservableObject {
                     Task { @MainActor in
                         self.progress = p.fraction
                         self.thermalWarning = p.thermalWarning
-                        if let eta = p.etaSeconds, eta > 1 {
+                        self.stageLabel = p.stageLabel.isEmpty ? "Đang xử lý" : p.stageLabel
+                        if let eta = p.etaSeconds, eta >= 1 {
                             let mins = Int(eta) / 60
                             let secs = Int(eta) % 60
-                            let etaStr = mins > 0 ? "\(mins)p \(secs)s" : "\(secs)s"
-                            self.progressDetail = "Khung \(p.currentFrame)/\(p.totalFrames) · còn ~\(etaStr)"
+                            let etaStr = mins > 0 ? String(format: "%dp %02ds", mins, secs) : "\(secs)s"
+                            self.etaCountdownText = "Còn ~\(etaStr)"
+                            self.progressDetail = "Khung \(p.currentFrame)/\(p.totalFrames)"
                         } else {
+                            self.etaCountdownText = p.fraction >= 0.96 ? "Đang xuất file…" : "Đang đo tốc độ…"
                             self.progressDetail = "Khung \(p.currentFrame)/\(p.totalFrames)"
                         }
                     }
