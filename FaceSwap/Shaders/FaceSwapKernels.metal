@@ -194,7 +194,8 @@ kernel void liveFacePostProcessKernel(
         }
         oBlur /= wTot;
         float3 hf = clamp(orig - oBlur, float3(-0.14f), float3(0.14f));
-        float texW = p.grainAmount * m * (0.25f + 0.75f * skinOnly);
+        // v19.7 Pure-Identity Lock: NEVER stamp orig high-frequency edges (pupils/eyebrows/nose mole/philtrum) onto gen!
+        float texW = 0.0f;
         gen = clamp(gen + hf * texW, 0.0f, 1.0f);
     }
 
@@ -278,7 +279,11 @@ kernel void pureSourceMicroDetailKernel(
     float fineDetail = centerL - blurFine;
     float medDetail = blurFine - blurMed;
     float fineCored = (abs(fineDetail) > 0.004f) ? fineDetail : 0.0f;
-    float delta = clamp((fineCored * 0.72f + medDetail * 0.36f) * p.strength * regionBoost * m, -0.085f, 0.085f);
+    float ynMicro = (float(gid.y) + 0.5f) / float(p.size);
+    float xnMicro = (float(gid.x) + 0.5f) / float(p.size);
+    bool inBrowMicro = (ynMicro >= 0.24f && ynMicro <= 0.34f && xnMicro >= 0.20f && xnMicro <= 0.80f);
+    float browExtra = inBrowMicro ? 1.35f : 1.0f;
+    float delta = clamp((fineCored * 0.72f + medDetail * 0.36f) * p.strength * regionBoost * browExtra * m, -0.095f, 0.095f);
 
     float3 res = clamp(c + float3(delta), float3(0.0f), float3(1.0f));
     outPlanar[idx]             = isfinite(res.r) ? res.r : c.r;
