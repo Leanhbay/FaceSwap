@@ -1562,15 +1562,16 @@ final class VideoPipeline {
                                                         activeMask[idx] = cur
                                                     }
                                                 }
-                                                // v19.6 Eyebrow Solidity Lock: prevents XSeg dips (0.40..0.55) on thick original eyebrows from 50/50 blending!
-                                                if inBrowY && cur > 0.32 && cur < 0.99 {
-                                                    let blx = (xn - 0.345) / 0.135
-                                                    let bly = (yn - 0.295) / 0.048
-                                                    let brx = (xn - 0.655) / 0.135
-                                                    let bry = (yn - 0.295) / 0.048
+                                                // [v22.3] Tight Eyebrow Solidity Lock: strictly covers brow arch (rx=0.095, cur > 0.52)
+                                                // NEVER reaches temples (xn < 0.27 or > 0.73) so temple hair strands NEVER smudge dark!
+                                                if inBrowY && cur > 0.52 && cur < 0.99 {
+                                                    let blx = (xn - 0.365) / 0.095
+                                                    let bly = (yn - 0.295) / 0.042
+                                                    let brx = (xn - 0.635) / 0.095
+                                                    let bry = (yn - 0.295) / 0.042
                                                     let br2 = min(blx * blx + bly * bly, brx * brx + bry * bry)
                                                     if br2 < 1.0 {
-                                                        let bBoost = (1.0 - br2) * 0.90
+                                                        let bBoost = (1.0 - br2) * 0.88
                                                         cur = min(1.0, cur + (1.0 - cur) * bBoost)
                                                         activeMask[idx] = cur
                                                     }
@@ -1602,15 +1603,10 @@ final class VideoPipeline {
                                             if options.colorMatch {
                                                 CinemaVFXEngine.applyBoundarySeamlessSkinBlend(orig: activeOrig, gen: &face, mask: &activeMask, size: outSize)
                                             }
-                                            if options.laplacianBlend {
-                                                ImageOps.laplacianPasteBack(frame: ptr, width: outW, height: outH, bpr: bpr,
-                                                                            faceToFrame: activeToFace.inverse(), face: face, size: outSize,
-                                                                            mask: activeMask, strength: effBlendStr)
-                                            } else {
-                                                ImageOps.pasteBack(frame: ptr, width: outW, height: outH, bpr: bpr,
-                                                                   faceToFrame: activeToFace.inverse(), face: face, size: outSize,
-                                                                   mask: activeMask, strength: effBlendStr)
-                                            }
+                                            // [v22.3] Clean Feathered Bicubic PasteBack (zero Laplacian dark hair-to-cheek halo!)
+                                            ImageOps.pasteBack(frame: ptr, width: outW, height: outH, bpr: bpr,
+                                                               faceToFrame: activeToFace.inverse(), face: face, size: outSize,
+                                                               mask: activeMask, strength: effBlendStr)
                                         }
                                         if options.faceDebugger {
                                             Self.drawDebugOverlay(frame: ptr, width: outW, height: outH, bpr: bpr, box: m.face.box, points: m.smoothPoints)

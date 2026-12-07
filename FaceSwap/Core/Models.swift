@@ -540,21 +540,38 @@ final class FaceEnhancer {
                         let yn = Float(y) * invS
                         let row = y * dstSize
                         let inEyeY = (yn >= 0.315 && yn <= 0.520)
+                        let inLipY = (yn >= 0.630 && yn <= 0.860)
+                        // [v22.3] Fade enhancer gently on outer jaw/chin/temple perimeter to prevent RestoreFormer++ dark rim
+                        let yPerimFade: Float = (yn > 0.78) ? max(0.0, (0.94 - yn) / 0.16) : ((yn < 0.22) ? max(0.0, (yn - 0.08) / 0.14) : 1.0)
                         for x in 0..<dstSize {
                             let idx = row + x
-                            var effW = w
+                            let xn = Float(x) * invS
+                            let xPerimFade: Float = (xn < 0.22) ? max(0.0, (xn - 0.08) / 0.14) : ((xn > 0.78) ? max(0.0, (0.92 - xn) / 0.14) : 1.0)
+                            var effW = w * min(xPerimFade, yPerimFade)
                             if inEyeY {
-                                let xn = Float(x) * invS
                                 let dlx = (xn - 0.345) / 0.165
                                 let dly = (yn - 0.415) / 0.095
                                 let drx = (xn - 0.655) / 0.165
                                 let dry = (yn - 0.415) / 0.095
                                 let r2 = min(dlx * dlx + dly * dly, drx * drx + dry * dry)
                                 if r2 <= 0.58 {
-                                    effW = 0.0 // 100% single clean ReSwapper eye + corners + lower lash line
+                                    effW = 0.0 // 100% single clean HyperSwap eye + corners + lower lash line
                                 } else if r2 < 1.0 {
                                     let t = (r2 - 0.58) / 0.42
-                                    effW = w * (t * t * (3.0 - 2.0 * t))
+                                    effW *= (t * t * (3.0 - 2.0 * t))
+                                }
+                            }
+                            // [v22.3] Zero-Overlap Lip-Socket Lock:
+                            // Eliminates 48% RestoreFormer++ vs 52% HyperSwap double-lip overlay ("môi đè lên nhau")!
+                            if inLipY && effW > 0.001 {
+                                let lx = (xn - 0.500) / 0.195
+                                let ly = (yn - 0.745) / 0.105
+                                let lr2 = lx * lx + ly * ly
+                                if lr2 <= 0.62 {
+                                    effW = 0.0 // 100% single clean HyperSwap lips & mouth corners
+                                } else if lr2 < 1.0 {
+                                    let t = (lr2 - 0.62) / 0.38
+                                    effW *= (t * t * (3.0 - 2.0 * t))
                                 }
                             }
                             if effW <= 0.001 {
