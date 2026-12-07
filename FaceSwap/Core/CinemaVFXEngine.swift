@@ -190,7 +190,9 @@ enum CinemaVFXEngine {
                                   let gsp = gsBuf.baseAddress, let olp = olBuf.baseAddress,
                                   let gp = gBuf.baseAddress else { return }
                             DispatchQueue.concurrentPerform(iterations: size) { y in
-                                let yn = (Float(y) * invS - 0.50) * 2.0
+                                let yFrac = Float(y) * invS
+                                let yn = (yFrac - 0.50) * 2.0
+                                let inEyeLidBand = (yFrac >= 0.27 && yFrac <= 0.50)
                                 let row = y * size
                                 for x in 0..<size {
                                     let i = row + x
@@ -204,7 +206,8 @@ enum CinemaVFXEngine {
                                     let ratio = min(max((osp[i] + 0.06) / (gsp[i] + 0.06), 0.65), 1.42)
                                     let shadeGain = 1.0 + (ratio - 1.0) * (str60 * m)
 
-                                    let oSpec = max(0.0, olp[i] - osp[i] - 0.09)
+                                    // v19.5 Anti-Glitter Bleed: NEVER stamp original eyelid glitter dots or sclera catchlights onto swapped eyes!
+                                    let oSpec: Float = inEyeLidBand ? 0.0 : max(0.0, olp[i] - osp[i] - 0.09)
                                     let oneMinusNz = max(0.0, 1.0 - nz)
                                     let fresnel = (oneMinusNz * oneMinusNz) * 0.25 + 0.75
                                     let specAdd = oSpec * fresnel * (str60 * m)
@@ -1197,9 +1200,10 @@ extension CinemaVFXEngine {
                 DispatchQueue.concurrentPerform(iterations: size) { y in
                     let yn = Float(y) * invS
                     let row = y * size
+                    // v19.5 Eyebrow Protection: keep forehead feather strictly above yn=0.19 so pitched-down eyebrows NEVER fade!
                     let foreheadRamp: Float
-                    if yn < 0.26 {
-                        let t = min(max((yn - 0.04) / 0.22, 0.0), 1.0)
+                    if yn < 0.19 {
+                        let t = min(max((yn - 0.03) / 0.16, 0.0), 1.0)
                         foreheadRamp = t * t * (3.0 - 2.0 * t)
                     } else {
                         foreheadRamp = 1.0
@@ -1214,7 +1218,7 @@ extension CinemaVFXEngine {
                         if m <= 0.005 { continue }
 
                         let xn = Float(x) * invS
-                        if yn < 0.26 {
+                        if yn < 0.19 {
                             mp[i] = m * foreheadRamp
                         }
                         if yn < 0.46 && (xn < 0.15 || xn > 0.85) {
@@ -1225,7 +1229,7 @@ extension CinemaVFXEngine {
 
                         if !hasAny { continue }
                         let edgeW = (m < 0.94) ? pow(1.0 - m, 0.72) * 0.82 : 0.0
-                        let foreW = (yn < 0.30) ? (1.0 - yn / 0.30) * 0.48 : 0.0
+                        let foreW = (yn < 0.22) ? (1.0 - yn / 0.22) * 0.42 : 0.0
                         let blendW = min(0.88, max(edgeW, foreW))
                         if blendW <= 0.01 { continue }
 

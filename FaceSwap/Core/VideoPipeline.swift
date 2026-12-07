@@ -1200,19 +1200,22 @@ final class VideoPipeline {
 
                                         let preVis = mask.reduce(Float(0), +) / Float(max(1, mask.count))
                                         let faceMaxDim = max(m.face.box.width, m.face.box.height)
-                                        let was512 = use512State[m.targetIndex] ?? false
+                                        // v19.5 Scene-Locked 512 State: NEVER flip 256 <-> 512 mid-scene during head turns
+                                        // (eliminates the sudden 5.5x sharpness/eyebrow pop at 0:02.83-0:03.10!). Resets cleanly on scene cuts.
                                         let next512: Bool
-                                        switch speedMode {
-                                        case .turbo:
-                                            next512 = false
-                                        case .balanced:
-                                            next512 = was512 ? (faceMaxDim > 290.0) : (faceMaxDim >= 340.0)
-                                        case .ultraQuality:
-                                            next512 = was512 ? (faceMaxDim > 220.0) : (faceMaxDim >= 260.0)
+                                        if let locked = use512State[m.targetIndex] {
+                                            next512 = locked
+                                        } else {
+                                            switch speedMode {
+                                            case .turbo:        next512 = false
+                                            case .balanced:     next512 = (faceMaxDim >= 260.0)
+                                            case .ultraQuality: next512 = (faceMaxDim >= 180.0)
+                                            }
+                                            use512State[m.targetIndex] = next512
                                         }
-                                        use512State[m.targetIndex] = next512
                                         let allow512Enhancer = (speedMode != .turbo) && ((enhancer?.inputSize ?? 256) <= 256 || next512)
-                                        let effectiveGpenWeight: Float = (preVis < 0.18 || !allow512Enhancer) ? 0.0 : options.enhancerBlend
+                                        let visScale = min(1.0, max(0.0, (preVis - 0.12) / 0.12))
+                                        let effectiveGpenWeight: Float = allow512Enhancer ? (options.enhancerBlend * visScale) : 0.0
                                         var activeOrig = orig256
                                         var activeMask = mask
                                         var activeToFace = to256
@@ -1414,21 +1417,39 @@ final class VideoPipeline {
                                             gen: &face, mask: activeMask, size: outSize,
                                             strength: speedMode == .ultraQuality ? 0.34 : 0.28
                                         )
-                                        // v15.1 Core Face Solidity Lock: starts below bangs tips (0.38..0.80) & never overwrites hair/bangs (cur > 0.56)!
+                                        // v19.5 Core Face + Eyebrow + Anti-Fake-Lash Solidity Lock:
+                                        // 1) Covers eyebrows (0.27..0.80) when unoccluded (cur > 0.56) so eyebrows stay crisp at every head angle.
+                                        // 2) Seals tiny XSeg fake-eyelash pinholes inside the eye ovals (cur > 0.30) so spiky original lashes never bleed through,
+                                        //    while real hands/bangs (cur <= 0.30) still cut cleanly!
                                         let invSolidS = 1.0 / Float(outSize)
-                                        let sy0 = Int(Float(outSize) * 0.38), sy1 = min(outSize, Int(Float(outSize) * 0.80))
-                                        let sx0 = Int(Float(outSize) * 0.26), sx1 = min(outSize, Int(Float(outSize) * 0.74))
+                                        let sy0 = Int(Float(outSize) * 0.27), sy1 = min(outSize, Int(Float(outSize) * 0.80))
+                                        let sx0 = Int(Float(outSize) * 0.22), sx1 = min(outSize, Int(Float(outSize) * 0.78))
                                         for y in sy0..<sy1 {
-                                            let dy = (Float(y) * invSolidS - 0.59) / 0.21
+                                            let yn = Float(y) * invSolidS
+                                            let dy = (yn - 0.535) / 0.265
+                                            let inEyeY = (yn >= 0.34 && yn <= 0.48)
                                             let row = y * outSize
                                             for x in sx0..<sx1 {
-                                                let dx = (Float(x) * invSolidS - 0.50) / 0.24
+                                                let xn = Float(x) * invSolidS
+                                                let idx = row + x
+                                                var cur = activeMask[idx]
+                                                if inEyeY && cur > 0.30 && cur < 0.99 {
+                                                    let dlx = (xn - 0.355) / 0.115
+                                                    let dly = (yn - 0.412) / 0.065
+                                                    let drx = (xn - 0.645) / 0.115
+                                                    let dry = (yn - 0.412) / 0.065
+                                                    let er2 = min(dlx * dlx + dly * dly, drx * drx + dry * dry)
+                                                    if er2 < 1.0 {
+                                                        let eBoost = (1.0 - er2) * 0.90
+                                                        cur = min(1.0, cur + (1.0 - cur) * eBoost)
+                                                        activeMask[idx] = cur
+                                                    }
+                                                }
+                                                let dx = (xn - 0.50) / 0.27
                                                 let r2 = dx * dx + dy * dy
                                                 if r2 >= 1.0 { continue }
-                                                let idx = row + x
-                                                let cur = activeMask[idx]
-                                                if cur > 0.56 && cur < 0.98 {
-                                                    let boost = pow(1.0 - r2, 0.8) * 0.65
+                                                if cur > 0.56 && cur < 0.99 {
+                                                    let boost = pow(1.0 - r2, 0.75) * 0.78
                                                     activeMask[idx] = min(1.0, cur + (1.0 - cur) * boost)
                                                 }
                                             }
