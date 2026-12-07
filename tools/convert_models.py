@@ -45,9 +45,11 @@ RESWAPPER_256_URLS = [
 ]
 
 # Stable HyperSwap 1A 256px fallback (1C/1B skipped due to known intermittent fail-swap drops)
+# [v21.5] HyperSwap 1B 256 (FaceFusion 3.3.0 recommended) first -> fixes ReSwapper cross-eye & lip shimmer!
 HYPERSWAP_URLS = [
-    "https://huggingface.co/facefusion/models-3.3.0/resolve/main/hyperswap_1a_256.onnx",
     "https://huggingface.co/facefusion/models-3.3.0/resolve/main/hyperswap_1b_256.onnx",
+    "https://huggingface.co/facefusion/models-3.3.0/resolve/main/hyperswap_1a_256.onnx",
+    "https://huggingface.co/facefusion/models-3.3.0/resolve/main/hyperswap_1c_256.onnx",
 ]
 
 XSEG1_URLS = [
@@ -711,37 +713,36 @@ def main():
         else:
             try_optional_model(SCRFD_FALLBACK_URLS, scrfd_onnx, scrfd_pkg, size=640, min_bytes=5_000_000, out_root=out)
 
-    # 2. v16.4 Primary Core Swapper: ReSwapper 256px (InSwapper-lineage 256x256 + emap.bin — highest identity, crisp features, zero fail-swap drops!)
+    # 2a. [v21.5] PRIMARY SWAPPER: HyperSwap 1B 256px (FaceFusion 3.3.0) — eliminates ReSwapper cross-eye & lip/eyelid shimmer!
+    hyper_pkg = out / "hyperswap_256.mlpackage"
     reswap_pkg = out / "reswapper_256.mlpackage"
     emap_bin = out / "emap.bin"
-    reswap_ok = reswap_pkg.exists() and emap_bin.exists()
-    if not reswap_ok:
-        reswap_onnx = work / "reswapper_256.onnx"
-        for url in RESWAPPER_256_URLS:
-            if download(url, reswap_onnx, 400_000_000):
-                break
-        if reswap_onnx.exists():
-            log("Trích xuất emap.bin (512x512) từ reswapper_256.onnx...")
-            if extract_emap(reswap_onnx, emap_bin):
-                if run_isolated_convert(reswap_onnx, reswap_pkg, size=256, fp32=False, expect_non_black=True):
-                    reswap_ok = True
+    hyper_ok = try_optional_model(
+        HYPERSWAP_URLS, work / "hyperswap_256.onnx", hyper_pkg,
+        size=256, min_bytes=250_000_000, out_root=out, expect_non_black=True
+    )
+    if hyper_ok:
+        shutil.rmtree(reswap_pkg, ignore_errors=True)
+        emap_bin.unlink(missing_ok=True)
+    else:
+        reswap_ok = reswap_pkg.exists() and emap_bin.exists()
+        if not reswap_ok:
+            reswap_onnx = work / "reswapper_256.onnx"
+            for url in RESWAPPER_256_URLS:
+                if download(url, reswap_onnx, 400_000_000):
+                    break
+            if reswap_onnx.exists():
+                log("Trích xuất emap.bin (512x512) từ reswapper_256.onnx...")
+                if extract_emap(reswap_onnx, emap_bin):
+                    if run_isolated_convert(reswap_onnx, reswap_pkg, size=256, fp32=False, expect_non_black=True):
+                        reswap_ok = True
+                    else:
+                        shutil.rmtree(reswap_pkg, ignore_errors=True)
+                        emap_bin.unlink(missing_ok=True)
                 else:
-                    log("ReSwapper 256 FP16 không đạt -> thử dự phòng sang HyperSwap 1A 256...")
-                    shutil.rmtree(reswap_pkg, ignore_errors=True)
                     emap_bin.unlink(missing_ok=True)
-            else:
-                log("Thiếu emap hợp lệ trong reswapper_256.onnx -> dự phòng sang HyperSwap 1A 256...")
-                emap_bin.unlink(missing_ok=True)
-            reswap_onnx.unlink(missing_ok=True)
-
-    # 2b. Fallback: HyperSwap 1A 256px (used only if ReSwapper 256 fails)
-    hyper_pkg = out / "hyperswap_256.mlpackage"
-    hyper_ok = reswap_ok
-    if not hyper_ok:
-        hyper_ok = try_optional_model(
-            HYPERSWAP_URLS, work / "hyperswap_256.onnx", hyper_pkg,
-            size=256, min_bytes=250_000_000, out_root=out, expect_non_black=True
-        )
+                reswap_onnx.unlink(missing_ok=True)
+        hyper_ok = reswap_ok
 
     if not hyper_ok:
         log("Dự phòng sang inswapper_128 (FP32)...")
