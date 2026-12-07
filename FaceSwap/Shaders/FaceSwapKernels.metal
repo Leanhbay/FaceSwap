@@ -175,8 +175,8 @@ kernel void liveFacePostProcessKernel(
         int s = int(p.size);
         float xn = float(gid.x) / float(p.size);
         float yn = float(gid.y) / float(p.size);
-        float dLE = length(float2((xn - 0.34f) / 0.11f, (yn - 0.40f) / 0.07f));
-        float dRE = length(float2((xn - 0.66f) / 0.11f, (yn - 0.40f) / 0.07f));
+        float dLE = length(float2((xn - 0.362f) / 0.11f, (yn - 0.404f) / 0.07f));
+        float dRE = length(float2((xn - 0.637f) / 0.11f, (yn - 0.402f) / 0.07f));
         float dMO = length(float2((xn - 0.50f) / 0.18f, (yn - 0.74f) / 0.10f));
         float skinOnly = smoothstep(0.65f, 1.25f, min(min(dLE, dRE), dMO));
 
