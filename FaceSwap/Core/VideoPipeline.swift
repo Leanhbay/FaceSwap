@@ -969,6 +969,11 @@ final class VideoPipeline {
                                         CinemaVFXEngine.applyEyelidClosureSync(orig: orig512, gen: &face, mask: mask, size: 512,
                                                                                meshLeftEye: mEyeL512, meshRightEye: mEyeR512,
                                                                                visionLeftEye: vEyeL512, visionRightEye: vEyeR512, targetIndex: m.targetIndex)
+                                        // [v21.4] Automatic Cross-Eye & Gaze Convergence Lock (always-on, zero double pupils)
+                                        CinemaVFXEngine.applyAutoStraightIrisLock(orig: orig512, gen: &face, size: 512,
+                                                                                  leftEye: !mEyeL512.isEmpty ? mEyeL512 : vEyeL512,
+                                                                                  rightEye: !mEyeR512.isEmpty ? mEyeR512 : vEyeR512,
+                                                                                  leftIris: mIrisL512, rightIris: mIrisR512)
                                         // [v21.0] 3D Hybrid Mesh Normal + Spherical Harmonics Relighting & Volume Sculpting
                                         let srcGeo512 = srcInfo.fusedGeo3D
                                         CinemaVFXEngine.apply3DBoneSculpting(gen: &face, mask: mask, size: 512, sourceGeo: srcGeo512, targetGeo: m.face.geometry)
@@ -1359,6 +1364,11 @@ final class VideoPipeline {
                                         CinemaVFXEngine.applyEyelidClosureSync(orig: activeOrig, gen: &face, mask: activeMask, size: outSize,
                                                                                meshLeftEye: mEyeL, meshRightEye: mEyeR,
                                                                                visionLeftEye: vEyeL, visionRightEye: vEyeR, targetIndex: m.targetIndex)
+                                        // [v21.4] Automatic Cross-Eye & Gaze Convergence Lock (always-on, zero double pupils)
+                                        CinemaVFXEngine.applyAutoStraightIrisLock(orig: activeOrig, gen: &face, size: outSize,
+                                                                                  leftEye: !mEyeL.isEmpty ? mEyeL : vEyeL,
+                                                                                  rightEye: !mEyeR.isEmpty ? mEyeR : vEyeR,
+                                                                                  leftIris: mIrisL, rightIris: mIrisR)
                                         // [v21.0] 3D Hybrid Mesh Normal + Spherical Harmonics Relighting & Volume Sculpting
                                         let srcGeo256 = srcInfo.fusedGeo3D
                                         CinemaVFXEngine.apply3DBoneSculpting(gen: &face, mask: activeMask, size: outSize, sourceGeo: srcGeo256, targetGeo: m.face.geometry)
