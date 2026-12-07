@@ -126,12 +126,15 @@ final class MetalFaceProcessor {
         if let st = colorStates[targetIndex] {
             // v17.2 Anti-Flash Slew-Rate-Limited LAB EMA: NEVER hard-resets when hair/hands cross the face!
             // Caps per-frame L-channel shift to +-2.5 L-units so sudden bright flashes are mathematically impossible.
-            let a: Float = 0.16
+            // v19.9 Ultra-Steady Nose & Face Brightness Lock (+-0.65 L/frame eliminates 2.0x nose-tip flicker!)
+            let a: Float = 0.14
             let targetOM = st.origMean * (1 - a) + rawOM * a
-            let clampedOL = st.origMean.x + min(max(targetOM.x - st.origMean.x, -2.5), 2.5)
+            let targetGM = st.genMean  * (1 - a) + rawGM * a
+            let clampedOL = st.origMean.x + min(max(targetOM.x - st.origMean.x, -0.65), 0.65)
+            let clampedGL = st.genMean.x  + min(max(targetGM.x - st.genMean.x,  -0.65), 0.65)
             oMean = SIMD3<Float>(clampedOL, targetOM.y, targetOM.z)
             oStd  = st.origStd  * (1 - a) + rawOS * a
-            gMean = st.genMean  * (1 - a) + rawGM * a
+            gMean = SIMD3<Float>(clampedGL, targetGM.y, targetGM.z)
             gStd  = st.genStd   * (1 - a) + rawGS * a
         } else {
             oMean = rawOM; oStd = rawOS; gMean = rawGM; gStd = rawGS

@@ -640,22 +640,60 @@ final class CodeFormerRestorer {
         guard out.count >= n else { return (up, dstSize) }
 
         let w = min(max(blend, 0), 1)
+        let plane = dstSize * dstSize
         var nonFinite = 0, sumE: Float = 0, sumU: Float = 0
+        var normE = [Float](repeating: 0, count: n)
         for i in 0..<n {
             sumU += up[i]
             let r = out[i]
             if r.isFinite {
                 let e = min(max(r * 0.5 + 0.5, 0), 1)
                 sumE += e
-                out[i] = up[i] * (1 - w) + e * w
+                normE[i] = e
             } else {
                 nonFinite += 1
                 sumE += up[i]
-                out[i] = up[i]
+                normE[i] = up[i]
             }
         }
         if nonFinite > (n / 12) || ((sumE / Float(n)) < 0.03 && (sumU / Float(n)) > 0.08) {
             return (up, dstSize)
+        }
+        // v19.9 Zero-Overlap Eye-Socket Lock for CodeFormer: prevents forced open-eye / wink distortion & double pupils!
+        let invS = 1.0 / Float(dstSize)
+        up.withUnsafeBufferPointer { uBuf in
+            normE.withUnsafeBufferPointer { eBuf in
+                out.withUnsafeMutableBufferPointer { oBuf in
+                    guard let uPtr = uBuf.baseAddress, let ePtr = eBuf.baseAddress, let oPtr = oBuf.baseAddress else { return }
+                    DispatchQueue.concurrentPerform(iterations: dstSize) { y in
+                        let yn = Float(y) * invS
+                        let row = y * dstSize
+                        let inEyeY = (yn >= 0.315 && yn <= 0.520)
+                        for x in 0..<dstSize {
+                            let idx = row + x
+                            var effW = w
+                            if inEyeY {
+                                let xn = Float(x) * invS
+                                let dlx = (xn - 0.345) / 0.165
+                                let dly = (yn - 0.415) / 0.095
+                                let drx = (xn - 0.655) / 0.165
+                                let dry = (yn - 0.415) / 0.095
+                                let r2 = min(dlx * dlx + dly * dly, drx * drx + dry * dry)
+                                if r2 <= 0.58 { effW = 0.0 }
+                                else if r2 < 1.0 {
+                                    let t = (r2 - 0.58) / 0.42
+                                    effW = w * (t * t * (3.0 - 2.0 * t))
+                                }
+                            }
+                            let invW = 1.0 - effW
+                            for c in 0..<3 {
+                                let off = c * plane
+                                oPtr[off + idx] = uPtr[off + idx] * invW + ePtr[off + idx] * effW
+                            }
+                        }
+                    }
+                }
+            }
         }
         return (out, dstSize)
     }
