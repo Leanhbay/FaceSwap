@@ -562,7 +562,8 @@ enum CinemaVFXEngine {
                     let d2 = Float(hypot(meshPts[11].x - meshPts[5].x, meshPts[11].y - meshPts[5].y))
                     let d3 = Float(hypot(meshPts[13].x - meshPts[3].x, meshPts[13].y - meshPts[3].y))
                     let ear = (d1 + d2 + d3) / (3.0 * w)
-                    earScore = min(1.0, max(0.0, (ear - 0.145) / 0.065))
+                    // [v22.0] Early wink/blink freeze: drop gaze warp to 0 the moment eye begins closing!
+                    earScore = min(1.0, max(0.0, (ear - 0.195) / 0.070))
                 }
             }
             if earScore == nil && visionPts.count >= 4 {
@@ -576,7 +577,7 @@ enum CinemaVFXEngine {
                 let w = maxX - minX
                 if w > Float(size) * 0.03 {
                     let earV = (maxY - minY) / w
-                    earScore = min(1.0, max(0.0, (earV - 0.165) / 0.075))
+                    earScore = min(1.0, max(0.0, (earV - 0.215) / 0.075))
                 }
             }
             let globalGate = min(1.0, max(0.0, (eyeOpenRatio - 0.35) / 0.25))
@@ -615,8 +616,8 @@ enum CinemaVFXEngine {
             let validIris = (irisPt != nil && abs(Float(irisPt!.x) - ecx) < rx * 0.95 && abs(Float(irisPt!.y) - ecy) < ry * 1.15)
             let (ox, oy) = validIris ? (Float(irisPt!.x), Float(irisPt!.y)) : darkCentroid(orig)
             let (gx, gy) = darkCentroid(src)
-            let shiftX = min(max((ox - gx) * effStrength * 0.65, -rx * 0.16), rx * 0.16)
-            let shiftY = min(max((oy - gy) * effStrength * 0.65, -ry * 0.16), ry * 0.16)
+            let shiftX = min(max((ox - gx) * effStrength * 0.45, -rx * 0.08), rx * 0.08)
+            let shiftY = min(max((oy - gy) * effStrength * 0.45, -ry * 0.08), ry * 0.08)
             if hypot(shiftX, shiftY) < 0.35 { continue }
 
             for y in y0...y1 {

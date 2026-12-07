@@ -348,16 +348,10 @@ final class ExpressionRestorer {
             }
             MLUtil.fill(srcArr, with: targetPoints)
         }
-        if upperFace, let eyeMod = eyeRetargetModel {
-            // Compute vertical eyelid closure delta on eye landmarks (indices 11, 13, 15, 16)
-            let eyeDeltaL = targetPoints[11 * 3 + 1] - tempPoints[11 * 3 + 1]
-            let eyeDeltaR = targetPoints[15 * 3 + 1] - tempPoints[15 * 3 + 1]
-            applyRetargetMLP(eyeMod, extraScalars: [eyeDeltaL, eyeDeltaR, 0.0], weight: 0.65)
-        }
-        if lowerFace, let lipMod = lipRetargetModel {
-            let lipDelta = targetPoints[19 * 3 + 1] - tempPoints[19 * 3 + 1]
-            applyRetargetMLP(lipMod, extraScalars: [lipDelta, 0.0], weight: 0.55)
-        }
+        // [v22.0] Skip uncalibrated lp_eye_retarget / lp_lip_retarget MLP scalar deltas:
+        // core LivePortrait (lp_motion + lp_generator + lp_stitcher) already transfers blink & lip motion cleanly
+        // without smearing nostril base / lip corners or twitching the iris sideways during one-eye winks!
+        _ = (eyeRetargetModel, lipRetargetModel)
 
         // 4b. Apply LivePortrait Stitching MLP when bundled (aligns transformed jaw/head seamlessly)
         if let stMod = stitcherModel,

@@ -1278,6 +1278,17 @@ final class VideoPipeline {
                                         var activeOrig = orig256
                                         var activeMask = mask
                                         var activeToFace = to256
+                                        // [v22.0] Run LivePortrait ExpressionRestorer at native 256px BEFORE 512px Enhancer
+                                        // so the 512px enhancer sharpens final nostrils, philtrum & lips instead of LivePortrait softening them!
+                                        if speedMode != .turbo, let expRestorer = expressionRestorer, (expRestorer.isNeuralReady || options.faceEditor.isActive) {
+                                            face = expRestorer.restore(origPlanarRGB: orig256,
+                                                                       swappedPlanarRGB: face,
+                                                                       size: 256,
+                                                                       factor: options.expressionFactor,
+                                                                       upperFace: options.expressionUpperFace,
+                                                                       lowerFace: options.expressionLowerFace,
+                                                                       editor: options.faceEditor)
+                                        }
                                         if let cf = codeFormer, effectiveGpenWeight > 0.05,
                                            let res = try? cf.restore(face: face, srcSize: 256, fidelity: options.codeFormerFidelity, blend: effectiveGpenWeight) {
                                             face = res.pixels
@@ -1297,15 +1308,6 @@ final class VideoPipeline {
                                                 activeMask = FaceFusionMasker.resizeMask(mask, fromSize: 256, toSize: 512)
                                                 activeToFace = FaceAlign.weightedSimilarity(from: m.smoothPoints, to: FaceAlign.template(size: 512), mouthOpenRatio: mouthOpenRatio5) ?? to256
                                             }
-                                        }
-                                        if speedMode != .turbo, let expRestorer = expressionRestorer, (expRestorer.isNeuralReady || options.faceEditor.isActive) {
-                                            face = expRestorer.restore(origPlanarRGB: activeOrig,
-                                                                       swappedPlanarRGB: face,
-                                                                       size: outSize,
-                                                                       factor: options.expressionFactor,
-                                                                       upperFace: options.expressionUpperFace,
-                                                                       lowerFace: options.expressionLowerFace,
-                                                                       editor: options.faceEditor)
                                         }
                                         // [18] Resolve active SceneMarker overrides for current timestamp (if any)
                                         let curSec = CMTimeGetSeconds(outPTS)
@@ -1476,11 +1478,26 @@ final class VideoPipeline {
                                             }
                                         }
                                         prevMaskCache[m.targetIndex] = activeMask
-                                        // v17.5 Tear-Free Guided Filter + Final Smooth Feather (guarantees invisible cheek/chin transition!)
+                                        // [v22.0] Inward-Only Silhouette Feathering:
+                                        // Preserves soft inner cheek/chin transition while NEVER spilling mask outward onto dark hair or jaw shadow!
+                                        let preFeatherMask = activeMask
                                         if speedMode != .turbo {
-                                            FaceFusionMasker.applyGuidedEdgeRefine(mask: &activeMask, orig: activeOrig, size: outSize, radius: outSize >= 512 ? 5 : 3, eps: 0.015)
+                                            FaceFusionMasker.applyGuidedEdgeRefine(mask: &activeMask, orig: activeOrig, size: outSize, radius: outSize >= 512 ? 4 : 2, eps: 0.012)
                                         }
-                                        activeMask = FaceFusionMasker.boxBlurMask(activeMask, size: outSize, radius: outSize >= 512 ? 5 : 3)
+                                        let blurredMask = FaceFusionMasker.boxBlurMask(activeMask, size: outSize, radius: outSize >= 512 ? 4 : 2)
+                                        let invFS = 1.0 / Float(outSize)
+                                        for fy in 0..<outSize {
+                                            let yn = Float(fy) * invFS
+                                            let row = fy * outSize
+                                            for fx in 0..<outSize {
+                                                let i = row + fx
+                                                if yn > 0.22 {
+                                                    activeMask[i] = min(blurredMask[i], preFeatherMask[i])
+                                                } else {
+                                                    activeMask[i] = blurredMask[i]
+                                                }
+                                            }
+                                        }
                                         // [02] Lens Defocus / Depth-of-Field Sharpness Match
                                         if options.defocusMatch && speedMode != .turbo && m.face.box.width >= 100.0 {
                                             CinemaVFXEngine.applyDefocusMatch(orig: activeOrig, gen: &face, mask: activeMask, size: outSize)
@@ -1556,6 +1573,18 @@ final class VideoPipeline {
                                                     if br2 < 1.0 {
                                                         let bBoost = (1.0 - br2) * 0.90
                                                         cur = min(1.0, cur + (1.0 - cur) * bBoost)
+                                                        activeMask[idx] = cur
+                                                    }
+                                                }
+                                                // [v22.0] Nose-Base, Philtrum & Lip-Corner Solidity Lock:
+                                                // Prevents XSeg/BiSeNet dips (0.28..0.85) from ghost-blending original nostrils & mouth corners!
+                                                if yn >= 0.47 && yn <= 0.82 && xn >= 0.30 && xn <= 0.70 && cur > 0.28 && cur < 0.995 {
+                                                    let nlx = (xn - 0.50) / 0.20
+                                                    let nly = (yn - 0.645) / 0.175
+                                                    let nlr2 = nlx * nlx + nly * nly
+                                                    if nlr2 < 1.0 {
+                                                        let nlBoost = (1.0 - nlr2 * 0.45) * 0.96
+                                                        cur = min(1.0, cur + (1.0 - cur) * nlBoost)
                                                         activeMask[idx] = cur
                                                     }
                                                 }

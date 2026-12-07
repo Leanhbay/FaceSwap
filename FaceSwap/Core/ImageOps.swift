@@ -540,58 +540,9 @@ enum ImageOps {
             let closureW = rawClose * rawClose * (3.0 - 2.0 * rawClose)
 
             if closureW < 0.25 {
-                // CASE A — EYE IS OPEN: Zero-Double-Pupil Gaze Warp + Specular Catchlight ONLY!
-                // Never alpha-blend `orig` dark iris onto `gen` (which creates 2 black pupils!).
-                if (irisCenter != nil || oIrisW > 1e-3) && gIrisW > 1e-3 {
-                    // [v21.2] Spatial sanity guard: reject irisCenter if outside THIS eye socket (prevents cross-eye!)
-                    let validIris = (irisCenter != nil && abs(Float(irisCenter!.x) - e.cx) < e.rx * 0.95 && abs(Float(irisCenter!.y) - e.cy) < e.ry * 1.15)
-                    let ox = validIris ? Float(irisCenter!.x) : (oIrisW > 1e-3 ? (oIrisX / oIrisW) : (gIrisX / gIrisW))
-                    let oy = validIris ? Float(irisCenter!.y) : (oIrisW > 1e-3 ? (oIrisY / oIrisW) : (gIrisY / gIrisW))
-                    let gx = gIrisX / gIrisW, gy = gIrisY / gIrisW
-                    let openFactor = (1.0 - closureW) * min(0.55, strength * 0.85)
-                    let shiftX = min(max((ox - gx) * openFactor, -e.rx * 0.15), e.rx * 0.15)
-                    let shiftY = min(max((oy - gy) * openFactor, -e.ry * 0.15), e.ry * 0.15)
-                    if hypot(shiftX, shiftY) >= 0.30 {
-                        // Snapshot only the small eye patch to warp `gen`'s single iris cleanly
-                        let pw = x1 - x0 + 1
-                        let ph = y1 - y0 + 1
-                        var patch = [Float](repeating: 0, count: pw * ph * 3)
-                        for py in 0..<ph {
-                            let sy = (y0 + py) * size + x0
-                            for px in 0..<pw {
-                                let pi = py * pw + px
-                                patch[pi]               = gen[sy + px]
-                                patch[pw * ph + pi]     = gen[plane + sy + px]
-                                patch[2 * pw * ph + pi] = gen[2 * plane + sy + px]
-                            }
-                        }
-                        let pPlane = pw * ph
-                        for y in y0...y1 {
-                            let dy = (Float(y) - e.cy) / e.ry
-                            let row = y * size
-                            for x in x0...x1 {
-                                let dx = (Float(x) - e.cx) / e.rx
-                                let r2 = dx * dx + dy * dy
-                                if r2 >= 1.0 { continue }
-                                let falloff = pow(1.0 - r2, 1.45)
-                                let sx = min(max(Float(x - x0) - shiftX * falloff, 0), Float(pw - 1))
-                                let sy = min(max(Float(y - y0) - shiftY * falloff, 0), Float(ph - 1))
-                                let ix0 = Int(sx), iy0 = Int(sy)
-                                let ix1 = min(ix0 + 1, pw - 1), iy1 = min(iy0 + 1, ph - 1)
-                                let ax = sx - Float(ix0), ay = sy - Float(iy0)
-                                let i00 = iy0 * pw + ix0, i10 = iy0 * pw + ix1
-                                let i01 = iy1 * pw + ix0, i11 = iy1 * pw + ix1
-                                let di = row + x
-                                for c in 0..<3 {
-                                    let po = c * pPlane
-                                    let top = patch[po + i00] * (1 - ax) + patch[po + i10] * ax
-                                    let bot = patch[po + i01] * (1 - ax) + patch[po + i11] * ax
-                                    gen[c * plane + di] = top * (1 - ay) + bot * ay
-                                }
-                            }
-                        }
-                    }
-                }
+                // [v22.0] CASE A — EYE IS OPEN: Specular Corneal Catchlight ONLY!
+                // Removed redundant dark-centroid gaze warp that twitched the iris sideways when lashes dropped during blink/wink.
+                _ = (irisCenter, oIrisX, oIrisY, oIrisW, gIrisX, gIrisY, gIrisW)
                 // Add crisp corneal specular catchlight only (bright white glints > 0.76, never dark iris!)
                 for y in y0...y1 {
                     let dy = (Float(y) - e.cy) / e.ry
@@ -1338,18 +1289,18 @@ enum ImageOps {
                                                         let b1 = oL1 * (1 - m1p[i]) + fL1 * m1p[i]
                                                         let b2 = og2p[i] * (1 - m2p[i]) + fg2p[i] * m2p[i]
                                                         let lap = b0 + b1 + b2
-                                                        // [v21.9] Zero-Dark-Jaw-Outline Guard:
-                                                        // Suppresses Laplacian multi-band negative overshoot along high-contrast skin-to-hair/neck borders!
+                                                        // [v22.0] Strict Zero-Dark-Rim Guard along Cheeks, Jawline & Chin:
+                                                        // On outer skin-to-hair/neck transition (mm0 < 0.55) or high contrast edges,
+                                                        // transition smoothly to direct alpha blend so Laplacian wide-blur NEVER rings dark!
                                                         let bgDiff = abs(og2p[i] - fg2p[i])
                                                         let edgeContrast = abs(oC[i] - og2p[i]) + abs(og1p[i] - og2p[i])
-                                                        let diffW = min(max((bgDiff - 0.10) / 0.14, 0.0), 1.0)
-                                                        let edgeW = min(max((edgeContrast - 0.05) / 0.10, 0.0), 1.0)
-                                                        let rimW = (mm0 < 0.22) ? (1.0 - mm0 / 0.22) : 0.0
-                                                        let directW = max(diffW, max(edgeW, rimW * 0.85))
+                                                        let diffW = min(max((bgDiff - 0.07) / 0.10, 0.0), 1.0)
+                                                        let edgeW = min(max((edgeContrast - 0.03) / 0.06, 0.0), 1.0)
+                                                        let rimW = (mm0 < 0.55) ? (1.0 - mm0 / 0.55) : 0.0
+                                                        let directW = min(1.0, max(diffW, max(edgeW, rimW)))
                                                         var blended = lap * (1.0 - directW) + direct * directW
-                                                        // Never allow pyramid ringing to dip darker than both inputs near boundary
-                                                        if mm0 < 0.55 {
-                                                            let floorVal = min(oC[i], fC[i]) - 0.010
+                                                        if mm0 < 0.65 {
+                                                            let floorVal = min(oC[i], fC[i])
                                                             if blended < floorVal { blended = floorVal }
                                                         }
                                                         dstC[i] = min(max(blended, 0.0), 1.0)
