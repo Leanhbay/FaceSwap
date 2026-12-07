@@ -502,19 +502,55 @@ enum TwoPassBidirectionalSmoother {
                         let flashBridge = (!sameScene && gapLen <= 12 &&
                                            hypot(L.face.center.x - R.face.center.x, L.face.center.y - R.face.center.y) < max(L.face.box.width, L.face.box.height) * 1.1)
                         if (sameScene && gapLen <= 120) || flashBridge {
+                        // v19.8 Catmull-Rom Cubic Spline for curved nodding/dancing gaps (3..24 frames)
+                        // Follows curved head arcs smoothly without cutting corners or detaching from the skull!
+                        let p0Anchor: PreScannedTargetMatch = {
+                            let prevI = leftIdx - 1
+                            if prevI >= 0, let p0 = track[prevI], p0.sceneId == L.sceneId, p0.smoothPoints.count == L.smoothPoints.count {
+                                return p0
+                            }
+                            return L
+                        }()
+                        let p3Anchor: PreScannedTargetMatch = {
+                            let nextI = rightIdx + 1
+                            if nextI < n, let p3 = track[nextI], p3.sceneId == R.sceneId, p3.smoothPoints.count == R.smoothPoints.count {
+                                return p3
+                            }
+                            return R
+                        }()
+                        let useSpline = (gapLen >= 3 && gapLen <= 24)
+                        @inline(__always)
+                        func catmull(_ p0: CGFloat, _ p1: CGFloat, _ p2: CGFloat, _ p3: CGFloat, _ t: CGFloat) -> CGFloat {
+                            let t2 = t * t
+                            let t3 = t2 * t
+                            let v = 0.5 * ((2.0 * p1) + (-p0 + p2) * t + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2 + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3)
+                            let lo = min(p1, p2) - abs(p2 - p1) * 0.25
+                            let hi = max(p1, p2) + abs(p2 - p1) * 0.25
+                            return min(max(v, lo), hi)
+                        }
+
                         let span = Double(rightIdx - leftIdx)
                         for k in gapStart...gapEnd {
                             let u = Double(k - leftIdx) / span
-                            // v19.4 Anti-Stutter: Use strictly linear interpolation for short gaps (<= 4 frames)
-                            // because smoothstep has zero endpoint velocity and creates 15Hz stop-go jitter on head turns!
                             let s = (gapLen <= 4) ? CGFloat(u) : CGFloat(u * u * (3.0 - 2.0 * u))
                             let invS = 1.0 - s
-                            let interpPts = zip(L.smoothPoints, R.smoothPoints).map { a, b in
-                                CGPoint(x: a.x * invS + b.x * s, y: a.y * invS + b.y * s)
+                            let tf = CGFloat(u)
+                            let interpPts: [CGPoint]
+                            if useSpline {
+                                interpPts = (0..<L.smoothPoints.count).map { pi in
+                                    CGPoint(
+                                        x: catmull(p0Anchor.smoothPoints[pi].x, L.smoothPoints[pi].x, R.smoothPoints[pi].x, p3Anchor.smoothPoints[pi].x, tf),
+                                        y: catmull(p0Anchor.smoothPoints[pi].y, L.smoothPoints[pi].y, R.smoothPoints[pi].y, p3Anchor.smoothPoints[pi].y, tf)
+                                    )
+                                }
+                            } else {
+                                interpPts = zip(L.smoothPoints, R.smoothPoints).map { a, b in
+                                    CGPoint(x: a.x * invS + b.x * s, y: a.y * invS + b.y * s)
+                                }
                             }
                             let interpBox = CGRect(
-                                x: L.face.box.origin.x * invS + R.face.box.origin.x * s,
-                                y: L.face.box.origin.y * invS + R.face.box.origin.y * s,
+                                x: useSpline ? catmull(p0Anchor.face.box.origin.x, L.face.box.origin.x, R.face.box.origin.x, p3Anchor.face.box.origin.x, tf) : (L.face.box.origin.x * invS + R.face.box.origin.x * s),
+                                y: useSpline ? catmull(p0Anchor.face.box.origin.y, L.face.box.origin.y, R.face.box.origin.y, p3Anchor.face.box.origin.y, tf) : (L.face.box.origin.y * invS + R.face.box.origin.y * s),
                                 width: L.face.box.width * invS + R.face.box.width * s,
                                 height: L.face.box.height * invS + R.face.box.height * s
                             )
