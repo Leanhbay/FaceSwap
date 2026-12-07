@@ -5,16 +5,14 @@ import AVFoundation
 
 private enum GlassTab: Int, CaseIterable, Identifiable {
     case create = 0
-    case live   = 1
-    case faces  = 2
-    case tune   = 3
-    case vault  = 4
+    case faces  = 1
+    case tune   = 2
+    case vault  = 3
 
     var id: Int { rawValue }
     var title: String {
         switch self {
         case .create: return "Tạo"
-        case .live:   return "Cam"
         case .faces:  return "Mặt"
         case .tune:   return "Chỉnh"
         case .vault:  return "Kho"
@@ -23,7 +21,6 @@ private enum GlassTab: Int, CaseIterable, Identifiable {
     var icon: FSIconKind {
         switch self {
         case .create: return .create
-        case .live:   return .camera
         case .faces:  return .faces
         case .tune:   return .tune
         case .vault:  return .vault
@@ -62,8 +59,6 @@ struct RootView: View {
                             sourceAnglesCard
                             if !vm.savedFaces.isEmpty { quickSavedFacesStrip }
                             videoCard
-                        case .live:
-                            LiveCameraTabView(vm: vm)
                         case .faces:
                             detectedFacesSection
                         case .tune:
@@ -79,9 +74,7 @@ struct RootView: View {
             }
         }
         .safeAreaInset(edge: .bottom) {
-            if activeTab != .live {
-                floatingGlassDock
-            }
+            floatingGlassDock
         }
         .preferredColorScheme(.dark)
         .onChange(of: vm.outputURL) { newURL in
@@ -389,22 +382,24 @@ struct RootView: View {
             ForEach(GlassTab.allCases) { tab in
                 let selected = activeTab == tab
                 Button {
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) { activeTab = tab }
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.80)) { activeTab = tab }
                 } label: {
-                    HStack(spacing: 5) {
-                        FSIcon(kind: tab.icon, size: 13, lineWidth: 1.7)
+                    HStack(spacing: 6) {
+                        FSIcon(kind: tab.icon, size: 14, lineWidth: selected ? 2.0 : 1.65)
                         Text(tabBadgeTitle(tab))
-                            .font(.system(size: 12, weight: .semibold))
+                            .font(.system(size: 13, weight: selected ? .bold : .semibold, design: .rounded))
                             .lineLimit(1)
                     }
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 9)
-                    .foregroundStyle(selected ? .white : .white.opacity(0.65))
+                    .padding(.vertical, 10)
+                    .foregroundStyle(selected ? .white : .white.opacity(0.68))
                     .liquidGlassPill(isActive: selected, accent: .cyan)
                 }
                 .buttonStyle(.plain)
             }
         }
+        .padding(5)
+        .liquidGlassCard(cornerRadius: 20, tint: .cyan.opacity(0.45))
         .padding(.horizontal, 14)
     }
 
@@ -1377,21 +1372,40 @@ struct RootView: View {
 
     private var floatingGlassDock: some View {
         VStack(spacing: 8) {
-            if vm.phase == .processing {
-                VStack(spacing: 5) {
-                    GlassProgressBar(value: vm.progress, accent: vm.thermalWarning ? .orange : .cyan)
-                    HStack {
-                        Text(vm.thermalWarning ? "Đang điều tiết nhiệt…" : (vm.progressDetail.isEmpty ? "Đang nạp AI…" : vm.progressDetail))
-                            .font(.system(size: 10.5, weight: .medium).monospacedDigit())
-                            .foregroundStyle(vm.thermalWarning ? .orange : .white.opacity(0.78))
-                            .lineLimit(1)
+            if vm.phase == .processing || vm.isScanningVideo {
+                VStack(spacing: 6) {
+                    HStack(spacing: 6) {
+                        Text(vm.thermalWarning ? "Điều tiết nhiệt" : (vm.stageLabel.isEmpty ? "Đang xử lý AI" : vm.stageLabel))
+                            .font(.system(size: 11, weight: .bold, design: .rounded))
+                            .foregroundStyle(vm.thermalWarning ? .orange : .cyan)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background((vm.thermalWarning ? Color.orange : Color.cyan).opacity(0.16), in: Capsule())
+                        if !vm.progressDetail.isEmpty && !vm.isScanningVideo {
+                            Text(vm.progressDetail)
+                                .font(.system(size: 11, weight: .medium).monospacedDigit())
+                                .foregroundStyle(.white.opacity(0.78))
+                                .lineLimit(1)
+                        }
                         Spacer()
-                        Text("\(Int(vm.progress * 100))%")
-                            .font(.system(size: 11, weight: .bold).monospacedDigit())
-                            .foregroundStyle(.cyan)
+                        if !vm.etaCountdownText.isEmpty {
+                            Text(vm.etaCountdownText)
+                                .font(.system(size: 11.5, weight: .bold, design: .rounded).monospacedDigit())
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Color.white.opacity(0.12), in: Capsule())
+                        }
+                        if !vm.isScanningVideo {
+                            Text("\(Int(vm.progress * 100))%")
+                                .font(.system(size: 11.5, weight: .bold).monospacedDigit())
+                                .foregroundStyle(.cyan)
+                        }
                     }
+                    GlassProgressBar(value: vm.isScanningVideo ? 0.55 : vm.progress, accent: vm.thermalWarning ? .orange : .cyan)
                 }
-                .padding(.horizontal, 4)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 4)
             } else if !vm.hint.isEmpty {
                 Text(vm.hint)
                     .font(.system(size: 10.5, weight: .medium))
