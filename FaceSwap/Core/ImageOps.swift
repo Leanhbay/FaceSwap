@@ -426,8 +426,13 @@ enum ImageOps {
     /// mask when available, or adaptive luminance/chroma mouth-cavity detection inside the aligned mouth ROI)
     /// so lips, teeth, and tongue look 100% real and never smeared/fake!
 
-    /// VisoMaster-Fusion style `Restore Eyes` (using Vision's exact 76-point eye polygons when available):
-    /// Preserves real pupil gaze direction, iris catchlights, and natural eyelid blink creases!
+    /// [v20.4] Zero-Double-Pupil Natural Eyes & Soft-Closure Restoration:
+    /// Fixes the classic double-pupil ghosting bug caused by alpha-blending `orig` iris over `gen` iris!
+    /// - When an eye is OPEN: NEVER alpha-blends target dark iris onto swapped iris (0% double pupils!).
+    ///   Instead, shifts `gen`'s single iris cleanly toward `orig`'s gaze centroid + transfers only
+    ///   corneal specular catchlights (`oLuma > 0.76`).
+    /// - When an eye is CLOSING / CLOSED (wink/blink): transfers skin-tone-adapted, horizontally-smoothed
+    ///   closed eyelid skin from `orig` so the eyelid shuts 100% smoothly with zero peeking iris.
     static func restoreNaturalEyes(orig: [Float],
                                    gen: inout [Float],
                                    leftEyePoints: [CGPoint],
@@ -451,39 +456,188 @@ enum ImageOps {
                 }
                 let cx = (minX + maxX) * 0.5
                 let cy = (minY + maxY) * 0.5
-                let rx = max(Float(size) * 0.045, (maxX - minX) * 0.62)
-                let ry = max(Float(size) * 0.028, (maxY - minY) * 0.78)
+                let rx = max(Float(size) * 0.055, (maxX - minX) * 0.72)
+                let ry = max(Float(size) * 0.032, (maxY - minY) * 0.85)
                 return (cx, cy, rx, ry)
             }
-            return (fallbackCX * Float(size), fallbackCY * Float(size), Float(size) * 0.075, Float(size) * 0.042)
+            return (fallbackCX * Float(size), fallbackCY * Float(size), Float(size) * 0.095, Float(size) * 0.052)
         }
 
         let eyes = [
-            eyeEllipse(points: leftEyePoints, fallbackCX: 0.34, fallbackCY: 0.40),
-            eyeEllipse(points: rightEyePoints, fallbackCX: 0.66, fallbackCY: 0.40)
+            eyeEllipse(points: leftEyePoints, fallbackCX: 0.362, fallbackCY: 0.404),
+            eyeEllipse(points: rightEyePoints, fallbackCX: 0.637, fallbackCY: 0.402)
         ]
+        let hRad = max(2, size / 110)
+        let invSpan = 1.0 / Float(hRad * 2 + 1)
+        let step = max(1, size / 256)
 
         for e in eyes {
-            let x0 = max(0, Int(floor(e.cx - e.rx)))
-            let x1 = min(size - 1, Int(ceil(e.cx + e.rx)))
-            let y0 = max(0, Int(floor(e.cy - e.ry)))
-            let y1 = min(size - 1, Int(ceil(e.cy + e.ry)))
+            let x0 = max(hRad, Int(floor(e.cx - e.rx)))
+            let x1 = min(size - 1 - hRad, Int(ceil(e.cx + e.rx)))
+            let y0 = max(1, Int(floor(e.cy - e.ry)))
+            let y1 = min(size - 2, Int(ceil(e.cy + e.ry)))
             guard x1 > x0, y1 > y0 else { continue }
-            for y in y0...y1 {
+
+            // 1. Sample periorbital skin ring around this eye for relative-luminance closure detection & skin color match
+            let rx0 = max(2, Int(floor(e.cx - e.rx * 1.40)))
+            let rx1 = min(size - 3, Int(ceil(e.cx + e.rx * 1.40)))
+            let ry0 = max(2, Int(floor(e.cy - e.ry * 0.55)))
+            let ry1 = min(size - 3, Int(ceil(e.cy + e.ry * 1.50)))
+            var oRingR: Float = 0, oRingG: Float = 0, oRingB: Float = 0
+            var gRingR: Float = 0, gRingG: Float = 0, gRingB: Float = 0
+            var ringCnt: Float = 0
+            for y in stride(from: ry0, to: ry1, by: step) {
                 let dy = (Float(y) - e.cy) / e.ry
+                let dy2 = dy * dy
                 let row = y * size
-                for x in x0...x1 {
+                for x in stride(from: rx0, to: rx1, by: step) {
                     let dx = (Float(x) - e.cx) / e.rx
-                    let r2 = dx * dx + dy * dy
-                    if r2 >= 1.0 { continue }
-                    let t = 1.0 - r2
-                    let w = strength * (t * t * (3.0 - 2.0 * t))
+                    let r2 = dx * dx + dy2
+                    if r2 < 0.96 || r2 > 2.05 { continue }
                     let i = row + x
-                    let oLuma = 0.299 * orig[i] + 0.587 * orig[plane + i] + 0.114 * orig[2 * plane + i]
-                    let catchBoost: Float = oLuma > 0.72 ? min(0.92, w * 1.45) : w
-                    gen[i]             = gen[i]             * (1.0 - catchBoost) + orig[i]             * catchBoost
-                    gen[plane + i]     = gen[plane + i]     * (1.0 - catchBoost) + orig[plane + i]     * catchBoost
-                    gen[2 * plane + i] = gen[2 * plane + i] * (1.0 - catchBoost) + orig[2 * plane + i] * catchBoost
+                    oRingR += orig[i]; oRingG += orig[plane + i]; oRingB += orig[2 * plane + i]
+                    gRingR += gen[i];  gRingG += gen[plane + i];  gRingB += gen[2 * plane + i]
+                    ringCnt += 1
+                }
+            }
+            guard ringCnt >= 6 else { continue }
+            oRingR /= ringCnt; oRingG /= ringCnt; oRingB /= ringCnt
+            gRingR /= ringCnt; gRingG /= ringCnt; gRingB /= ringCnt
+            let ringL = max(0.12, 0.299 * oRingR + 0.587 * oRingG + 0.114 * oRingB)
+
+            // 2. Detect independent eye openness via relative dark-iris ratio inside inner core
+            let cx0 = max(2, Int(floor(e.cx - e.rx * 0.58)))
+            let cx1 = min(size - 3, Int(ceil(e.cx + e.rx * 0.58)))
+            let cy0 = max(2, Int(floor(e.cy - e.ry * 0.55)))
+            let cy1 = min(size - 3, Int(ceil(e.cy + e.ry * 0.55)))
+            let darkThresh = ringL * 0.52
+            var darkCnt: Float = 0, totalCnt: Float = 0
+            var oIrisX: Float = 0, oIrisY: Float = 0, oIrisW: Float = 0
+            var gIrisX: Float = 0, gIrisY: Float = 0, gIrisW: Float = 0
+            for y in stride(from: cy0, to: cy1, by: step) {
+                let row = y * size
+                for x in stride(from: cx0, to: cx1, by: step) {
+                    let i = row + x
+                    let oL = 0.299 * orig[i] + 0.587 * orig[plane + i] + 0.114 * orig[2 * plane + i]
+                    let gL = 0.299 * gen[i]  + 0.587 * gen[plane + i]  + 0.114 * gen[2 * plane + i]
+                    if oL < darkThresh {
+                        darkCnt += 1
+                        let w = darkThresh - oL
+                        oIrisX += Float(x) * w; oIrisY += Float(y) * w; oIrisW += w
+                    }
+                    if gL < darkThresh {
+                        let w = darkThresh - gL
+                        gIrisX += Float(x) * w; gIrisY += Float(y) * w; gIrisW += w
+                    }
+                    totalCnt += 1
+                }
+            }
+            guard totalCnt > 4 else { continue }
+            let darkRel = darkCnt / totalCnt
+            let rawClose = min(1.0, max(0.0, (0.135 - darkRel) / 0.105))
+            let closureW = rawClose * rawClose * (3.0 - 2.0 * rawClose)
+
+            if closureW < 0.25 {
+                // CASE A — EYE IS OPEN: Zero-Double-Pupil Gaze Warp + Specular Catchlight ONLY!
+                // Never alpha-blend `orig` dark iris onto `gen` (which creates 2 black pupils!).
+                if oIrisW > 1e-3 && gIrisW > 1e-3 {
+                    let ox = oIrisX / oIrisW, oy = oIrisY / oIrisW
+                    let gx = gIrisX / gIrisW, gy = gIrisY / gIrisW
+                    let openFactor = (1.0 - closureW) * min(0.75, strength * 1.15)
+                    let shiftX = min(max((ox - gx) * openFactor, -e.rx * 0.28), e.rx * 0.28)
+                    let shiftY = min(max((oy - gy) * openFactor, -e.ry * 0.26), e.ry * 0.26)
+                    if hypot(shiftX, shiftY) >= 0.30 {
+                        // Snapshot only the small eye patch to warp `gen`'s single iris cleanly
+                        let pw = x1 - x0 + 1
+                        let ph = y1 - y0 + 1
+                        var patch = [Float](repeating: 0, count: pw * ph * 3)
+                        for py in 0..<ph {
+                            let sy = (y0 + py) * size + x0
+                            for px in 0..<pw {
+                                let pi = py * pw + px
+                                patch[pi]               = gen[sy + px]
+                                patch[pw * ph + pi]     = gen[plane + sy + px]
+                                patch[2 * pw * ph + pi] = gen[2 * plane + sy + px]
+                            }
+                        }
+                        let pPlane = pw * ph
+                        for y in y0...y1 {
+                            let dy = (Float(y) - e.cy) / e.ry
+                            let row = y * size
+                            for x in x0...x1 {
+                                let dx = (Float(x) - e.cx) / e.rx
+                                let r2 = dx * dx + dy * dy
+                                if r2 >= 1.0 { continue }
+                                let falloff = pow(1.0 - r2, 1.45)
+                                let sx = min(max(Float(x - x0) - shiftX * falloff, 0), Float(pw - 1))
+                                let sy = min(max(Float(y - y0) - shiftY * falloff, 0), Float(ph - 1))
+                                let ix0 = Int(sx), iy0 = Int(sy)
+                                let ix1 = min(ix0 + 1, pw - 1), iy1 = min(iy0 + 1, ph - 1)
+                                let ax = sx - Float(ix0), ay = sy - Float(iy0)
+                                let i00 = iy0 * pw + ix0, i10 = iy0 * pw + ix1
+                                let i01 = iy1 * pw + ix0, i11 = iy1 * pw + ix1
+                                let di = row + x
+                                for c in 0..<3 {
+                                    let po = c * pPlane
+                                    let top = patch[po + i00] * (1 - ax) + patch[po + i10] * ax
+                                    let bot = patch[po + i01] * (1 - ax) + patch[po + i11] * ax
+                                    gen[c * plane + di] = top * (1 - ay) + bot * ay
+                                }
+                            }
+                        }
+                    }
+                }
+                // Add crisp corneal specular catchlight only (bright white glints > 0.76, never dark iris!)
+                for y in y0...y1 {
+                    let dy = (Float(y) - e.cy) / e.ry
+                    let row = y * size
+                    for x in x0...x1 {
+                        let dx = (Float(x) - e.cx) / e.rx
+                        let r2 = dx * dx + dy * dy
+                        if r2 >= 1.0 { continue }
+                        let i = row + x
+                        let oL = 0.299 * orig[i] + 0.587 * orig[plane + i] + 0.114 * orig[2 * plane + i]
+                        let gL = 0.299 * gen[i]  + 0.587 * gen[plane + i]  + 0.114 * gen[2 * plane + i]
+                        if oL > 0.76 && oL > gL + 0.08 {
+                            let t = 1.0 - r2
+                            let cw = min(0.82, (oL - 0.74) / 0.22) * (t * t * (3.0 - 2.0 * t)) * min(1.0, strength * 1.4)
+                            gen[i]             = gen[i]             * (1 - cw) + orig[i]             * cw
+                            gen[plane + i]     = gen[plane + i]     * (1 - cw) + orig[plane + i]     * cw
+                            gen[2 * plane + i] = gen[2 * plane + i] * (1 - cw) + orig[2 * plane + i] * cw
+                        }
+                    }
+                }
+            } else {
+                // CASE B — EYE IS CLOSING / CLOSED: Skin-Tone-Adapted Soft Eyelid Closure Transfer
+                let gainR = min(max(gRingR / max(oRingR, 0.05), 0.72), 1.38)
+                let gainG = min(max(gRingG / max(oRingG, 0.05), 0.72), 1.38)
+                let gainB = min(max(gRingB / max(oRingB, 0.05), 0.72), 1.38)
+                let closePeak = max(strength, 0.88)
+                for y in y0...y1 {
+                    let dy = (Float(y) - e.cy) / e.ry
+                    let dy2 = dy * dy
+                    let row = y * size
+                    for x in x0...x1 {
+                        let dx = (Float(x) - e.cx) / e.rx
+                        let r2 = dx * dx + dy2
+                        if r2 >= 1.0 { continue }
+                        let i = row + x
+                        var sr: Float = 0, sg: Float = 0, sb: Float = 0
+                        for ox in -hRad...hRad {
+                            let ni = row + x + ox
+                            sr += orig[ni]; sg += orig[plane + ni]; sb += orig[2 * plane + ni]
+                        }
+                        let tr = min(max(sr * invSpan * gainR, 0.0), 1.0)
+                        let tg = min(max(sg * invSpan * gainG, 0.0), 1.0)
+                        let tb = min(max(sb * invSpan * gainB, 0.0), 1.0)
+                        let env = min(1.0, max(0.0, (1.0 - r2) / 0.55))
+                        let smoothEnv = env * env * (3.0 - 2.0 * env)
+                        let a = min(0.94, closureW * smoothEnv * closePeak)
+                        let invA = 1.0 - a
+                        gen[i]             = gen[i]             * invA + tr * a
+                        gen[plane + i]     = gen[plane + i]     * invA + tg * a
+                        gen[2 * plane + i] = gen[2 * plane + i] * invA + tb * a
+                    }
                 }
             }
         }
