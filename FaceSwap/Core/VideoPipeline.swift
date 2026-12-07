@@ -935,6 +935,11 @@ final class VideoPipeline {
                                         if options.physicsRelighting {
                                             CinemaVFXEngine.applyPhysicsRelighting(orig: orig512, gen: &face, mask: mask, size: 512, strength: 0.42)
                                         }
+                                        // [v20.5] Dual-Model Geometric EAR Eyelid Closure Sync (512 path)
+                                        let vEyeL512 = m.face.leftEyePoints.map { to512.apply($0) }
+                                        let vEyeR512 = m.face.rightEyePoints.map { to512.apply($0) }
+                                        CinemaVFXEngine.applyEyelidClosureSync(orig: orig512, gen: &face, mask: mask, size: 512,
+                                                                               visionLeftEye: vEyeL512, visionRightEye: vEyeR512)
                                         CinemaVFXEngine.applyPerPartAndMakeup(orig: orig512, gen: &face, size: 512,
                                                                               lipSaturationBoost: options.lipSaturationBoost,
                                                                               makeupTransfer: options.makeupTransfer)
@@ -1116,8 +1121,8 @@ final class VideoPipeline {
                                     let canReuseBi = false // v17.5: Always run BiSeNet every frame in parallel on ANE (eliminates odd-frame cheek/chin seam!)
                                     let runBi = options.bisenetRegion && !canReuseBi
                                     let keepMouth = options.preserveInnerMouth
-                                    // v19.1 Turbo-ANE: Skip wasted face_mesh_478 when restoreEyes is OFF (zero quality change!)
-                                    let runMesh478 = (landmarker68 != nil) && (speedMode != .turbo) && options.restoreEyes
+                                    // [v20.5] Always run face_mesh_478 in parallel on ANE so BOTH 478-pt 3D mesh and Vision 76-pt drive eyelid closure!
+                                    let runMesh478 = (landmarker68 != nil)
 
                                     if runXSeg {
                                         aneGroup.enter()
@@ -1291,8 +1296,15 @@ final class VideoPipeline {
                                         if options.physicsRelighting && speedMode != .turbo {
                                             CinemaVFXEngine.applyPhysicsRelighting(orig: activeOrig, gen: &face, mask: activeMask, size: outSize, strength: 0.22)
                                         }
-                                        // [v20.2] Independent Left/Right Upper & Lower Eyelid Closure Shading Sync (0.15ms/frame)
-                                        CinemaVFXEngine.applyEyelidClosureSync(orig: activeOrig, gen: &face, mask: activeMask, size: outSize)
+                                        // [v20.5] Dual-Model Geometric EAR Eyelid Closure Sync (face_mesh_478 + Vision 76-pt)
+                                        let meshScale = CGFloat(outSize) / 256.0
+                                        let mEyeL = lm68?.leftEye.map { CGPoint(x: $0.x * meshScale, y: $0.y * meshScale) } ?? []
+                                        let mEyeR = lm68?.rightEye.map { CGPoint(x: $0.x * meshScale, y: $0.y * meshScale) } ?? []
+                                        let vEyeL = m.face.leftEyePoints.map { activeToFace.apply($0) }
+                                        let vEyeR = m.face.rightEyePoints.map { activeToFace.apply($0) }
+                                        CinemaVFXEngine.applyEyelidClosureSync(orig: activeOrig, gen: &face, mask: activeMask, size: outSize,
+                                                                               meshLeftEye: mEyeL, meshRightEye: mEyeR,
+                                                                               visionLeftEye: vEyeL, visionRightEye: vEyeR)
                                         // [08] & [09] Per-Part Lip Grading + Layered Makeup Preservation (only when enabled)
                                         if options.makeupTransfer > 0.01 || abs(options.lipSaturationBoost) > 0.01 {
                                             CinemaVFXEngine.applyPerPartAndMakeup(orig: activeOrig, gen: &face, size: outSize,

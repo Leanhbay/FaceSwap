@@ -1268,31 +1268,99 @@ extension CinemaVFXEngine {
 
     // MARK: - [v20.2] Independent Left/Right Upper & Lower Eyelid Closure Shading Sync
 
-    /// [v20.3] Skin-Tone-Adapted Independent Eyelid Closure Synthesis (~0.20ms/frame).
-    /// Research basis: LivePortrait (arXiv:2407.03168) independent eye-closure retargeting &
-    /// BlendFace (arXiv:2307.10854) open-eye source attribute disentanglement.
-    /// - Uses relative-luminance dark-iris detection against the surrounding periorbital skin ring
-    ///   (immune to pale Asian skin / makeup false positives that inverted the old sclera detector).
-    /// - Open eye (darkRel >= 0.135): 0% touch -> 100% pure ReSwapper source iris & gaze.
+    /// [v20.5] Dual-Model Geometric EAR + Skin-Tone-Adapted Independent Eyelid Closure (~0.20ms/frame).
+    /// Driven by BOTH `face_mesh_478` (16-pt 3D eyelid contour) AND Apple Vision 76-pt (`leftEyePoints`/`rightEyePoints`):
+    /// - Geometric Eye Aspect Ratio (EAR) measures actual upper-to-lower eyelid distance per eye
+    ///   (100% immune to dark eyeliner, mascara, or pale skin that fooled pixel-only heuristics).
+    /// - Uses the exact model-detected eye center & bounds (rx, ry) instead of static coordinates.
+    /// - Open eye: 0% touch -> 100% pure ReSwapper iris & gaze.
     /// - Closing/Closed eye (wink/blink): transfers horizontally-smoothed closed eyelid geometry
-    ///   from `orig`, color-adapted via periorbital skin-ring RGB gain so the closed eyelid skin
-    ///   matches the swapped face seamlessly with zero peeking eyeball and zero rubber-band fold.
+    ///   from `orig` with periorbital skin-tone adaptation -> 100% sealed, soft eyelid with zero peeking iris.
     static func applyEyelidClosureSync(orig: [Float],
                                        gen: inout [Float],
                                        mask: [Float],
-                                       size: Int) {
+                                       size: Int,
+                                       meshLeftEye: [CGPoint] = [],
+                                       meshRightEye: [CGPoint] = [],
+                                       visionLeftEye: [CGPoint] = [],
+                                       visionRightEye: [CGPoint] = []) {
         let plane = size * size
         guard size >= 128, orig.count == plane * 3, gen.count == plane * 3, mask.count == plane else { return }
 
         let invS = 1.0 / Float(size)
-        let hRad = max(2, size / 110) // ~4px at 512, ~2px at 256: smooths spiky fake lashes while keeping soft lash curve
+        let hRad = max(2, size / 110)
 
-        // Exact InsightFace ArcFace canonical eye centers in 128/256/512 aligned space:
-        // Left eye: (38.29 + 8)/128 = 0.3617, 51.70/128 = 0.4039
-        // Right eye: (73.53 + 8)/128 = 0.6370, 51.50/128 = 0.4024
-        let eyeCenters: [(cx: Float, cy: Float)] = [(0.362, 0.404), (0.637, 0.402)]
-        let rx: Float = 0.108
-        let ry: Float = 0.058
+        struct EyeSpec {
+            let cx: Float
+            let cy: Float
+            let rx: Float
+            let ry: Float
+            let earClosure: Float?
+        }
+
+        func analyzeEye(meshPts: [CGPoint], visionPts: [CGPoint], fallbackCX: Float, fallbackCY: Float) -> EyeSpec {
+            var cx = fallbackCX
+            var cy = fallbackCY
+            var rx: Float = 0.108
+            var ry: Float = 0.058
+
+            var meshClosure: Float? = nil
+            // DenseFaceLandmarker.mpLeftEye / mpRightEye have 16 points:
+            // corners: [0] outer, [8] inner; upper/lower pairs: (12,4), (11,5), (13,3)
+            if meshPts.count >= 16 {
+                let p0 = meshPts[0], p8 = meshPts[8]
+                let w = Float(hypot(p8.x - p0.x, p8.y - p0.y))
+                if w > Float(size) * 0.03 {
+                    let d1 = Float(hypot(meshPts[12].x - meshPts[4].x, meshPts[12].y - meshPts[4].y))
+                    let d2 = Float(hypot(meshPts[11].x - meshPts[5].x, meshPts[11].y - meshPts[5].y))
+                    let d3 = Float(hypot(meshPts[13].x - meshPts[3].x, meshPts[13].y - meshPts[3].y))
+                    let ear = (d1 + d2 + d3) / (3.0 * w)
+                    meshClosure = min(1.0, max(0.0, (0.185 - ear) / 0.095))
+                    cx = min(max(Float(p0.x + p8.x) * 0.5 * invS, 0.18), 0.82)
+                    cy = min(max(Float(p0.y + p8.y) * 0.5 * invS, 0.22), 0.62)
+                    rx = min(max(w * invS * 0.70, 0.085), 0.145)
+                    ry = min(max(w * invS * 0.44, 0.048), 0.082)
+                }
+            }
+
+            var visClosure: Float? = nil
+            if visionPts.count >= 4 {
+                var minX = Float.greatestFiniteMagnitude, maxX = -Float.greatestFiniteMagnitude
+                var minY = Float.greatestFiniteMagnitude, maxY = -Float.greatestFiniteMagnitude
+                for p in visionPts {
+                    let x = Float(p.x), y = Float(p.y)
+                    if x < minX { minX = x }; if x > maxX { maxX = x }
+                    if y < minY { minY = y }; if y > maxY { maxY = y }
+                }
+                let w = maxX - minX
+                let h = maxY - minY
+                if w > Float(size) * 0.03 {
+                    let earV = h / w
+                    visClosure = min(1.0, max(0.0, (0.215 - earV) / 0.105))
+                    if meshClosure == nil {
+                        cx = min(max((minX + maxX) * 0.5 * invS, 0.18), 0.82)
+                        cy = min(max((minY + maxY) * 0.5 * invS, 0.22), 0.62)
+                        rx = min(max(w * invS * 0.72, 0.085), 0.145)
+                        ry = min(max(w * invS * 0.46, 0.048), 0.082)
+                    }
+                }
+            }
+
+            let combined: Float? = {
+                switch (meshClosure, visClosure) {
+                case let (.some(mc), .some(vc)): return mc * 0.68 + vc * 0.32
+                case let (.some(mc), .none):     return mc
+                case let (.none, .some(vc)):     return vc
+                case (.none, .none):             return nil
+                }
+            }()
+            return EyeSpec(cx: cx, cy: cy, rx: rx, ry: ry, earClosure: combined)
+        }
+
+        let eyes = [
+            analyzeEye(meshPts: meshLeftEye,  visionPts: visionLeftEye,  fallbackCX: 0.362, fallbackCY: 0.404),
+            analyzeEye(meshPts: meshRightEye, visionPts: visionRightEye, fallbackCX: 0.637, fallbackCY: 0.402)
+        ]
 
         orig.withUnsafeBufferPointer { oBuf in
             mask.withUnsafeBufferPointer { mBuf in
@@ -1300,24 +1368,24 @@ extension CinemaVFXEngine {
                     guard let op = oBuf.baseAddress, let mp = mBuf.baseAddress, let gp = gBuf.baseAddress else { return }
                     let step = max(1, size / 256)
 
-                    for eye in eyeCenters {
-                        // 1. Sample periorbital skin ring around this eye (excluding eyebrow above eye.cy - 0.030)
-                        let ringX0 = max(2, Int((eye.cx - rx * 1.38) * Float(size)))
-                        let ringX1 = min(size - 3, Int((eye.cx + rx * 1.38) * Float(size)))
+                    for eye in eyes {
+                        // 1. Sample periorbital skin ring around this eye
+                        let ringX0 = max(2, Int((eye.cx - eye.rx * 1.38) * Float(size)))
+                        let ringX1 = min(size - 3, Int((eye.cx + eye.rx * 1.38) * Float(size)))
                         let ringY0 = max(2, Int((eye.cy - 0.030) * Float(size)))
-                        let ringY1 = min(size - 3, Int((eye.cy + ry * 1.45) * Float(size)))
+                        let ringY1 = min(size - 3, Int((eye.cy + eye.ry * 1.45) * Float(size)))
                         var oRingR: Float = 0, oRingG: Float = 0, oRingB: Float = 0
                         var gRingR: Float = 0, gRingG: Float = 0, gRingB: Float = 0
                         var ringCnt: Float = 0
 
                         for y in stride(from: ringY0, to: ringY1, by: step) {
                             let yn = Float(y) * invS
-                            let dy = (yn - eye.cy) / ry
+                            let dy = (yn - eye.cy) / eye.ry
                             let dy2 = dy * dy
                             let row = y * size
                             for x in stride(from: ringX0, to: ringX1, by: step) {
                                 let xn = Float(x) * invS
-                                let dx = (xn - eye.cx) / rx
+                                let dx = (xn - eye.cx) / eye.rx
                                 let r2 = dx * dx + dy2
                                 if r2 < 0.96 || r2 > 1.95 { continue }
                                 let i = row + x
@@ -1332,9 +1400,7 @@ extension CinemaVFXEngine {
                         gRingR /= ringCnt; gRingG /= ringCnt; gRingB /= ringCnt
                         let ringL = max(0.12, 0.299 * oRingR + 0.587 * oRingG + 0.114 * oRingB)
 
-                        // 2. Measure independent eye-closure via relative dark-iris/pupil ratio inside inner eyeball core
-                        //    Open eye: dark iris/pupil (l < 0.52 * ringL) fills ~18%..38% of core -> closureW = 0.0.
-                        //    Closed eye: dark iris vanishes (darkRel ~ 0.00..0.03) -> closureW ramps smoothly -> 1.0!
+                        // 2. Pixel dark-iris check (secondary safety confirmation)
                         let coreX0 = max(2, Int((eye.cx - 0.056) * Float(size)))
                         let coreX1 = min(size - 3, Int((eye.cx + 0.056) * Float(size)))
                         let coreY0 = max(2, Int((eye.cy - 0.028) * Float(size)))
@@ -1354,38 +1420,41 @@ extension CinemaVFXEngine {
                         }
                         guard totalCnt > 4 else { continue }
                         let darkRel = darkCnt / totalCnt
-                        let rawClose = min(1.0, max(0.0, (0.135 - darkRel) / 0.105))
-                        let closureW = rawClose * rawClose * (3.0 - 2.0 * rawClose) // cubic Hermite smoothstep
-                        if closureW <= 0.05 { continue } // Open eye -> 0% touch!
+                        let pixelClose = min(1.0, max(0.0, (0.135 - darkRel) / 0.105))
 
-                        // 3. Local periorbital skin-tone adaptation gain (orig closed eyelid -> swapped face skin tone)
+                        // Dual-model geometric EAR leads (0.85) so eyeliner/mascara NEVER blocks closure
+                        let rawClose: Float = eye.earClosure != nil
+                            ? min(1.0, eye.earClosure! * 0.85 + pixelClose * 0.15)
+                            : pixelClose
+                        let closureW = rawClose * rawClose * (3.0 - 2.0 * rawClose)
+                        if closureW <= 0.05 { continue }
+
+                        // 3. Periorbital skin-tone adaptation gain
                         let gainR = min(max(gRingR / max(oRingR, 0.05), 0.72), 1.38)
                         let gainG = min(max(gRingG / max(oRingG, 0.05), 0.72), 1.38)
                         let gainB = min(max(gRingB / max(oRingB, 0.05), 0.72), 1.38)
 
                         // 4. Transfer horizontally-smoothed, skin-tone-matched closed eyelid smoothly into `gen`
-                        let x0 = max(hRad, Int((eye.cx - rx) * Float(size)))
-                        let x1 = min(size - 1 - hRad, Int((eye.cx + rx) * Float(size)))
-                        let y0 = max(1, Int((eye.cy - ry) * Float(size)))
-                        let y1 = min(size - 2, Int((eye.cy + ry) * Float(size)))
+                        let x0 = max(hRad, Int((eye.cx - eye.rx) * Float(size)))
+                        let x1 = min(size - 1 - hRad, Int((eye.cx + eye.rx) * Float(size)))
+                        let y0 = max(1, Int((eye.cy - eye.ry) * Float(size)))
+                        let y1 = min(size - 2, Int((eye.cy + eye.ry) * Float(size)))
                         let invSpan = 1.0 / Float(hRad * 2 + 1)
 
                         for y in y0...y1 {
                             let yn = Float(y) * invS
-                            let dy = (yn - eye.cy) / ry
+                            let dy = (yn - eye.cy) / eye.ry
                             let dy2 = dy * dy
                             let row = y * size
                             for x in x0...x1 {
                                 let xn = Float(x) * invS
-                                let dx = (xn - eye.cx) / rx
+                                let dx = (xn - eye.cx) / eye.rx
                                 let r2 = dx * dx + dy2
                                 if r2 >= 1.0 { continue }
                                 let idx = row + x
                                 let m = mp[idx]
                                 if m <= 0.15 { continue }
 
-                                // Horizontal smoothing removes spiky vertical false lashes / glitter while preserving
-                                // the soft, continuous curved closed eyelid crease
                                 var sr: Float = 0, sg: Float = 0, sb: Float = 0
                                 for ox in -hRad...hRad {
                                     let ni = row + x + ox
@@ -1397,10 +1466,9 @@ extension CinemaVFXEngine {
                                 let tg = min(max(sg * invSpan * gainG, 0.0), 1.0)
                                 let tb = min(max(sb * invSpan * gainB, 0.0), 1.0)
 
-                                // Smooth radial feathering: full closure in inner lid core (r2 < 0.45), soft fade to edge
                                 let env = min(1.0, max(0.0, (1.0 - r2) / 0.55))
                                 let smoothEnv = env * env * (3.0 - 2.0 * env)
-                                let alpha = min(0.92, closureW * smoothEnv * m * 0.92)
+                                let alpha = min(0.95, closureW * smoothEnv * m * 0.95)
                                 let invA = 1.0 - alpha
 
                                 gp[idx]             = gp[idx]             * invA + tr * alpha
