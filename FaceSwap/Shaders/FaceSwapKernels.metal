@@ -373,21 +373,23 @@ kernel void opticalFlowTemporalKernel(
 
     float effInvA;
     if (inInnerEyeball) {
-        float motionRelease = smoothstep(0.003f, 0.009f, flowErr);
-        effInvA = mix(min(baseInvA * 0.35f, 0.14f), 0.0f, motionRelease);
+        // Ultra-crisp inner eyeball: near-zero temporal lag so pupil & sclera NEVER jitter or smear
+        float motionRelease = smoothstep(0.002f, 0.007f, flowErr);
+        effInvA = mix(0.06f, 0.0f, motionRelease);
     } else if (inEyelidRim) {
-        // Eyelid & lash rim: smooth out 1-frame fake-lash shimmer while still releasing fast on blinks
-        float motionRelease = smoothstep(0.006f, 0.018f, flowErr);
-        float rimLock = clamp(max(baseInvA, 0.36f) + ganFlicker * 0.10f, 0.0f, 0.46f);
+        // Balanced eyelid & lash stabilization without ghosting
+        float motionRelease = smoothstep(0.005f, 0.015f, flowErr);
+        float rimLock = clamp(0.24f + ganFlicker * 0.10f, 0.0f, 0.34f);
         effInvA = mix(rimLock, 0.0f, motionRelease);
     } else if (inPhiltrumLipZone) {
-        // Stronger motion-compensated philtrum, lip & teeth-edge lock (0.50..0.62) -> zero lip jitter!
-        float motionRelease = smoothstep(0.009f, 0.026f, flowErr);
-        float staticLock = clamp(max(baseInvA, 0.50f) + ganFlicker * 0.12f, 0.0f, 0.62f);
+        // [v21.8] Crisp philtrum & lips: gentle 0.22..0.32 anti-flicker, releases fast -> ZERO blurry lips/nose!
+        float motionRelease = smoothstep(0.005f, 0.016f, flowErr);
+        float staticLock = clamp(0.22f + ganFlicker * 0.10f, 0.0f, 0.32f);
         effInvA = mix(staticLock, 0.0f, motionRelease);
     } else {
-        float motionRelease = smoothstep(0.010f, 0.032f, flowErr);
-        float staticLock = clamp(max(baseInvA, 0.46f) + ganFlicker * 0.12f, 0.0f, 0.58f);
+        // Nose, cheeks, jawline: clean 0.28..0.38 stabilization without smearing pores or nostrils
+        float motionRelease = smoothstep(0.007f, 0.022f, flowErr);
+        float staticLock = clamp(0.28f + ganFlicker * 0.10f, 0.0f, 0.38f);
         effInvA = mix(staticLock, 0.0f, motionRelease);
     }
 
