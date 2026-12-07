@@ -125,7 +125,7 @@ final class SwapViewModel: ObservableObject {
             o.xsegOcclusion = true
             o.bisenetRegion = true
             o.differencingMask = false
-            o.glassesReflection = true
+            o.glassesReflection = false // v19.4: Avoid stamping original sclera/catchlights onto swapped pupils (still ON in .glassesHair!)
             o.expressionRestorer = false
             o.expressionFactor = 0.65
             o.laplacianBlend = true
