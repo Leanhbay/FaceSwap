@@ -1,0 +1,2022 @@
+import Foundation
+import AVFoundation
+import CoreVideo
+import CoreImage
+import ImageIO
+import UIKit
+
+enum PipelineError: LocalizedError {
+    case noVideoTrack
+    case lowStorage
+    case readerFailed(String)
+    case writerFailed(String)
+    case exportFailed
+    case outputCorrupted
+    case cancelled
+
+    var errorDescription: String? {
+        switch self {
+        case .noVideoTrack: return "File này không có track video"
+        case .lowStorage: return "Bộ nhớ trống iPhone không đủ (cần trống ít nhất gấp 3 lần dung lượng video gốc)"
+        case .readerFailed(let s): return "Không đọc được video: \(s)"
+        case .writerFailed(let s): return "Không ghi được video: \(s)"
+        case .exportFailed: return "Ghép âm thanh thất bại"
+        case .outputCorrupted: return "File video xuất ra bị lỗi, vui lòng thử lại"
+        case .cancelled: return "Đã huỷ"
+        }
+    }
+}
+
+struct PoseReferenceFace {
+    let yawDeg: Double
+    let pitchDeg: Double
+    let embedding: [Float]
+    let geometry: FaceGeometryMetrics
+
+    init(yawDeg: Double, pitchDeg: Double, embedding: [Float], geometry: FaceGeometryMetrics = .neutral) {
+        self.yawDeg = yawDeg
+        self.pitchDeg = pitchDeg
+        self.embedding = embedding
+        self.geometry = geometry
+    }
+}
+
+/// Clean LiveFaceCam-parity options (NO auto-proportion warping!).
+enum RenderSpeedMode: Int, CaseIterable, Identifiable {
+    case turbo = 0        // Siêu tốc 3.5x (256px + skip 3 heavy CPU VFX)
+    case balanced = 1     // Cân bằng 2x (Song song ANE + BiSeNet thông minh + 512 cận mặt >= 340px)
+    case ultraQuality = 2 // Siêu nét 512 (Full 512 + full BiSeNet + vẫn giữ song song phần cứng)
+    var id: Int { rawValue }
+    var shortTitle: String {
+        switch self {
+        case .turbo:        return "Siêu tốc 3.5×"
+        case .balanced:     return "Cân bằng 2×"
+        case .ultraQuality: return "Siêu nét 512"
+        }
+    }
+}
+
+struct SwapOptions {
+    var speedMode: RenderSpeedMode = .balanced
+    var colorMatch: Bool = true
+    var detailBoost2x: Bool = false      // v13.1 Turbo Realism: 1-pass 256px VFX + Face-Only SPAN x4 (6x faster, zero 4-tile seam!)
+    var temporalSmooth: Bool = true      // Frame smoothing (anti-flicker)
+    var xsegOcclusion: Bool = true       // FaceFusion XSeg neural occluder
+    var bisenetRegion: Bool = true       // FaceFusion BiSeNet 19-class region parser
+    var preserveInnerMouth: Bool = true  // Keep original teeth/tongue/mouth natural
+    var restoreEyes: Bool = false        // v16.5 Pure Identity: OFF by default so target eyes NEVER overwrite source eyes!
+    var restoreEyesBlend: Float = 0.12   // Gentle catchlight blend when manually enabled
+    var contourMask: Bool = true         // Vision 76-point jawline/cheek/chin polygon mask
+    var textureTransfer: Float = 0.14    // v16.5 Pure Identity: subtle skin pore realism without ghosting target eyelids/lips
+    var laplacianBlend: Bool = true      // True 3-Level Laplacian Pyramid Multi-Band Blending
+    var opticalFlowSmooth: Bool = true   // Motion-compensated optical-flow temporal consistency
+    var twoPassTracking: Bool = true     // [v9.4] Two-Pass Bidirectional Zero-Phase Tracking & Gap Bridging
+    var dense68Landmarks: Bool = true    // FaceFusion 2DFAN4 68-point 3D facial landmarker
+    // v9.0 Full 20-Feature Cinema VFX Options
+    var motionBlurMatch: Bool = true     // [01] Directional shutter motion blur matching
+    var defocusMatch: Bool = true        // [02] Optical lens depth-of-field sharpness match
+    var spectralReGrain: Bool = true     // [03] Reality-referenced sensor ISO re-graining
+    var mklColorTransfer: Bool = true    // [04] DeepFaceLab MKL 3x3 covariance color transfer
+    var hdrWideGamut: Bool = true        // [05] Preserve Display P3 / Rec.709 color profile
+    var physicsRelighting: Bool = true   // [06] 2.5D cast-shadow & Cook-Torrance specular transfer
+    var glassesReflection: Bool = true   // [07] Preserve specular reflections on eyeglass lenses
+    var lipSaturationBoost: Float = 0.0  // [08] Per-part lip color saturation (-0.5..+0.5)
+    var makeupTransfer: Float = 0.08     // v16.5 Pure Identity: minimal lip chroma transfer (prevents lip shape bleed)
+    var gazeAlignment: Bool = false      // v16.5 Pure Identity: OFF by default (prevents target eye/nose-bridge overwrite)
+    var differencingMask: Bool = false   // [11] VisoMaster differencing mask for fine accessories
+    var autoRotation: Bool = true        // [12] Auto-rotate 90/180/270 deg for lying/tilted faces
+    var useCodeFormer: Bool = false      // v14.0 Lean Pro: opt-in when bundled
+    var codeFormerFidelity: Float = 0.68 // [13] CodeFormer fidelity weight w (0..1)
+    var identityAnchor: Bool = true      // [14] Closed-loop ArcFace identity drift guard
+    var sceneMarkers: [SceneMarker] = [] // [18] Per-scene keyframe markers
+    var faceEditor = FaceEditorParams()  // [20] Manual LivePortrait Face Editor controls
+    var faceDebugger: Bool = false       // FaceFusion Face Debugger overlay (boxes + landmarks)
+    var expressionRestorer: Bool = false // v16.5 Pure Identity: OFF when LivePortrait lp_* is not bundled (zero target-shadow bleed!)
+    var expressionFactor: Float = 0.65   // v16.8 LivePortrait 3-model sweet spot (natural 1:1 micro-expressions, zero warp!)
+    var expressionUpperFace: Bool = true // Restore eyes & brows
+    var expressionLowerFace: Bool = true // Restore mouth & chin
+    var frameEnhancer: Bool = false      // v14.0 Lean Pro: OFF by default for fast video (use for still photos or manual toggle)
+    var frameEnhancerBlend: Float = 0.45 // v13.1 Turbo Realism: Face-Only SPAN x4 crispness
+    var maskBlur: Float = 0.25           // Tight cinematic jaw/cheek feathering
+    var sharpenStrength: Float = 0.24
+    var enhancerBlend: Float = 0.48      // v16.6 Ultra-Detail Pure Identity: razor-sharp 512px eyes/pores without FFHQ identity drift!
+    var skinSmoothing: Float = 0.0       // 0..1
+    var faceBrightness: Float = 0.0      // -0.5..+0.5
+    var faceWarmth: Float = 0.0          // -0.5..+0.5
+    var blendStrength: Double = 1.00
+    var maxDimension: CGFloat = 1920
+    var trimStartSeconds: Double = 0.0
+    var trimEndSeconds: Double = 0.0
+}
+
+struct PipelineProgress {
+    let fraction: Double
+    let currentFrame: Int
+    let totalFrames: Int
+    let etaSeconds: Double?
+    let thermalWarning: Bool
+}
+
+struct FaceTarget {
+    var startTime: CMTime
+    var normalizedBox: CGRect
+    var embedding: [Float]
+    var sourcePoses: [PoseReferenceFace] = []
+}
+
+final class TargetTracker {
+    private var boxes: [CGRect?]
+    private var lastSeenBoxes: [CGRect?]
+    private var lastFaces: [DetectedFace?]
+    private var lastSmoothPoints: [[CGPoint]?]
+    private var lastEyeDist: [CGFloat?]
+    private var lastRollRad: [CGFloat?]
+    private var kalmanBoxes: [KalmanBox2D]
+    private var euroFilters: [FSOneEuroFilterBridge]
+    private var landmarkHistory3: [[[CGPoint]]]
+    private var misses: [Int]
+    private let embeddings: [[Float]]
+    private var trackletEmbeddings: [[Float]]
+    // v10.0: Multi-Pose Tracklet Bank (up to 6 diverse-angle embeddings per target for long-video Re-ID!)
+    private var poseBank: [[[Float]]]
+    private let seedNormBoxes: [CGRect]
+
+    init(targets: [FaceTarget]) {
+        boxes = targets.map { _ -> CGRect? in nil }
+        lastSeenBoxes = targets.map { _ -> CGRect? in nil }
+        lastFaces = targets.map { _ -> DetectedFace? in nil }
+        lastSmoothPoints = targets.map { _ -> [CGPoint]? in nil }
+        lastEyeDist = targets.map { _ -> CGFloat? in nil }
+        lastRollRad = targets.map { _ -> CGFloat? in nil }
+        kalmanBoxes = targets.map { _ in KalmanBox2D() }
+        // Tighter One-Euro cutoff eliminates micro-jitter while keeping fast head turns responsive
+        euroFilters = targets.map { _ in FSOneEuroFilterBridge(pointCount: 5, minCutoff: 2.20, beta: 0.35) }
+        landmarkHistory3 = targets.map { _ in [] }
+        misses = targets.map { _ in 0 }
+        embeddings = targets.map { $0.embedding }
+        trackletEmbeddings = targets.map { $0.embedding }
+        poseBank = targets.map { $0.embedding.isEmpty ? [] : [$0.embedding] }
+        seedNormBoxes = targets.map { $0.normalizedBox }
+    }
+
+    /// True when at least one tracked target can safely coast across a 1-10 frame detection drop.
+    var hasCoastableTargets: Bool {
+        for t in 0..<boxes.count {
+            if misses[t] < 8, lastFaces[t] != nil, lastSmoothPoints[t] != nil { return true }
+        }
+        return false
+    }
+
+    /// Predicted Kalman bounding boxes for active targets (used as ROI rescue hints in FaceDetector).
+    var predictedBoxes: [CGRect] {
+        boxes.compactMap { $0 }
+    }
+
+    /// Resets all temporal tracker states cleanly on a detected scene cut.
+    func resetAll() {
+        for t in 0..<boxes.count {
+            boxes[t] = nil
+            lastFaces[t] = nil
+            lastSmoothPoints[t] = nil
+            lastEyeDist[t] = nil
+            lastRollRad[t] = nil
+            misses[t] = 0
+            kalmanBoxes[t].reset()
+            euroFilters[t].reset()
+            landmarkHistory3[t].removeAll(keepingCapacity: true)
+        }
+    }
+
+    /// v12.5: Keeps Pass-2 live tracker warm from Two-Pass preMatches so if a gap ever falls through,
+    /// tracker immediately coasts seamlessly instead of dropping the swapped face for 1-N frames!
+    func syncFromPreScan(_ preMatches: [PreScannedTargetMatch]) {
+        for pm in preMatches {
+            let t = pm.targetIndex
+            guard t >= 0, t < boxes.count else { continue }
+            boxes[t] = pm.face.box
+            lastSeenBoxes[t] = pm.face.box
+            lastFaces[t] = pm.face
+            lastSmoothPoints[t] = pm.smoothPoints
+            misses[t] = 0
+            // v15.5: Keep Kalman & One-Euro warm so any Pass 1 -> Pass 2 fallback has zero 1-frame jump!
+            _ = kalmanBoxes[t].update(box: pm.face.box)
+            if pm.smoothPoints.count >= 5 {
+                let nsPts = pm.smoothPoints.map { NSValue(cgPoint: $0) }
+                _ = euroFilters[t].filterPoints(nsPts, dt: 1.0 / 30.0)
+                let dx = pm.smoothPoints[1].x - pm.smoothPoints[0].x
+                let dy = pm.smoothPoints[1].y - pm.smoothPoints[0].y
+                let ed = hypot(dx, dy)
+                if ed > 4.0 {
+                    lastEyeDist[t] = ed
+                    lastRollRad[t] = atan2(dy, dx)
+                }
+            }
+        }
+    }
+
+    func update(faces: [DetectedFace],
+                dt: Double,
+                frameWidth: Int,
+                frameHeight: Int,
+                framePtr: UnsafePointer<UInt8>,
+                bpr: Int,
+                recognizer: ArcFace?,
+                camDx: CGFloat = 0,
+                camDy: CGFloat = 0) -> [(targetIndex: Int, face: DetectedFace, smoothPoints: [CGPoint], coastFade: Double, isRealDetection: Bool)] {
+        // v9.5: BoT-SORT Camera Motion Compensation (CMC) before association
+        if abs(camDx) > 0.5 || abs(camDy) > 0.5 {
+            for t in 0..<boxes.count {
+                kalmanBoxes[t].applyCameraShift(dx: camDx, dy: camDy)
+                if let b = boxes[t] { boxes[t] = b.offsetBy(dx: camDx, dy: camDy) }
+            }
+        }
+
+        var result: [(targetIndex: Int, face: DetectedFace, smoothPoints: [CGPoint], coastFade: Double, isRealDetection: Bool)] = []
+        var faceEmbeddings: [Int: [Float]] = [:]
+
+        func embeddingForFace(_ idx: Int) -> [Float]? {
+            if let cached = faceEmbeddings[idx] { return cached }
+            guard let rec = recognizer else { return nil }
+            let face = faces[idx]
+            guard let toFace = FaceAlign.similarity(from: face.points, to: FaceAlign.template(size: ArcFace.inputSize)) else { return nil }
+            var crop = [Float](repeating: 0, count: ArcFace.inputSize * ArcFace.inputSize * 3)
+            ImageOps.warpToFace(base: framePtr, srcWidth: frameWidth, srcHeight: frameHeight, srcBPR: bpr,
+                                dstToSrc: toFace.inverse(), size: ArcFace.inputSize, out: &crop)
+            guard let emb = try? rec.embedding(planarRGB: crop) else { return nil }
+            faceEmbeddings[idx] = emb
+            return emb
+        }
+
+        // v9.5: Global Optimal Hungarian Assignment fusing IoU/Motion + ArcFace Seed & Tracklet Gallery Re-ID!
+        var assignedFace = [Int](repeating: -1, count: boxes.count)
+        let isMultiPerson = (boxes.count > 1 || faces.count > 1)
+        if !faces.isEmpty && !boxes.isEmpty {
+            let invalidCost: Float = 100.0
+            var costMatrix = [[Float]](repeating: [Float](repeating: invalidCost, count: faces.count), count: boxes.count)
+
+            for t in 0..<boxes.count {
+                let hasSeed = !embeddings[t].isEmpty
+                let hasTracklet = !trackletEmbeddings[t].isEmpty
+                // v10.5: Prefer active box -> lastSeenBox (never lost on long videos!) -> seedNormBox
+                let priorBox: CGRect? = boxes[t] ?? lastSeenBoxes[t] ?? {
+                    let nb = seedNormBoxes[t]
+                    guard nb.width > 0.01 && nb.height > 0.01 else { return nil }
+                    return CGRect(x: nb.origin.x * CGFloat(frameWidth),
+                                  y: nb.origin.y * CGFloat(frameHeight),
+                                  width: nb.width * CGFloat(frameWidth),
+                                  height: nb.height * CGFloat(frameHeight))
+                }()
+
+                for d in 0..<faces.count {
+                    let f = faces[d]
+                    var motionCost: Float = 1.0
+                    var iouVal: Float = 0.0
+                    var hasSpatialGate = false
+
+                    if let known = priorBox {
+                        iouVal = Float(TargetTracker.iou(known, f.box))
+                        let dist = hypot(f.center.x - known.midX, f.center.y - known.midY)
+                        let refDim = max(known.width, known.height, 1.0)
+                        let normDist = Float(dist / (refDim * 2.5))
+                        let sizeRatio = Float(min(f.box.width, known.width) / max(1.0, max(f.box.width, known.width)))
+                        if iouVal > 0.06 || (normDist < 1.0 && sizeRatio > 0.35) {
+                            hasSpatialGate = true
+                            motionCost = min(1.0, (1.0 - iouVal) * 0.55 + min(1.0, normDist) * 0.45)
+                        }
+                    }
+
+                    // Always compute ArcFace similarity on multi-person frames or when spatial lock is uncertain
+                    var appCost: Float = 0.45
+                    var simMax: Float = -1.0
+                    let needReID = isMultiPerson || !hasSpatialGate
+                    if needReID && (hasSeed || hasTracklet || !poseBank[t].isEmpty), let emb = embeddingForFace(d) {
+                        if hasSeed { simMax = max(simMax, MLUtil.cosine(embeddings[t], emb)) }
+                        if hasTracklet { simMax = max(simMax, MLUtil.cosine(trackletEmbeddings[t], emb)) }
+                        for bankEmb in poseBank[t] {
+                            simMax = max(simMax, MLUtil.cosine(bankEmb, emb))
+                        }
+                        appCost = max(0.0, min(1.0, 1.0 - simMax))
+                    }
+
+                    // v10.6 Background-Face Anti-Hijack Guard:
+                    // When we have a known foreground box, NEVER jump onto a tiny/distant background face with low Re-ID!
+                    let isTinyBackgroundMismatch: Bool = {
+                        guard let known = priorBox else { return false }
+                        let sr = min(f.box.width, known.width) / max(1.0, max(f.box.width, known.width))
+                        let dist = hypot(f.center.x - known.midX, f.center.y - known.midY)
+                        let farAndTiny = (sr < 0.32 || dist > max(known.width, known.height) * 2.8)
+                        return farAndTiny && (simMax >= 0 && simMax < 0.24)
+                    }()
+
+                    if !isMultiPerson {
+                        if hasSpatialGate {
+                            costMatrix[t][d] = simMax >= 0 ? (0.65 * motionCost + 0.35 * appCost) : (motionCost * 0.80)
+                        } else if !isTinyBackgroundMismatch && (simMax >= -0.10 || !hasSeed) {
+                            costMatrix[t][d] = min(0.85, 0.15 + 0.65 * appCost)
+                        }
+                    } else if boxes.count == 1 {
+                        // v10.6: User selected 1 target while extra background faces exist -> prefer size/spatial consistency + ReID,
+                        // and NEVER hijack onto a tiny background face!
+                        if isTinyBackgroundMismatch {
+                            // Leave invalidCost so tracker coasts main subject instead of jumping to background person!
+                        } else if hasSpatialGate {
+                            costMatrix[t][d] = simMax >= 0 ? (0.52 * motionCost + 0.48 * appCost) : (motionCost * 0.85)
+                        } else if simMax >= 0.06 {
+                            costMatrix[t][d] = min(0.92, 0.20 + 0.75 * appCost)
+                        }
+                    } else {
+                        // Multi-target: NEVER reject spatial lock (iou > 0.18) on profile/expression dips; allow 0.08 re-acquire!
+                        if iouVal > 0.18 {
+                            costMatrix[t][d] = simMax >= 0 ? (0.50 * motionCost + 0.50 * appCost) : motionCost
+                        } else if hasSpatialGate && (simMax >= 0.04 || simMax < 0) {
+                            costMatrix[t][d] = simMax >= 0 ? (0.45 * motionCost + 0.55 * appCost) : motionCost
+                        } else if simMax >= 0.08 {
+                            costMatrix[t][d] = min(0.94, 0.18 + 0.78 * appCost)
+                        }
+                    }
+                }
+            }
+
+            let pairs = HungarianMatcher.solve(costMatrix: costMatrix)
+            for pair in pairs {
+                let c = costMatrix[pair.row][pair.col]
+                if c < 0.98 {
+                    assignedFace[pair.row] = pair.col
+                }
+            }
+        }
+
+        for t in 0..<boxes.count {
+            let best = assignedFace[t]
+            if best >= 0 {
+                let f = faces[best]
+                // Update Tracklet EMA Re-ID Gallery on clear near-frontal frames (RTAT principle)
+                if abs(f.yawDeg) < 35.0, let emb = embeddingForFace(best) {
+                    if trackletEmbeddings[t].count == emb.count {
+                        var sumSq: Float = 0
+                        var updated = [Float](repeating: 0, count: emb.count)
+                        for k in 0..<emb.count {
+                            let v = trackletEmbeddings[t][k] * 0.85 + emb[k] * 0.15
+                            updated[k] = v; sumSq += v * v
+                        }
+                        let invNorm = 1.0 / max(sqrt(sumSq), 1e-6)
+                        for k in 0..<emb.count { updated[k] *= invNorm }
+                        trackletEmbeddings[t] = updated
+                        if poseBank[t].count < 6 {
+                            let maxBankSim = poseBank[t].map { MLUtil.cosine($0, emb) }.max() ?? 0
+                            if maxBankSim > 0.32 && maxBankSim < 0.84 {
+                                poseBank[t].append(emb)
+                            }
+                        }
+                    } else {
+                        trackletEmbeddings[t] = emb
+                        if poseBank[t].isEmpty { poseBank[t].append(emb) }
+                    }
+                }
+                if let prevBox = boxes[t] {
+                    let jumpDist = hypot(f.center.x - prevBox.midX, f.center.y - prevBox.midY)
+                    if jumpDist > max(prevBox.width, prevBox.height) * 2.2 {
+                        euroFilters[t].reset()
+                        landmarkHistory3[t].removeAll(keepingCapacity: true)
+                        lastEyeDist[t] = nil
+                    }
+                }
+                // v17.0 Zero-Lag Spike-Only Filter: tracks real head turns with 0-frame lag while rejecting single-frame glitch spikes!
+                var stabilizedRaw = f.points
+                if f.points.count == 5 {
+                    landmarkHistory3[t].append(f.points)
+                    if landmarkHistory3[t].count > 3 { landmarkHistory3[t].removeFirst() }
+                    if landmarkHistory3[t].count == 3 {
+                        let p0 = landmarkHistory3[t][0], p1 = landmarkHistory3[t][1], p2 = landmarkHistory3[t][2]
+                        let faceScale = max(24.0, max(f.box.width, f.box.height))
+                        let spikeThresh = max(4.5, faceScale * 0.045)
+                        for k in 0..<5 {
+                            let predX = 2.0 * p1[k].x - p0[k].x
+                            let predY = 2.0 * p1[k].y - p0[k].y
+                            let err = hypot(p2[k].x - predX, p2[k].y - predY)
+                            if err > spikeThresh {
+                                let xs = [p0[k].x, p1[k].x, p2[k].x].sorted()
+                                let ys = [p0[k].y, p1[k].y, p2[k].y].sorted()
+                                stabilizedRaw[k] = CGPoint(x: xs[1], y: ys[1])
+                            }
+                        }
+                    }
+                }
+                let nsPts = stabilizedRaw.map { NSValue(cgPoint: $0) }
+                var filtered = euroFilters[t].filterPoints(nsPts, dt: max(dt, 1.0 / 60.0)).map { $0.cgPointValue }
+
+                // Scale-lock stabilizer: prevents inter-ocular distance pulsing ("co giãn" / breathing face!)
+                if filtered.count >= 5 {
+                    let curEye = hypot(filtered[1].x - filtered[0].x, filtered[1].y - filtered[0].y)
+                    if curEye > 4.0 {
+                        if let prevEye = lastEyeDist[t], prevEye > 4.0 {
+                            let ratio = curEye / prevEye
+                            // Clamp per-frame scale change to +-3.5% unless big zoom/scene jump
+                            if ratio > 0.72 && ratio < 1.38 {
+                                let clampedRatio = min(max(ratio, 0.90), 1.10)
+                                let targetEye = prevEye * clampedRatio
+                                let scaleAdj = targetEye / curEye
+                                var cx: CGFloat = 0, cy: CGFloat = 0
+                                for pt in filtered { cx += pt.x; cy += pt.y }
+                                cx /= CGFloat(filtered.count); cy /= CGFloat(filtered.count)
+                                filtered = filtered.map {
+                                    CGPoint(x: cx + ($0.x - cx) * scaleAdj, y: cy + ($0.y - cy) * scaleAdj)
+                                }
+                                lastEyeDist[t] = prevEye * 0.35 + targetEye * 0.65
+                            } else {
+                                lastEyeDist[t] = curEye
+                            }
+                        } else {
+                            lastEyeDist[t] = curEye
+                        }
+                    }
+                    // v15.5 Roll Angle Clamp: suppresses spurious 1-frame rotational twist when hair/glasses occlude one eye!
+                    let rdx = filtered[1].x - filtered[0].x
+                    let rdy = filtered[1].y - filtered[0].y
+                    let curRoll = atan2(rdy, rdx)
+                    if let prevRoll = lastRollRad[t] {
+                        var dRoll = curRoll - prevRoll
+                        while dRoll > .pi { dRoll -= 2.0 * .pi }
+                        while dRoll < -.pi { dRoll += 2.0 * .pi }
+                        if abs(dRoll) > 0.20 && abs(dRoll) < 0.55 {
+                            let clampedDelta = min(max(dRoll, -0.20), 0.20)
+                            let corr = clampedDelta - dRoll
+                            let cA = cos(corr), sA = sin(corr)
+                            var rcx: CGFloat = 0, rcy: CGFloat = 0
+                            for pt in filtered { rcx += pt.x; rcy += pt.y }
+                            rcx /= CGFloat(filtered.count); rcy /= CGFloat(filtered.count)
+                            filtered = filtered.map { pt in
+                                let px = pt.x - rcx, py = pt.y - rcy
+                                return CGPoint(x: rcx + px * cA - py * sA, y: rcy + px * sA + py * cA)
+                            }
+                            lastRollRad[t] = prevRoll + clampedDelta
+                        } else {
+                            lastRollRad[t] = curRoll
+                        }
+                    } else {
+                        lastRollRad[t] = curRoll
+                    }
+                }
+
+                let updatedBox = misses[t] > 0 ? kalmanBoxes[t].reacquire(box: f.box, missedFrames: misses[t]) : kalmanBoxes[t].update(box: f.box)
+                boxes[t] = updatedBox
+                lastSeenBoxes[t] = updatedBox
+                lastFaces[t] = f
+                lastSmoothPoints[t] = filtered
+                misses[t] = 0
+                result.append((targetIndex: t, face: f, smoothPoints: filtered, coastFade: 1.0, isRealDetection: true))
+            } else {
+                misses[t] += 1
+                // v15.0 Anti-Ghost Coasting: max 5 frames with damped velocity so fast head turns NEVER stamp a ghost face!
+                if misses[t] <= 8, let lf = lastFaces[t], let lp = lastSmoothPoints[t] {
+                    let prevBox = boxes[t] ?? lf.box
+                    let predBox = kalmanBoxes[t].predict() ?? prevBox
+                    let maxStep = max(prevBox.width, prevBox.height) * 0.12
+                    let dx = min(max(predBox.midX - prevBox.midX, -maxStep), maxStep) * 0.65
+                    let dy = min(max(predBox.midY - prevBox.midY, -maxStep), maxStep) * 0.65
+                    let clampedBox = prevBox.offsetBy(dx: dx, dy: dy)
+                    let shiftPt: (CGPoint) -> CGPoint = { CGPoint(x: $0.x + dx, y: $0.y + dy) }
+                    let shiftedPts = lp.map(shiftPt)
+                    let shiftedFace = DetectedFace(
+                        box: clampedBox,
+                        points: lf.points.map(shiftPt),
+                        contourPoints: lf.contourPoints.map(shiftPt),
+                        innerMouthPoints: lf.innerMouthPoints.map(shiftPt),
+                        leftEyePoints: lf.leftEyePoints.map(shiftPt),
+                        rightEyePoints: lf.rightEyePoints.map(shiftPt),
+                        expression: lf.expression,
+                        geometry: lf.geometry,
+                        score: lf.score,
+                        yawDeg: lf.yawDeg,
+                        pitchDeg: lf.pitchDeg
+                    )
+                    boxes[t] = clampedBox
+                    lastFaces[t] = shiftedFace
+                    lastSmoothPoints[t] = shiftedPts
+                    let fade = max(0.45, 1.0 - Double(misses[t] - 1) * 0.08)
+                    result.append((targetIndex: t, face: shiftedFace, smoothPoints: shiftedPts, coastFade: fade, isRealDetection: false))
+                } else if misses[t] > 12 {
+                    boxes[t] = nil; lastFaces[t] = nil; lastSmoothPoints[t] = nil; lastEyeDist[t] = nil; lastRollRad[t] = nil
+                    kalmanBoxes[t].reset()
+                    euroFilters[t].reset()
+                }
+            }
+        }
+        return result
+    }
+
+    func headVelocity(for targetIndex: Int) -> (vx: CGFloat, vy: CGFloat) {
+        guard targetIndex >= 0, targetIndex < kalmanBoxes.count else { return (0, 0) }
+        return kalmanBoxes[targetIndex].velocity
+    }
+
+    static func iou(_ a: CGRect, _ b: CGRect) -> CGFloat {
+        let inter = a.intersection(b)
+        guard !inter.isNull, inter.width > 0, inter.height > 0 else { return 0 }
+        let i = inter.width * inter.height
+        let u = a.width * a.height + b.width * b.height - i
+        return u > 0 ? i / u : 0
+    }
+}
+
+final class VideoPipeline {
+    private let detector = FaceDetector()
+    private let metalProcessor = MetalFaceProcessor()
+    private let ciContext = CIContext(options: [.useSoftwareRenderer: false, .cacheIntermediates: false])
+    private let cpuCIContext = CIContext(options: [.useSoftwareRenderer: true, .cacheIntermediates: false])
+
+    private func renderCI(_ image: CIImage, to dst: CVPixelBuffer, bounds: CGRect) {
+        let cs = CGColorSpaceCreateDeviceRGB()
+        let _: Void = BackgroundRenderManager.shared.runWithGPUCheck(
+            gpu: { self.ciContext.render(image, to: dst, bounds: bounds, colorSpace: cs) },
+            cpu: { self.cpuCIContext.render(image, to: dst, bounds: bounds, colorSpace: cs) }
+        )
+    }
+
+    private static func sampleFrameLuma(ptr: UnsafePointer<UInt8>, outW: Int, outH: Int, bpr: Int) -> [Float] {
+        var curLuma = [Float]()
+        curLuma.reserveCapacity(256)
+        let stepX = max(1, outW / 16)
+        let stepY = max(1, outH / 16)
+        let inv255: Float = 1.0 / 255.0
+        for sy in 0..<16 {
+            let py = min(outH - 1, sy * stepY)
+            let row = py * bpr
+            for sx in 0..<16 {
+                let px = min(outW - 1, sx * stepX) * 4
+                let bVal: Float = Float(ptr[row + px]) * 0.114
+                let gVal: Float = Float(ptr[row + px + 1]) * 0.587
+                let rVal: Float = Float(ptr[row + px + 2]) * 0.299
+                curLuma.append((bVal + gVal + rVal) * inv255)
+            }
+        }
+        return curLuma
+    }
+
+    private let cancelLock = NSLock()
+    private var _isCancelled = false
+    var isCancelled: Bool {
+        get {
+            cancelLock.lock()
+            defer { cancelLock.unlock() }
+            return _isCancelled
+        }
+        set {
+            cancelLock.lock()
+            _isCancelled = newValue
+            cancelLock.unlock()
+        }
+    }
+
+    func process(inputURL: URL,
+                 outputURL: URL,
+                 sourcePoses: [PoseReferenceFace],
+                 targets: [FaceTarget],
+                 options: SwapOptions = SwapOptions(),
+                 progress: @escaping (PipelineProgress) -> Void) async throws {
+
+        try checkStorageSpace(for: inputURL)
+
+        let asset = AVURLAsset(url: inputURL)
+        guard let videoTrack = try await asset.loadTracks(withMediaType: .video).first else {
+            throw PipelineError.noVideoTrack
+        }
+
+        let naturalSize = try await videoTrack.load(.naturalSize)
+        let preferred = try await videoTrack.load(.preferredTransform)
+        let nominalFPS = max(try await videoTrack.load(.nominalFrameRate), 24)
+        let fullDur = CMTimeGetSeconds(try await asset.load(.duration))
+
+        let maxClipSeconds = 300.0
+        let trimStart = max(0.0, min(options.trimStartSeconds, max(0, fullDur - 0.5)))
+        let rawEnd = (options.trimEndSeconds > trimStart + 0.3) ? min(options.trimEndSeconds, fullDur) : fullDur
+        let trimEnd = min(rawEnd, trimStart + maxClipSeconds)
+        let clipDuration = max(0.5, trimEnd - trimStart)
+        let clipRange = CMTimeRange(
+            start: CMTime(seconds: trimStart, preferredTimescale: 600),
+            duration: CMTime(seconds: clipDuration, preferredTimescale: 600)
+        )
+
+        let exif = VideoPipeline.exifOrientation(preferred)
+        let rotated = (exif == .left || exif == .right || exif == .leftMirrored || exif == .rightMirrored)
+        let baseW = abs(rotated ? naturalSize.height : naturalSize.width)
+        let baseH = abs(rotated ? naturalSize.width : naturalSize.height)
+
+        var scale: CGFloat = 1
+        let longest = max(baseW, baseH)
+        if options.maxDimension > 0 && longest > options.maxDimension {
+            scale = options.maxDimension / longest
+        }
+        let outW = max(2, Int((baseW * scale).rounded()) & ~1)
+        let outH = max(2, Int((baseH * scale).rounded()) & ~1)
+
+        // Load LiveFaceCam HyperSwap 256 (preferred) or InSwapper 128 fallback
+        let hyperSwapper: HyperSwapper? = HyperSwapper.makeBestAvailable()
+        let classicSwapper: FaceSwapper? = (hyperSwapper == nil)
+            ? (try? FaceSwapper(swapperURL: try req(FaceModels.swapper, "inswapper"), emapURL: try req(FaceModels.emap, "emap.bin")))
+            : nil
+        guard hyperSwapper != nil || classicSwapper != nil else {
+            throw ModelError.missing("hyperswap_256")
+        }
+        let recognizer = try? ArcFace(url: try req(FaceModels.recognizer, "w600k_r50"))
+        let codeFormer: CodeFormerRestorer? = (options.useCodeFormer && FaceModels.codeFormer != nil) ? (try? CodeFormerRestorer(url: FaceModels.codeFormer!)) : nil
+        let enhancer: FaceEnhancer? = (codeFormer == nil && options.enhancerBlend > 0.05 && FaceModels.enhancer != nil)
+            ? (try? FaceEnhancer(url: FaceModels.enhancer!))
+            : nil
+
+        struct PreparedSource {
+            let poses: [PoseReferenceFace]
+            let nsEmbs: [[NSNumber]]
+            let nsYaws: [NSNumber]
+            let nsPitches: [NSNumber]
+            let baseEmb: [Float]
+            let classicLatent: [Float]
+        }
+        let targetSources: [PreparedSource] = targets.map { t in
+            let p = t.sourcePoses.isEmpty ? sourcePoses : t.sourcePoses
+            let emb = p.first?.embedding ?? []
+            return PreparedSource(
+                poses: p,
+                nsEmbs: p.map { $0.embedding.map { NSNumber(value: $0) } },
+                nsYaws: p.map { NSNumber(value: $0.yawDeg) },
+                nsPitches: p.map { NSNumber(value: $0.pitchDeg) },
+                baseEmb: emb,
+                classicLatent: classicSwapper?.latent(from: emb) ?? []
+            )
+        }
+
+        // FaceFusion Composable Mask Engine (Box Mask + XSeg Occluder + BiSeNet 19-Class Parser)
+        let masker = FaceFusionMasker()
+        let landmarker68: DenseFaceLandmarker? = options.dense68Landmarks ? DenseFaceLandmarker() : nil
+        let expressionRestorer: ExpressionRestorer? = options.expressionRestorer ? ExpressionRestorer() : nil
+        let frameEnhancer: FrameEnhancer? = (options.frameEnhancer && options.frameEnhancerBlend > 0.01) ? FrameEnhancer() : nil
+        let ellipse256 = FaceFusionMasker.createBoxMask(size: 256, blur: options.maskBlur, paddingPct: 2)
+        let ellipse512 = FaceFusionMasker.createBoxMask(size: 512, blur: options.maskBlur, paddingPct: 2)
+        let ellipse128 = Self.liveFaceCamEllipseMask(size: 128)
+        var orig256 = [Float](repeating: 0, count: 256 * 256 * 3)
+        var orig512 = [Float](repeating: 0, count: 512 * 512 * 3)
+        var orig128 = [Float](repeating: 0, count: 128 * 128 * 3)
+
+        let reader = try AVAssetReader(asset: asset)
+        reader.timeRange = clipRange
+        let videoOut = AVAssetReaderTrackOutput(
+            track: videoTrack,
+            outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+        )
+        videoOut.alwaysCopiesSampleData = false
+        guard reader.canAdd(videoOut) else { throw PipelineError.readerFailed("canAdd = false") }
+        reader.add(videoOut)
+
+        let tempURL = outputURL.deletingLastPathComponent().appendingPathComponent("video_part_\(UUID().uuidString).mp4")
+        try? FileManager.default.removeItem(at: tempURL)
+        let writer = try AVAssetWriter(outputURL: tempURL, fileType: .mp4)
+        writer.shouldOptimizeForNetworkUse = true
+
+        let bitrate = max(8_000_000, Int(Double(outW * outH) * 0.22))
+        var settings: [String: Any] = [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: outW,
+            AVVideoHeightKey: outH,
+            AVVideoCompressionPropertiesKey: [
+                AVVideoAverageBitRateKey: bitrate,
+                AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
+                AVVideoMaxKeyFrameIntervalKey: 60
+            ]
+        ]
+        if options.hdrWideGamut {
+            settings[AVVideoColorPropertiesKey] = [
+                AVVideoColorPrimariesKey: AVVideoColorPrimaries_P3_D65,
+                AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2,
+                AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2
+            ]
+        }
+        let writerInput = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
+        writerInput.expectsMediaDataInRealTime = false
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(
+            assetWriterInput: writerInput,
+            sourcePixelBufferAttributes: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferWidthKey as String: outW,
+                kCVPixelBufferHeightKey as String: outH,
+                kCVPixelBufferIOSurfacePropertiesKey as String: [:]
+            ]
+        )
+        guard writer.canAdd(writerInput) else { throw PipelineError.writerFailed("canAdd = false") }
+        writer.add(writerInput)
+
+        let totalFrames = max(1, Int((clipDuration * Double(nominalFPS)).rounded()))
+        let nominalDt = 1.0 / Double(nominalFPS)
+        let startWallTime = Date()
+        let bounds = CGRect(x: 0, y: 0, width: outW, height: outH)
+
+        // v9.4: Pass 1 — Fast Bidirectional Zero-Phase Trajectory Pre-Scan (0% -> 16% progress)
+        var preScannedFrames: [[PreScannedTargetMatch]]? = nil
+        if options.twoPassTracking && !targets.isEmpty {
+            preScannedFrames = try await runPass1PreScan(
+                asset: asset, videoTrack: videoTrack, clipRange: clipRange,
+                exif: exif, scale: scale, outW: outW, outH: outH, bounds: bounds,
+                nominalDt: nominalDt, totalFrames: totalFrames,
+                targets: targets, recognizer: recognizer, options: options,
+                progress: progress
+            )
+        }
+
+        guard writer.startWriting() else { throw PipelineError.writerFailed(writer.error?.localizedDescription ?? "startWriting") }
+        writer.startSession(atSourceTime: .zero)
+        guard reader.startReading() else { throw PipelineError.readerFailed(reader.error?.localizedDescription ?? "startReading") }
+
+        let tracker = TargetTracker(targets: targets)
+        let lightingStabilizer = TemporalLightingStabilizer()
+        let cameraMotion = CameraMotionEstimator()
+        var prevFaceCache: [Int: [Float]] = [:]
+        var prevOrigCache: [Int: [Float]] = [:]
+        var prevMaskCache: [Int: [Float]] = [:]
+        var cleanOrigCache: [Int: [Float]] = [:]
+        var use512State: [Int: Bool] = [:]
+        var prevBiRegionCache: [Int: [Float]] = [:]
+        var prevBiMouthCache: [Int: [Float]] = [:]
+        let aneQueue = DispatchQueue(label: "com.faceswap.ane.parallel", qos: .userInitiated, attributes: .concurrent)
+        // v19.2 Max-Speed: Async double-buffered H.264/HEVC encode queue overlaps VideoToolbox encoding with next-frame AI!
+        let encodeQueue = DispatchQueue(label: "com.faceswap.video.encode", qos: .userInitiated)
+        let encodeSem = DispatchSemaphore(value: 2)
+        let encodeGroup = DispatchGroup()
+        let encodeLock = NSLock()
+        var encodeError: Error? = nil
+        var prevFrameLumaSample: [Float] = []
+        metalProcessor.resetColorTemporalState()
+        var frameIndex = 0
+        var lastOutPTS: CMTime = .invalid
+
+        while reader.status == .reading {
+            if isCancelled {
+                encodeGroup.wait()
+                reader.cancelReading(); writer.cancelWriting()
+                try? FileManager.default.removeItem(at: tempURL)
+                throw PipelineError.cancelled
+            }
+            guard let sample = videoOut.copyNextSampleBuffer() else { break }
+
+            let rawPTS = CMSampleBufferGetPresentationTimeStamp(sample)
+            let relPTS = CMTimeSubtract(rawPTS, clipRange.start)
+            var outPTS = CMTimeCompare(relPTS, .zero) < 0 ? .zero : relPTS
+            // v14.1: Enforce strictly monotonic PTS so trimmed / B-frame videos NEVER fail AVAssetWriter append!
+            if lastOutPTS.isValid && CMTimeCompare(outPTS, lastOutPTS) <= 0 {
+                outPTS = CMTimeAdd(lastOutPTS, CMTime(value: 1, timescale: 600))
+            }
+            lastOutPTS = outPTS
+
+            let thermal = ProcessInfo.processInfo.thermalState
+            if thermal == .critical { try await Task.sleep(nanoseconds: 25_000_000) }
+
+            var dstBuffer: CVPixelBuffer? = nil
+            autoreleasepool {
+                guard let srcBuffer = CMSampleBufferGetImageBuffer(sample),
+                      let pool = adaptor.pixelBufferPool else { return }
+                var dstOut: CVPixelBuffer?
+                guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &dstOut) == kCVReturnSuccess,
+                      let dst = dstOut else { return }
+
+                let ci = CIImage(cvPixelBuffer: srcBuffer).oriented(exif)
+                let extent = ci.extent
+                let shifted = ci.transformed(by: CGAffineTransform(translationX: -extent.origin.x, y: -extent.origin.y))
+                let scaled = shifted.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+                self.renderCI(scaled, to: dst, bounds: bounds)
+
+                let rawPre: [PreScannedTargetMatch]? = (preScannedFrames != nil && frameIndex < preScannedFrames!.count)
+                    ? preScannedFrames![frameIndex] : nil
+                // v10.0: If Pass 1 missed this frame (rawPre is nil OR empty), ALWAYS run live Pass 2 rescue detection!
+                let preMatches: [PreScannedTargetMatch]? = (rawPre != nil && !rawPre!.isEmpty) ? rawPre : nil
+                let faces: [DetectedFace] = (preMatches != nil) ? [] : ((try? detector.detectWithAutoRotation(
+                    in: dst, tracked: true, allowRotation: options.autoRotation, hintBoxes: tracker.predictedBoxes, expectedCount: max(1, targets.count)
+                )) ?? [])
+                let hasWork = (preMatches != nil) || !faces.isEmpty || tracker.hasCoastableTargets
+                if hasWork {
+                    CVPixelBufferLockBaseAddress(dst, [])
+                    var swappedFaceBoxes: [CGRect] = []
+                    if let base = CVPixelBufferGetBaseAddress(dst) {
+                        let bpr = CVPixelBufferGetBytesPerRow(dst)
+                        let ptr = base.bindMemory(to: UInt8.self, capacity: bpr * outH)
+
+                        // v9.4: Scene-Cut Auto-Reset (16x16 luma MAD > 0.48 resets tracker + lighting + all temporal caches)
+                        let curLuma = Self.sampleFrameLuma(ptr: UnsafePointer(ptr), outW: outW, outH: outH, bpr: bpr)
+                        if prevFrameLumaSample.count == curLuma.count {
+                            var mad: Float = 0
+                            for i in 0..<curLuma.count { mad += abs(curLuma[i] - prevFrameLumaSample[i]) }
+                            if (mad / Float(curLuma.count)) > 0.48 {
+                                tracker.resetAll()
+                                lightingStabilizer.reset()
+                                cameraMotion.reset()
+                                prevFaceCache.removeAll()
+                                prevOrigCache.removeAll()
+                                prevMaskCache.removeAll()
+                                cleanOrigCache.removeAll()
+                                use512State.removeAll()
+                                metalProcessor.resetColorTemporalState()
+                            }
+                        }
+                        prevFrameLumaSample = curLuma
+
+                        let camShift = cameraMotion.estimateShift(framePtr: UnsafePointer(ptr), width: outW, height: outH, bpr: bpr)
+                        let rawMatches: [(targetIndex: Int, face: DetectedFace, smoothPoints: [CGPoint], coastFade: Double, vx: CGFloat, vy: CGFloat, isReal: Bool)]
+                        if let pm = preMatches {
+                            tracker.syncFromPreScan(pm)
+                            rawMatches = pm.map { ($0.targetIndex, $0.face, $0.smoothPoints, $0.coastFade, $0.vx, $0.vy, $0.isRealDetection) }
+                        } else {
+                            rawMatches = tracker.update(
+                                faces: faces, dt: nominalDt,
+                                frameWidth: outW, frameHeight: outH,
+                                framePtr: UnsafePointer(ptr), bpr: bpr,
+                                recognizer: recognizer,
+                                camDx: camShift.dx, camDy: camShift.dy
+                            ).map {
+                                let v = tracker.headVelocity(for: $0.targetIndex)
+                                return ($0.targetIndex, $0.face, $0.smoothPoints, $0.coastFade, v.vx, v.vy, $0.isRealDetection)
+                            }
+                        }
+                        // v9.5 Back-to-Front Depth Ordering: paste smaller (farther) faces first, larger (closer) faces on top!
+                        let matches = rawMatches.sorted { $0.face.area < $1.face.area }
+
+                        for m in matches {
+                            // v15.5 Anti-Double-Face Guard: never paste two targets onto the same overlapping face region!
+                            if swappedFaceBoxes.contains(where: { TargetTracker.iou($0, m.face.box) > 0.35 }) {
+                                continue
+                            }
+                            swappedFaceBoxes.append(m.face.box)
+                            // Collect closer/larger foreground heads for Mutual Inter-Face Occlusion Exclusion (#5)
+                            let frontHeads = matches.filter { $0.targetIndex != m.targetIndex && $0.face.area > m.face.area * 1.05 }.map { $0.face.box }
+                            let srcInfo = targetSources[m.targetIndex]
+                            var activeEmb = srcInfo.baseEmb
+                            if srcInfo.poses.count > 1 {
+                                let blendedNS = FSPoseIdentityBlender.interpolateEmbeddings(
+                                    srcInfo.nsEmbs, yawsDeg: srcInfo.nsYaws, pitchesDeg: srcInfo.nsPitches,
+                                    targetYawDeg: m.face.yawDeg, targetPitchDeg: m.face.pitchDeg
+                                )
+                                let b = blendedNS.map { $0.floatValue }
+                                if b.count == 512 { activeEmb = b }
+                            }
+
+                            if let hSwap = hyperSwapper {
+                                hSwap.setEmbedding(activeEmb)
+
+                                // Estimate mouth-open proxy from 5-pt landmarks for rigid upper-face alignment
+                                let eyeDist5 = m.smoothPoints.count >= 5 ? hypot(m.smoothPoints[1].x - m.smoothPoints[0].x, m.smoothPoints[1].y - m.smoothPoints[0].y) : 1.0
+                                let mouthMidY5 = m.smoothPoints.count >= 5 ? (m.smoothPoints[3].y + m.smoothPoints[4].y) * 0.5 : 0.0
+                                let noseToMouth5 = m.smoothPoints.count >= 5 ? max(0.0, mouthMidY5 - m.smoothPoints[2].y) : 0.0
+                                let mouthOpenRatio5 = max(m.face.expression.mouthOpenRatio, Float(max(0.0, min(1.0, (noseToMouth5 / max(1.0, eyeDist5) - 0.52) * 3.0))))
+
+                                if options.detailBoost2x {
+                                    // Exact LiveFaceCam 2x Pixel Boost (512x512 interleaved 4-tile weave!)
+                                    guard let to512 = FaceAlign.weightedSimilarity(from: m.smoothPoints, to: FaceAlign.template(size: 512), mouthOpenRatio: mouthOpenRatio5) else { continue }
+                                    ImageOps.warpToFace(base: UnsafePointer(ptr), srcWidth: outW, srcHeight: outH, srcBPR: bpr,
+                                                        dstToSrc: to512.inverse(), size: 512, out: &orig512)
+                                    var swapInput512 = orig512
+                                    CinemaVFXEngine.preEnhanceTinyBlurryCrop(&swapInput512, size: 512, faceBoxWidth: m.face.box.width)
+                                    let swapRes512: ([Float], [Float]?)? = Self.swapPixelBoost2x(swapper: hSwap, orig512: swapInput512)
+                                        ?? prevFaceCache[m.targetIndex].flatMap { $0.count == 512 * 512 * 3 ? ($0, nil) : nil }
+                                    if let (swapped512, aiMask512) = swapRes512 {
+                                        var face = swapped512
+                                        var mask = ellipse512
+                                        if let am = aiMask512 {
+                                            for i in 0..<mask.count { mask[i] = min(mask[i], am[i]) }
+                                        }
+                                        if options.xsegOcclusion, let xm = masker.createOcclusionMask(origPlanarRGB: orig512, size: 512) {
+                                            for i in 0..<mask.count { mask[i] = min(mask[i], xm[i]) }
+                                        }
+                                        if options.xsegOcclusion, let sm = masker.createSelfieMulticlassMask(origPlanarRGB: orig512, size: 512) {
+                                            for i in 0..<mask.count { mask[i] = min(mask[i], sm[i]) }
+                                        }
+                                        if options.contourMask, let cm = FaceFusionMasker.createLandmarkContourMask(contourPoints: m.face.contourPoints, toFace: to512, size: 512, blur: options.maskBlur) {
+                                            for i in 0..<mask.count { mask[i] = min(mask[i], cm[i]) }
+                                        }
+                                        var cachedMouth512: [Float]? = nil
+                                        if options.bisenetRegion {
+                                            let biRes = masker.createRegionAndMouthMasks(origPlanarRGB: orig512, size: 512, preserveInnerMouth: options.preserveInnerMouth)
+                                            if let rm = biRes.region {
+                                                for i in 0..<mask.count { mask[i] = min(mask[i], rm[i]) }
+                                            }
+                                            cachedMouth512 = biRes.innerMouth
+                                        }
+                                        if let expRestorer = expressionRestorer {
+                                            face = expRestorer.restore(origPlanarRGB: orig512,
+                                                                       swappedPlanarRGB: face,
+                                                                       size: 512,
+                                                                       factor: options.expressionFactor,
+                                                                       upperFace: options.expressionUpperFace,
+                                                                       lowerFace: options.expressionLowerFace,
+                                                                       editor: options.faceEditor)
+                                        }
+                                        let curSec512 = CMTimeGetSeconds(outPTS)
+                                        let activeMarker512 = options.sceneMarkers.last(where: { $0.timeSeconds <= curSec512 })
+                                        let effBright512 = activeMarker512?.brightness ?? options.faceBrightness
+                                        let effWarmth512 = activeMarker512?.warmth ?? options.faceWarmth
+                                        let effEyes512 = activeMarker512?.restoreEyesBlend ?? options.restoreEyesBlend
+                                        let effBlend512 = (activeMarker512?.blendStrength ?? options.blendStrength) * m.coastFade
+
+                                        metalProcessor.process(
+                                            orig: orig512, gen: &face, mask: mask, size: 512,
+                                            colorMatch: options.colorMatch,
+                                            sharpenAmount: options.sharpenStrength,
+                                            skinSmooth: options.skinSmoothing,
+                                            brightness: effBright512,
+                                            warmth: effWarmth512,
+                                            grainAmount: options.textureTransfer,
+                                            targetIndex: m.targetIndex
+                                        )
+                                        if options.restoreEyes && effEyes512 > 0.01 {
+                                            ImageOps.restoreNaturalEyes(orig: orig512, gen: &face,
+                                                                        leftEyePoints: m.face.leftEyePoints,
+                                                                        rightEyePoints: m.face.rightEyePoints,
+                                                                        toFace: to512, size: 512,
+                                                                        blend: effEyes512)
+                                        }
+                                        if options.mklColorTransfer && options.colorMatch {
+                                            CinemaVFXEngine.applyMKLColorTransfer(orig: orig512, gen: &face, mask: mask, size: 512, blend: 0.55)
+                                        }
+                                        if options.physicsRelighting {
+                                            CinemaVFXEngine.applyPhysicsRelighting(orig: orig512, gen: &face, mask: mask, size: 512, strength: 0.42)
+                                        }
+                                        CinemaVFXEngine.applyPerPartAndMakeup(orig: orig512, gen: &face, size: 512,
+                                                                              lipSaturationBoost: options.lipSaturationBoost,
+                                                                              makeupTransfer: options.makeupTransfer)
+                                        if options.gazeAlignment {
+                                            CinemaVFXEngine.applyGazeAlignment(orig: orig512, gen: &face, size: 512, strength: 0.55, eyeOpenRatio: m.face.expression.eyeOpenRatio)
+                                        }
+                                        CinemaVFXEngine.apply3DMicroFeatureLock(
+                                            orig: orig512, gen: &face, mask: mask, size: 512,
+                                            yawDeg: m.face.yawDeg,
+                                            eyeOpenRatio: m.face.expression.eyeOpenRatio,
+                                            mouthOpenRatio: mouthOpenRatio5
+                                        )
+                                        if options.glassesReflection {
+                                            CinemaVFXEngine.preserveGlassesReflection(orig: orig512, gen: &face, size: 512)
+                                        }
+                                        if options.preserveInnerMouth {
+                                            let mouthMask = cachedMouth512
+                                            ImageOps.restoreNaturalMouthInterior(orig: orig512, gen: &face, innerMouthMask: mouthMask, size: 512)
+                                        }
+                                        CinemaVFXEngine.applyPoseAwareJawContour(mask: &mask, size: 512, yawDeg: m.face.yawDeg, pitchDeg: m.face.pitchDeg)
+                                        if !frontHeads.isEmpty {
+                                            CinemaVFXEngine.applyMutualFaceExclusion(mask: &mask, toFace: to512, frontHeadBoxes: frontHeads, size: 512)
+                                        }
+                                        if options.glassesReflection || options.differencingMask {
+                                            CinemaVFXEngine.applyThinEyewearEdgeLock(orig: orig512, gen: face, mask: &mask, size: 512)
+                                        }
+                                        if options.temporalSmooth, let prevM = prevMaskCache[m.targetIndex], prevM.count == mask.count {
+                                            // v12.3 Velocity-Adaptive Hysteresis Mask Filter: stops glasses/hair/accessory edges from boiling/vibrating!
+                                            let curVis = mask.reduce(Float(0), +) / Float(max(1, mask.count))
+                                            let prevVis = prevM.reduce(Float(0), +) / Float(max(1, prevM.count))
+                                            let relSpeed = Float(hypot(m.vx, m.vy) / max(32.0, max(m.face.box.width, m.face.box.height)))
+                                            // v19.6 Anti-Hairline-Shimmer: smooth calm mask fluctuations (0.58..0.84) while keeping instant 0.96 cut-through on moving hands!
+                                            let baseAlpha: Float = min(0.84, max(0.58, 0.58 + relSpeed * 7.5))
+                                            let prevOrig512 = prevOrigCache[m.targetIndex]
+                                            let hasMotionRef512 = (prevOrig512 != nil && prevOrig512!.count == orig512.count)
+                                            let mPlane512 = 512 * 512
+                                            var frameDelta512: Float = 0
+                                            if hasMotionRef512, let po = prevOrig512 {
+                                                var ds: Float = 0, dc: Float = 0
+                                                for i in stride(from: 0, to: mPlane512, by: 64) {
+                                                    let d1: Float = abs(orig512[i] - po[i])
+                                                    let d2: Float = abs(orig512[mPlane512 + i] - po[mPlane512 + i])
+                                                    let d3: Float = abs(orig512[2 * mPlane512 + i] - po[2 * mPlane512 + i])
+                                                    ds += (d1 + d2 + d3) * 0.3333; dc += 1
+                                                }
+                                                frameDelta512 = dc > 0 ? ds / dc : 0
+                                            }
+                                            if curVis < prevVis * 0.72 && frameDelta512 > 0.045 {
+                                                // v15.2: Real moving hand/object covering face -> instant cut-through (never smear old mask onto hands!)
+                                                for i in 0..<mask.count { mask[i] = 0.92 * mask[i] + 0.08 * prevM[i] }
+                                            } else if prevVis > 0.18 && curVis < prevVis * 0.55 && frameDelta512 <= 0.03 {
+                                                // Static blink/lighting hiccup -> smooth gently to prevent flicker
+                                                for i in 0..<mask.count { mask[i] = 0.25 * mask[i] + 0.75 * prevM[i] }
+                                            } else {
+                                                for i in 0..<mask.count {
+                                                    let cur = mask[i]
+                                                    let prv = prevM[i]
+                                                    let diff = abs(cur - prv)
+                                                    var isMovingObstacle = false
+                                                    if hasMotionRef512, let po = prevOrig512, diff > 0.12 {
+                                                        let dr512: Float = abs(orig512[i] - po[i])
+                                                        let dg512: Float = abs(orig512[mPlane512 + i] - po[mPlane512 + i])
+                                                        let db512: Float = abs(orig512[2 * mPlane512 + i] - po[2 * mPlane512 + i])
+                                                        let pixDelta: Float = (dr512 + dg512 + db512) * 0.3333
+                                                        if pixDelta > 0.11 { isMovingObstacle = true }
+                                                    }
+                                                    let a: Float = isMovingObstacle ? 0.96 : (diff > 0.08 ? 0.92 : baseAlpha)
+                                                    mask[i] = a * cur + (1.0 - a) * prv
+                                                }
+                                            }
+                                        }
+                                        prevMaskCache[m.targetIndex] = mask
+                                        if options.defocusMatch {
+                                            CinemaVFXEngine.applyDefocusMatch(orig: orig512, gen: &face, mask: mask, size: 512)
+                                        }
+                                        if options.temporalSmooth && options.colorMatch {
+                                            lightingStabilizer.stabilize(targetIndex: m.targetIndex, orig: orig512, gen: &face, mask: mask, size: 512)
+                                        }
+                                        if options.motionBlurMatch {
+                                            let scaleF = Float(to512.scale)
+                                            CinemaVFXEngine.applyMotionBlurMatch(gen: &face, size: 512, vx: Float(m.vx) * scaleF, vy: Float(m.vy) * scaleF, strength: 0.65)
+                                        }
+                                        if options.spectralReGrain {
+                                            CinemaVFXEngine.applySpectralReGrain(orig: orig512, gen: &face, mask: mask, size: 512, frameSeed: frameIndex, strength: 0.55)
+                                        }
+                                        if options.temporalSmooth, let prev = prevFaceCache[m.targetIndex], prev.count == face.count {
+                                            ImageOps.perPartTemporalStabilize(current: &face, previous: prev, size: 512)
+                                        }
+                                        prevFaceCache[m.targetIndex] = face
+                                        prevOrigCache[m.targetIndex] = orig512
+                                        if options.colorMatch {
+                                            CinemaVFXEngine.applyLocalContrastNorm(orig: orig512, gen: &face, mask: mask, size: 512, strength: 0.32)
+                                        }
+                                        CinemaVFXEngine.applyOpticalChromaAndAberrationMatch(
+                                            orig: orig512, gen: &face, mask: mask, size: 512,
+                                            frameNormX: Float(m.face.center.x / CGFloat(max(1, outW))),
+                                            frameNormY: Float(m.face.center.y / CGFloat(max(1, outH)))
+                                        )
+                                        CinemaVFXEngine.applyFinalSkinPoreAndCrispFinish(
+                                            orig: orig512, gen: &face, mask: mask, size: 512,
+                                            poreStrength: max(0.18, options.textureTransfer * 0.75),
+                                            crispAmount: 0.22
+                                        )
+                                        // v15.1: Core Face Solidity Lock starts below bangs tips (0.38..0.80) & never overwrites hair/bangs (cur > 0.56)!
+                                        let invS512 = 1.0 / Float(512)
+                                        for y in Int(512 * 0.38)..<Int(512 * 0.80) {
+                                            let dy = (Float(y) * invS512 - 0.59) / 0.21
+                                            let row = y * 512
+                                            for x in Int(512 * 0.26)..<Int(512 * 0.74) {
+                                                let dx = (Float(x) * invS512 - 0.50) / 0.24
+                                                let r2 = dx * dx + dy * dy
+                                                if r2 >= 1.0 { continue }
+                                                let idx = row + x
+                                                let cur = mask[idx]
+                                                if cur > 0.56 && cur < 0.98 {
+                                                    let boost = pow(1.0 - r2, 0.8) * 0.65
+                                                    mask[idx] = min(1.0, cur + (1.0 - cur) * boost)
+                                                }
+                                            }
+                                        }
+                                        let vis512 = mask.reduce(Float(0), +) / Float(max(1, mask.count))
+                                        // v15.2: If hands/objects cover >96% of face (vis512 <= 0.04), skip pasting cleanly instead of stamping ellipse over hands!
+                                        guard vis512 > 0.04 else { continue }
+                                        if options.colorMatch {
+                                            CinemaVFXEngine.applyBoundarySeamlessSkinBlend(orig: orig512, gen: &face, mask: &mask, size: 512)
+                                        }
+                                        if options.laplacianBlend {
+                                            ImageOps.laplacianPasteBack(frame: ptr, width: outW, height: outH, bpr: bpr,
+                                                                        faceToFrame: to512.inverse(), face: face, size: 512,
+                                                                        mask: mask, strength: effBlend512)
+                                        } else {
+                                            ImageOps.pasteBack(frame: ptr, width: outW, height: outH, bpr: bpr,
+                                                               faceToFrame: to512.inverse(), face: face, size: 512,
+                                                               mask: mask, strength: effBlend512)
+                                        }
+                                    }
+                                } else {
+                                    // Native LiveFaceCam HyperSwap 1B 256x256 + AI Occlusion Mask + Optional GPEN-BFR-256
+                                    guard let to256 = FaceAlign.weightedSimilarity(from: m.smoothPoints, to: FaceAlign.template(size: 256), mouthOpenRatio: mouthOpenRatio5) else { continue }
+                                    ImageOps.warpToFace(base: UnsafePointer(ptr), srcWidth: outW, srcHeight: outH, srcBPR: bpr,
+                                                        dstToSrc: to256.inverse(), size: 256, out: &orig256)
+                                    // v15.0 Anti-Ghost Alignment Guard: if this frame is coasted/bridged (not a real detection)
+                                    // and the underlying crop shifted significantly from prevOrigCache, skip pasting to prevent a detached ghost face!
+                                    if !m.isReal, let prevO = prevOrigCache[m.targetIndex], prevO.count == orig256.count {
+                                        var madSum: Float = 0
+                                        var madCnt: Float = 0
+                                        let p256 = 256 * 256
+                                        for i in stride(from: 0, to: p256, by: 32) {
+                                            let dr: Float = abs(orig256[i] - prevO[i])
+                                            let dg: Float = abs(orig256[p256 + i] - prevO[p256 + i])
+                                            let db: Float = abs(orig256[2 * p256 + i] - prevO[2 * p256 + i])
+                                            madSum += (dr + dg + db) * 0.3333
+                                            madCnt += 1
+                                        }
+                                        if madCnt > 0 && (madSum / madCnt) > 0.14 {
+                                            continue
+                                        }
+                                    }
+                                    // v13.3/v15.5 Velocity-Gated Pre-Swap Clean Infill: only infill when head is steady (relSpeed < 0.045)
+                                    // so fast turns never smear stale previous-angle pixels into HyperSwap!
+                                    var swapInput256 = orig256
+                                    let headRelSpeed = hypot(m.vx, m.vy) / max(32.0, max(m.face.box.width, m.face.box.height))
+                                    if headRelSpeed < 0.045 {
+                                        Self.applyPreSwapCleanInfill(orig: orig256, cleanCache: cleanOrigCache[m.targetIndex], prevMask: prevMaskCache[m.targetIndex], size: 256, out: &swapInput256)
+                                    }
+                                    CinemaVFXEngine.preEnhanceTinyBlurryCrop(&swapInput256, size: 256, faceBoxWidth: m.face.box.width)
+
+                                    // v16.4 Full Parallel ANE + GPU Overlap: XSeg + SelfieMulticlass + BiSeNet + 478-Mesh run CONCURRENTLY with ReSwapper 256!
+                                    let aneGroup = DispatchGroup()
+                                    var parXSeg: [Float]? = nil
+                                    var parSelfie: [Float]? = nil
+                                    var parBiRegion: [Float]? = nil
+                                    var parBiMouth: [Float]? = nil
+                                    var parLM68: DenseFaceLandmarker.Landmarks68? = nil
+                                    let origSnap256 = orig256
+                                    let runXSeg = options.xsegOcclusion
+                                    let speedMode = options.speedMode
+                                    let motionMag = hypot(m.vx, m.vy)
+                                    let canReuseBi = false // v17.5: Always run BiSeNet every frame in parallel on ANE (eliminates odd-frame cheek/chin seam!)
+                                    let runBi = options.bisenetRegion && !canReuseBi
+                                    let keepMouth = options.preserveInnerMouth
+                                    // v19.1 Turbo-ANE: Skip wasted face_mesh_478 when restoreEyes is OFF (zero quality change!)
+                                    let runMesh478 = (landmarker68 != nil) && (speedMode != .turbo) && options.restoreEyes
+
+                                    if runXSeg {
+                                        aneGroup.enter()
+                                        aneQueue.async {
+                                            parXSeg = masker.createOcclusionMask(origPlanarRGB: origSnap256, size: 256)
+                                            aneGroup.leave()
+                                        }
+                                        aneGroup.enter()
+                                        aneQueue.async {
+                                            parSelfie = masker.createSelfieMulticlassMask(origPlanarRGB: origSnap256, size: 256)
+                                            aneGroup.leave()
+                                        }
+                                    }
+                                    if runBi {
+                                        aneGroup.enter()
+                                        aneQueue.async {
+                                            let biRes = masker.createRegionAndMouthMasks(origPlanarRGB: origSnap256, size: 256, preserveInnerMouth: keepMouth)
+                                            parBiRegion = biRes.region
+                                            parBiMouth = biRes.innerMouth
+                                            aneGroup.leave()
+                                        }
+                                    } else if canReuseBi {
+                                        parBiRegion = prevBiRegionCache[m.targetIndex]
+                                        parBiMouth = prevBiMouthCache[m.targetIndex]
+                                    }
+                                    if runMesh478, let lmDet = landmarker68 {
+                                        aneGroup.enter()
+                                        aneQueue.async {
+                                            parLM68 = lmDet.detect(planarRGB: origSnap256, size: 256)
+                                            aneGroup.leave()
+                                        }
+                                    }
+
+                                    // v19.6 Anti-Glitter & Anti-Spiky-Fake-Lash Pre-Filter (0.2ms on 256x256):
+                                    // Gently damps isolated 1-2px bright glitter dots & vertical fake-lash needles on the upper eyelid
+                                    // (`y: 0.33..0.40`) before ReSwapper so they never shimmer/alias on the swapped eyelid!
+                                    if swapInput256.count == 256 * 256 * 3 {
+                                        let p256 = 256 * 256
+                                        let ey0 = 84, ey1 = 104, ex0 = 48, ex1 = 208
+                                        let srcCopy = swapInput256
+                                        for y in ey0..<ey1 {
+                                            let row = y * 256
+                                            for x in ex0..<ex1 {
+                                                let i = row + x
+                                                let lC = 0.299 * srcCopy[i] + 0.587 * srcCopy[p256 + i] + 0.114 * srcCopy[2 * p256 + i]
+                                                let lL = 0.299 * srcCopy[i - 2] + 0.587 * srcCopy[p256 + i - 2] + 0.114 * srcCopy[2 * p256 + i - 2]
+                                                let lR = 0.299 * srcCopy[i + 2] + 0.587 * srcCopy[p256 + i + 2] + 0.114 * srcCopy[2 * p256 + i + 2]
+                                                let hAvg = (lL + lR) * 0.5
+                                                // Isolated bright glitter dot OR thin vertical dark fake-lash needle
+                                                if (lC - hAvg) > 0.085 || (hAvg - lC) > 0.115 {
+                                                    for c in 0..<3 {
+                                                        let off = c * p256
+                                                        let nb = (srcCopy[off + i - 2] + srcCopy[off + i + 2]) * 0.5
+                                                        swapInput256[off + i] = srcCopy[off + i] * 0.25 + nb * 0.75
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    let swapRes256: ([Float], [Float]?)? = {
+                                        if let ok = try? hSwap.swap(targetPlanarRGB: swapInput256) { return ok }
+                                        guard let prev = prevFaceCache[m.targetIndex] else { return nil }
+                                        if prev.count == 256 * 256 * 3 { return (prev, nil) }
+                                        if prev.count == 512 * 512 * 3 {
+                                            var down = [Float](repeating: 0, count: 256 * 256 * 3)
+                                            ImageOps.upscaleBicubic(src: prev, fromSize: 512, toSize: 256, out: &down)
+                                            return (down, nil)
+                                        }
+                                        return nil
+                                    }()
+                                    aneGroup.wait()
+
+                                    if runBi {
+                                        if let br = parBiRegion { prevBiRegionCache[m.targetIndex] = br }
+                                        if let bm = parBiMouth { prevBiMouthCache[m.targetIndex] = bm }
+                                    }
+
+                                    if let (swapped256, aiMask256) = swapRes256 {
+                                        var face = swapped256
+                                        var outSize = 256
+                                        var mask = ellipse256
+                                        if let am = aiMask256 {
+                                            for i in 0..<mask.count { mask[i] = min(mask[i], am[i]) }
+                                        }
+                                        if let xm = parXSeg {
+                                            for i in 0..<mask.count { mask[i] = min(mask[i], xm[i]) }
+                                        }
+                                        if let sm = parSelfie {
+                                            for i in 0..<mask.count { mask[i] = min(mask[i], sm[i]) }
+                                        }
+                                        if options.contourMask, let cm = FaceFusionMasker.createLandmarkContourMask(contourPoints: m.face.contourPoints, toFace: to256, size: 256, blur: options.maskBlur) {
+                                            let cmMean = cm.reduce(Float(0), +) / Float(max(1, cm.count))
+                                            if cmMean > 0.22 {
+                                                for i in 0..<mask.count { mask[i] = min(mask[i], cm[i]) }
+                                            }
+                                        }
+                                        let cachedMouth256: [Float]? = parBiMouth
+                                        if let rm = parBiRegion {
+                                            let rmMean = rm.reduce(Float(0), +) / Float(max(1, rm.count))
+                                            if rmMean > 0.20 {
+                                                for i in 0..<mask.count { mask[i] = min(mask[i], rm[i]) }
+                                            }
+                                        }
+                                        Self.updateCleanOrigCache(cache: &cleanOrigCache, targetIndex: m.targetIndex, orig: orig256, mask: mask, size: 256)
+                                        // v17.5: Keep parLM68 for eye landmarks ONLY — never slice cheek/jaw with rigid 478-mesh polygon (eliminates 00:03.39 diagonal cheek cut!)
+                                        let lm68 = parLM68
+
+                                        let preVis = mask.reduce(Float(0), +) / Float(max(1, mask.count))
+                                        let faceMaxDim = max(m.face.box.width, m.face.box.height)
+                                        // v19.5 Scene-Locked 512 State: NEVER flip 256 <-> 512 mid-scene during head turns
+                                        // (eliminates the sudden 5.5x sharpness/eyebrow pop at 0:02.83-0:03.10!). Resets cleanly on scene cuts.
+                                        let next512: Bool
+                                        if let locked = use512State[m.targetIndex] {
+                                            next512 = locked
+                                        } else {
+                                            switch speedMode {
+                                            case .turbo:        next512 = false
+                                            case .balanced:     next512 = (faceMaxDim >= 260.0)
+                                            case .ultraQuality: next512 = (faceMaxDim >= 180.0)
+                                            }
+                                            use512State[m.targetIndex] = next512
+                                        }
+                                        let allow512Enhancer = (speedMode != .turbo) && ((enhancer?.inputSize ?? 256) <= 256 || next512)
+                                        let visScale = min(1.0, max(0.0, (preVis - 0.12) / 0.12))
+                                        let effectiveGpenWeight: Float = allow512Enhancer ? (options.enhancerBlend * visScale) : 0.0
+                                        var activeOrig = orig256
+                                        var activeMask = mask
+                                        var activeToFace = to256
+                                        if let cf = codeFormer, effectiveGpenWeight > 0.05,
+                                           let res = try? cf.restore(face: face, srcSize: 256, fidelity: options.codeFormerFidelity, blend: effectiveGpenWeight) {
+                                            face = res.pixels
+                                            outSize = res.size
+                                            if outSize == 512 {
+                                                ImageOps.upscaleBicubic(src: orig256, fromSize: 256, toSize: 512, out: &activeOrig)
+                                                activeMask = FaceFusionMasker.resizeMask(mask, fromSize: 256, toSize: 512)
+                                                activeToFace = FaceAlign.weightedSimilarity(from: m.smoothPoints, to: FaceAlign.template(size: 512), mouthOpenRatio: mouthOpenRatio5) ?? to256
+                                            }
+                                        } else if let enh = enhancer, effectiveGpenWeight > 0.05,
+                                           let res = try? enh.enhance(face: face, srcSize: 256, weight: effectiveGpenWeight),
+                                           (res.size == 256 || res.size == 512) {
+                                            face = res.pixels
+                                            outSize = res.size
+                                            if outSize == 512 {
+                                                ImageOps.upscaleBicubic(src: orig256, fromSize: 256, toSize: 512, out: &activeOrig)
+                                                activeMask = FaceFusionMasker.resizeMask(mask, fromSize: 256, toSize: 512)
+                                                activeToFace = FaceAlign.weightedSimilarity(from: m.smoothPoints, to: FaceAlign.template(size: 512), mouthOpenRatio: mouthOpenRatio5) ?? to256
+                                            }
+                                        }
+                                        if speedMode != .turbo, let expRestorer = expressionRestorer, (expRestorer.isNeuralReady || options.faceEditor.isActive) {
+                                            face = expRestorer.restore(origPlanarRGB: activeOrig,
+                                                                       swappedPlanarRGB: face,
+                                                                       size: outSize,
+                                                                       factor: options.expressionFactor,
+                                                                       upperFace: options.expressionUpperFace,
+                                                                       lowerFace: options.expressionLowerFace,
+                                                                       editor: options.faceEditor)
+                                        }
+                                        // [18] Resolve active SceneMarker overrides for current timestamp (if any)
+                                        let curSec = CMTimeGetSeconds(outPTS)
+                                        let activeMarker = options.sceneMarkers.last(where: { $0.timeSeconds <= curSec })
+                                        let effBright = activeMarker?.brightness ?? options.faceBrightness
+                                        let effWarmth = activeMarker?.warmth ?? options.faceWarmth
+                                        let effEyesBlend = activeMarker?.restoreEyesBlend ?? options.restoreEyesBlend
+                                        var effBlendStr = (activeMarker?.blendStrength ?? options.blendStrength) * m.coastFade
+
+                                        // [14] Closed-Loop Identity Anchor check on keyframes / extreme angles
+                                        if options.identityAnchor && (frameIndex % 15 == 0 || abs(m.face.yawDeg) > 35.0),
+                                           let idScore = IdentityAnchorVerifier.scoreIdentity(swappedPlanarRGB: face, size: outSize, referenceEmb: activeEmb, recognizer: recognizer),
+                                           idScore < 0.25 {
+                                            effBlendStr = min(1.0, effBlendStr + 0.04)
+                                        }
+
+                                        metalProcessor.process(
+                                            orig: activeOrig, gen: &face, mask: activeMask, size: outSize,
+                                            colorMatch: options.colorMatch,
+                                            sharpenAmount: options.sharpenStrength,
+                                            skinSmooth: options.skinSmoothing,
+                                            brightness: effBright,
+                                            warmth: effWarmth,
+                                            grainAmount: options.textureTransfer,
+                                            targetIndex: m.targetIndex
+                                        )
+                                        if options.restoreEyes && effEyesBlend > 0.01 {
+                                            let eyeL = lm68 != nil ? lm68!.leftEye.map { CGPoint(x: $0.x * CGFloat(outSize) / 256.0, y: $0.y * CGFloat(outSize) / 256.0) } : m.face.leftEyePoints
+                                            let eyeR = lm68 != nil ? lm68!.rightEye.map { CGPoint(x: $0.x * CGFloat(outSize) / 256.0, y: $0.y * CGFloat(outSize) / 256.0) } : m.face.rightEyePoints
+                                            let eyeTransform: Similarity = (lm68 != nil) ? .identity : activeToFace
+                                            ImageOps.restoreNaturalEyes(orig: activeOrig, gen: &face,
+                                                                        leftEyePoints: eyeL, rightEyePoints: eyeR,
+                                                                        toFace: eyeTransform, size: outSize,
+                                                                        blend: effEyesBlend)
+                                        }
+                                        // [04] MKL 3x3 Covariance Color Transfer (handles neon / colored lights)
+                                        if options.mklColorTransfer && options.colorMatch {
+                                            CinemaVFXEngine.applyMKLColorTransfer(orig: activeOrig, gen: &face, mask: activeMask, size: outSize, blend: 0.38)
+                                        }
+                                        // [06] Physics-Guided 2.5D Cast-Shadow & Specular Relighting
+                                        if options.physicsRelighting && speedMode != .turbo {
+                                            CinemaVFXEngine.applyPhysicsRelighting(orig: activeOrig, gen: &face, mask: activeMask, size: outSize, strength: 0.22)
+                                        }
+                                        // [08] & [09] Per-Part Lip Grading + Layered Makeup Preservation (only when enabled)
+                                        if options.makeupTransfer > 0.01 || abs(options.lipSaturationBoost) > 0.01 {
+                                            CinemaVFXEngine.applyPerPartAndMakeup(orig: activeOrig, gen: &face, size: outSize,
+                                                                                  lipSaturationBoost: options.lipSaturationBoost,
+                                                                                  makeupTransfer: options.makeupTransfer)
+                                        }
+                                        // [10] 3D Micro-Feature Lock: gated by restoreEyes/gazeAlignment so target eyes/nose never bleed over source!
+                                        if options.restoreEyes || options.gazeAlignment {
+                                            CinemaVFXEngine.apply3DMicroFeatureLock(
+                                                orig: activeOrig, gen: &face, mask: activeMask, size: outSize,
+                                                yawDeg: m.face.yawDeg,
+                                                eyeOpenRatio: m.face.expression.eyeOpenRatio,
+                                                mouthOpenRatio: mouthOpenRatio5
+                                            )
+                                        }
+                                        // [07] Eyeglasses Specular Reflection Recovery
+                                        if options.glassesReflection {
+                                            CinemaVFXEngine.preserveGlassesReflection(orig: activeOrig, gen: &face, size: outSize)
+                                        }
+                                        if options.preserveInnerMouth {
+                                            let mouthMask: [Float]? = cachedMouth256.map { outSize == 256 ? $0 : FaceFusionMasker.resizeMask($0, fromSize: 256, toSize: outSize) }
+                                            ImageOps.restoreNaturalMouthInterior(orig: activeOrig, gen: &face, innerMouthMask: mouthMask, size: outSize)
+                                        }
+                                        // [11] VisoMaster Differencing Mask for thin accessories/hair strands
+                                        if options.differencingMask {
+                                            CinemaVFXEngine.applyDifferencingMask(orig: activeOrig, gen: face, mask: &activeMask, size: outSize, threshold: 0.42)
+                                        }
+                                        // v9.4: 3D Pose-Aware Jaw & Cheek Silhouette Adaptation (zero 2D stretching!)
+                                        CinemaVFXEngine.applyPoseAwareJawContour(mask: &activeMask, size: outSize, yawDeg: m.face.yawDeg, pitchDeg: m.face.pitchDeg)
+                                        // v9.5: Mutual Inter-Face Exclusion (protects foreground person's hair/ear/cheek!)
+                                        if !frontHeads.isEmpty {
+                                            CinemaVFXEngine.applyMutualFaceExclusion(mask: &activeMask, toFace: activeToFace, frontHeadBoxes: frontHeads, size: outSize)
+                                        }
+                                        // v9.2/v9.3: Thin-Frame Eyewear Edge Lock (protects thin metal rims & nose bridge from fading)
+                                        if options.glassesReflection || options.differencingMask {
+                                            CinemaVFXEngine.applyThinEyewearEdgeLock(orig: activeOrig, gen: face, mask: &activeMask, size: outSize)
+                                        }
+                                        // v9.3: Temporal Mask EMA + Anti-Collapse Guard (prevents sudden mask dropout flashing!)
+                                        if options.temporalSmooth, let prevM = prevMaskCache[m.targetIndex], prevM.count == activeMask.count {
+                                            // v12.3 Velocity-Adaptive Hysteresis Mask Filter: stops glasses/hair/accessory edges from boiling/vibrating!
+                                            let curVis = activeMask.reduce(Float(0), +) / Float(max(1, activeMask.count))
+                                            let prevVis = prevM.reduce(Float(0), +) / Float(max(1, prevM.count))
+                                            let relSpeed = Float(hypot(m.vx, m.vy) / max(32.0, max(m.face.box.width, m.face.box.height)))
+                                            let baseAlpha: Float = min(0.95, max(0.82, 0.82 + relSpeed * 8.0))
+                                            let prevOrig = prevOrigCache[m.targetIndex]
+                                            let hasMotionRef = (prevOrig != nil && prevOrig!.count == activeOrig.count)
+                                            let mPlane = outSize * outSize
+                                            var frameDelta256: Float = 0
+                                            if hasMotionRef, let po = prevOrig {
+                                                var ds: Float = 0, dc: Float = 0
+                                                for i in stride(from: 0, to: mPlane, by: 32) {
+                                                    let d1: Float = abs(activeOrig[i] - po[i])
+                                                    let d2: Float = abs(activeOrig[mPlane + i] - po[mPlane + i])
+                                                    let d3: Float = abs(activeOrig[2 * mPlane + i] - po[2 * mPlane + i])
+                                                    ds += (d1 + d2 + d3) * 0.3333; dc += 1
+                                                }
+                                                frameDelta256 = dc > 0 ? ds / dc : 0
+                                            }
+                                            if curVis < prevVis * 0.72 && frameDelta256 > 0.045 {
+                                                // v15.2: Real moving hand/object covering face -> instant cut-through (zero face bleed onto hands!)
+                                                for i in 0..<activeMask.count {
+                                                    activeMask[i] = 0.92 * activeMask[i] + 0.08 * prevM[i]
+                                                }
+                                            } else if prevVis > 0.18 && curVis < prevVis * 0.55 && frameDelta256 <= 0.03 {
+                                                // Static blink/lighting hiccup -> smooth gently to eliminate flicker
+                                                for i in 0..<activeMask.count {
+                                                    activeMask[i] = 0.25 * activeMask[i] + 0.75 * prevM[i]
+                                                }
+                                            } else {
+                                                for i in 0..<activeMask.count {
+                                                    let cur = activeMask[i]
+                                                    let prv = prevM[i]
+                                                    let diff = abs(cur - prv)
+                                                    var isMovingObstacle = false
+                                                    if hasMotionRef, let po = prevOrig, diff > 0.12 {
+                                                        let dr256: Float = abs(activeOrig[i] - po[i])
+                                                        let dg256: Float = abs(activeOrig[mPlane + i] - po[mPlane + i])
+                                                        let db256: Float = abs(activeOrig[2 * mPlane + i] - po[2 * mPlane + i])
+                                                        let pixDelta: Float = (dr256 + dg256 + db256) * 0.3333
+                                                        if pixDelta > 0.11 { isMovingObstacle = true }
+                                                    }
+                                                    let a: Float = isMovingObstacle ? 0.96 : (diff > 0.08 ? 0.92 : baseAlpha)
+                                                    activeMask[i] = a * cur + (1.0 - a) * prv
+                                                }
+                                            }
+                                        }
+                                        prevMaskCache[m.targetIndex] = activeMask
+                                        // v17.5 Tear-Free Guided Filter + Final Smooth Feather (guarantees invisible cheek/chin transition!)
+                                        if speedMode != .turbo {
+                                            FaceFusionMasker.applyGuidedEdgeRefine(mask: &activeMask, orig: activeOrig, size: outSize, radius: outSize >= 512 ? 5 : 3, eps: 0.015)
+                                        }
+                                        activeMask = FaceFusionMasker.boxBlurMask(activeMask, size: outSize, radius: outSize >= 512 ? 5 : 3)
+                                        // [02] Lens Defocus / Depth-of-Field Sharpness Match
+                                        if options.defocusMatch && speedMode != .turbo && m.face.box.width >= 100.0 {
+                                            CinemaVFXEngine.applyDefocusMatch(orig: activeOrig, gen: &face, mask: activeMask, size: outSize)
+                                        }
+                                        // v9.4: Sliding-Window Temporal Lighting & Local-Contrast Lock
+                                        if options.temporalSmooth && options.colorMatch {
+                                            lightingStabilizer.stabilize(targetIndex: m.targetIndex, orig: activeOrig, gen: &face, mask: activeMask, size: outSize)
+                                        }
+                                        // [01] Directional Shutter Motion Blur Matching from zero-phase central-difference velocity
+                                        if options.motionBlurMatch {
+                                            let scaleF = Float(activeToFace.scale)
+                                            CinemaVFXEngine.applyMotionBlurMatch(gen: &face, size: outSize, vx: Float(m.vx) * scaleF, vy: Float(m.vy) * scaleF, strength: 0.22)
+                                        }
+                                        // [03] Reality-Referenced Spectral ISO Re-Graining
+                                        if options.spectralReGrain && speedMode != .turbo {
+                                            CinemaVFXEngine.applySpectralReGrain(orig: activeOrig, gen: &face, mask: activeMask, size: outSize, frameSeed: frameIndex, strength: 0.18)
+                                        }
+                                        if options.temporalSmooth, let prev = prevFaceCache[m.targetIndex], prev.count == face.count {
+                                            if options.opticalFlowSmooth, let prevO = prevOrigCache[m.targetIndex], prevO.count == activeOrig.count {
+                                                // v9.3: Single unified Optical-Flow + Per-Part Adaptive Alpha pass (zero double-lag!)
+                                                metalProcessor.opticalFlowStabilize(current: &face, previous: prev, currOrig: activeOrig, prevOrig: prevO, size: outSize, alpha: 0.78)
+                                            } else {
+                                                ImageOps.perPartTemporalStabilize(current: &face, previous: prev, size: outSize)
+                                            }
+                                        }
+                                        prevFaceCache[m.targetIndex] = face
+                                        prevOrigCache[m.targetIndex] = activeOrig
+                                        // v9.5: Disney Local Contrast Normalization (#8) + Optical Chroma 4:2:0 & Lens CA Match (#7)
+                                        // v10.6 Final-Stage Skin-Pore & Crisp Finish right before Laplacian PasteBack!
+                                        // v16.6 Ultra-Detail Pure-Source Micro-Contrast: razor-sharp iris/lashes/brows/lips/pores with ZERO target-person bleed!
+                                        // v17.0 Clean Micro-Detail: single balanced GPU pass (removed redundant double-sharpen to eliminate noise/artifacts!)
+                                        metalProcessor.pureSourceMicroDetail(
+                                            gen: &face, mask: activeMask, size: outSize,
+                                            strength: speedMode == .ultraQuality ? 0.34 : 0.28
+                                        )
+                                        // v19.5 Core Face + Eyebrow + Anti-Fake-Lash Solidity Lock:
+                                        // 1) Covers eyebrows (0.27..0.80) when unoccluded (cur > 0.56) so eyebrows stay crisp at every head angle.
+                                        // 2) Seals tiny XSeg fake-eyelash pinholes inside the eye ovals (cur > 0.30) so spiky original lashes never bleed through,
+                                        //    while real hands/bangs (cur <= 0.30) still cut cleanly!
+                                        let invSolidS = 1.0 / Float(outSize)
+                                        let sy0 = Int(Float(outSize) * 0.24), sy1 = min(outSize, Int(Float(outSize) * 0.80))
+                                        let sx0 = Int(Float(outSize) * 0.19), sx1 = min(outSize, Int(Float(outSize) * 0.81))
+                                        for y in sy0..<sy1 {
+                                            let yn = Float(y) * invSolidS
+                                            let dy = (yn - 0.520) / 0.280
+                                            let inEyeY = (yn >= 0.33 && yn <= 0.49)
+                                            let inBrowY = (yn >= 0.24 && yn <= 0.34)
+                                            let row = y * outSize
+                                            for x in sx0..<sx1 {
+                                                let xn = Float(x) * invSolidS
+                                                let idx = row + x
+                                                var cur = activeMask[idx]
+                                                // Seal outer eye-wing & fake-eyelash pinholes (rx=0.148 covers outer eyeliner wings!)
+                                                if inEyeY && cur > 0.30 && cur < 0.99 {
+                                                    let dlx = (xn - 0.345) / 0.148
+                                                    let dly = (yn - 0.415) / 0.072
+                                                    let drx = (xn - 0.655) / 0.148
+                                                    let dry = (yn - 0.415) / 0.072
+                                                    let er2 = min(dlx * dlx + dly * dly, drx * drx + dry * dry)
+                                                    if er2 < 1.0 {
+                                                        let eBoost = (1.0 - er2) * 0.92
+                                                        cur = min(1.0, cur + (1.0 - cur) * eBoost)
+                                                        activeMask[idx] = cur
+                                                    }
+                                                }
+                                                // v19.6 Eyebrow Solidity Lock: prevents XSeg dips (0.40..0.55) on thick original eyebrows from 50/50 blending!
+                                                if inBrowY && cur > 0.32 && cur < 0.99 {
+                                                    let blx = (xn - 0.345) / 0.135
+                                                    let bly = (yn - 0.295) / 0.048
+                                                    let brx = (xn - 0.655) / 0.135
+                                                    let bry = (yn - 0.295) / 0.048
+                                                    let br2 = min(blx * blx + bly * bly, brx * brx + bry * bry)
+                                                    if br2 < 1.0 {
+                                                        let bBoost = (1.0 - br2) * 0.90
+                                                        cur = min(1.0, cur + (1.0 - cur) * bBoost)
+                                                        activeMask[idx] = cur
+                                                    }
+                                                }
+                                                let dx = (xn - 0.50) / 0.28
+                                                let r2 = dx * dx + dy * dy
+                                                if r2 >= 1.0 { continue }
+                                                if cur > 0.56 && cur < 0.99 {
+                                                    let boost = pow(1.0 - r2, 0.75) * 0.78
+                                                    activeMask[idx] = min(1.0, cur + (1.0 - cur) * boost)
+                                                }
+                                            }
+                                        }
+                                        let visRatio = activeMask.reduce(Float(0), +) / Float(max(1, activeMask.count))
+                                        // v15.2: NEVER stamp full ellipse256 over hands when occluders cover the face!
+                                        if visRatio > 0.04 {
+                                            if options.colorMatch {
+                                                CinemaVFXEngine.applyBoundarySeamlessSkinBlend(orig: activeOrig, gen: &face, mask: &activeMask, size: outSize)
+                                            }
+                                            if options.laplacianBlend {
+                                                ImageOps.laplacianPasteBack(frame: ptr, width: outW, height: outH, bpr: bpr,
+                                                                            faceToFrame: activeToFace.inverse(), face: face, size: outSize,
+                                                                            mask: activeMask, strength: effBlendStr)
+                                            } else {
+                                                ImageOps.pasteBack(frame: ptr, width: outW, height: outH, bpr: bpr,
+                                                                   faceToFrame: activeToFace.inverse(), face: face, size: outSize,
+                                                                   mask: activeMask, strength: effBlendStr)
+                                            }
+                                        }
+                                        if options.faceDebugger {
+                                            Self.drawDebugOverlay(frame: ptr, width: outW, height: outH, bpr: bpr, box: m.face.box, points: m.smoothPoints)
+                                        }
+                                    }
+                                }
+                            } else if let cSwap = classicSwapper {
+                                cSwap.setLatent(srcInfo.poses.count > 1 ? cSwap.latent(from: activeEmb) : srcInfo.classicLatent)
+                                guard let to128 = FaceAlign.similarity(from: m.smoothPoints, to: FaceAlign.template(size: 128)) else { continue }
+                                ImageOps.warpToFace(base: UnsafePointer(ptr), srcWidth: outW, srcHeight: outH, srcBPR: bpr,
+                                                    dstToSrc: to128.inverse(), size: 128, out: &orig128)
+                                if var face = (try? cSwap.swap(target: orig128))
+                                    ?? prevFaceCache[m.targetIndex].flatMap({ $0.count == 128 * 128 * 3 ? $0 : nil }) {
+                                    if options.temporalSmooth, let prev = prevFaceCache[m.targetIndex], prev.count == face.count {
+                                        for i in 0..<face.count { face[i] = 0.72 * face[i] + 0.28 * prev[i] }
+                                    }
+                                    prevFaceCache[m.targetIndex] = face
+                                    var cMask = ellipse128
+                                    if options.xsegOcclusion, let xm = masker.createOcclusionMask(origPlanarRGB: orig128, size: 128) {
+                                        for i in 0..<cMask.count { cMask[i] = min(cMask[i], xm[i]) }
+                                    }
+                                    if options.xsegOcclusion, let sm = masker.createSelfieMulticlassMask(origPlanarRGB: orig128, size: 128) {
+                                        for i in 0..<cMask.count { cMask[i] = min(cMask[i], sm[i]) }
+                                    }
+                                    if options.bisenetRegion, let rm = masker.createRegionMask(origPlanarRGB: orig128, size: 128, preserveInnerMouth: options.preserveInnerMouth) {
+                                        for i in 0..<cMask.count { cMask[i] = min(cMask[i], rm[i]) }
+                                    }
+                                    metalProcessor.process(
+                                        orig: orig128, gen: &face, mask: cMask, size: 128,
+                                        colorMatch: options.colorMatch,
+                                        sharpenAmount: options.sharpenStrength,
+                                        skinSmooth: options.skinSmoothing,
+                                        brightness: options.faceBrightness,
+                                        warmth: options.faceWarmth,
+                                        targetIndex: m.targetIndex
+                                    )
+                                    if options.preserveInnerMouth {
+                                        ImageOps.restoreNaturalMouthInterior(orig: orig128, gen: &face, innerMouthMask: nil, size: 128)
+                                    }
+                                    ImageOps.pasteBack(frame: ptr, width: outW, height: outH, bpr: bpr,
+                                                       faceToFrame: to128.inverse(), face: face, size: 128,
+                                                       mask: cMask, strength: options.blendStrength)
+                                }
+                            }
+                        }
+                    }
+                    if let fEnh = frameEnhancer,
+                       let fBase = CVPixelBufferGetBaseAddress(dst) {
+                        let fPtr = fBase.bindMemory(to: UInt8.self, capacity: CVPixelBufferGetBytesPerRow(dst) * outH)
+                        fEnh.enhanceInPlace(frame: fPtr, width: outW, height: outH, bpr: CVPixelBufferGetBytesPerRow(dst), blend: options.frameEnhancerBlend, faceRegions: swappedFaceBoxes)
+                    }
+                    CVPixelBufferUnlockBaseAddress(dst, [])
+                }
+                dstBuffer = dst
+            }
+
+            guard let dst = dstBuffer else {
+                encodeGroup.wait()
+                throw PipelineError.writerFailed("pool exhausted")
+            }
+            encodeLock.lock()
+            let prevEncErr = encodeError
+            encodeLock.unlock()
+            if let err = prevEncErr {
+                encodeGroup.wait()
+                throw err
+            }
+            encodeSem.wait()
+            let encPTS = outPTS
+            encodeGroup.enter()
+            encodeQueue.async {
+                defer {
+                    encodeSem.signal()
+                    encodeGroup.leave()
+                }
+                encodeLock.lock()
+                let hasErr = (encodeError != nil)
+                encodeLock.unlock()
+                if hasErr { return }
+                while !writerInput.isReadyForMoreMediaData {
+                    if writer.status != .writing { break }
+                    usleep(1000)
+                }
+                if writer.status != .writing {
+                    encodeLock.lock()
+                    encodeError = PipelineError.writerFailed(writer.error?.localizedDescription ?? "writer stopped")
+                    encodeLock.unlock()
+                    return
+                }
+                if !adaptor.append(dst, withPresentationTime: encPTS) {
+                    encodeLock.lock()
+                    encodeError = PipelineError.writerFailed(writer.error?.localizedDescription ?? "append")
+                    encodeLock.unlock()
+                }
+            }
+
+            frameIndex += 1
+            if frameIndex % 3 == 0 || frameIndex == totalFrames {
+                let baseFrac = preScannedFrames != nil ? 0.16 : 0.0
+                let frac = min(0.97, baseFrac + (0.97 - baseFrac) * (Double(frameIndex) / Double(totalFrames)))
+                let elapsed = Date().timeIntervalSince(startWallTime)
+                let eta: Double? = (frameIndex >= 12 && frac > 0.01) ? max(0, elapsed * (1.0 - frac) / frac) : nil
+                progress(PipelineProgress(fraction: frac, currentFrame: frameIndex, totalFrames: totalFrames,
+                                          etaSeconds: eta, thermalWarning: thermal == .serious || thermal == .critical))
+            }
+        }
+
+        // v14.1: Free Pass 1 trajectory cache before final mux & verify reader did not abort mid-stream
+        preScannedFrames = nil
+        if reader.status == .failed {
+            writer.cancelWriting()
+            try? FileManager.default.removeItem(at: tempURL)
+            throw PipelineError.readerFailed(reader.error?.localizedDescription ?? "reader failed")
+        }
+        guard frameIndex > 0 else {
+            writer.cancelWriting()
+            try? FileManager.default.removeItem(at: tempURL)
+            throw PipelineError.readerFailed("không đọc được khung hình nào")
+        }
+
+        // v19.2 Max-Speed: Drain in-flight async encode frames before closing writer
+        encodeGroup.wait()
+        encodeLock.lock()
+        let finalEncErr = encodeError
+        encodeLock.unlock()
+        if let err = finalEncErr {
+            writer.cancelWriting()
+            try? FileManager.default.removeItem(at: tempURL)
+            throw err
+        }
+        writerInput.markAsFinished()
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            writer.finishWriting {
+                if writer.status == .completed { cont.resume() }
+                else { cont.resume(throwing: PipelineError.writerFailed(writer.error?.localizedDescription ?? "finishWriting")) }
+            }
+        }
+
+        try await mux(videoURL: tempURL, original: asset, audioRange: clipRange, outputURL: outputURL)
+        try? FileManager.default.removeItem(at: tempURL)
+
+        let attrs = try? FileManager.default.attributesOfItem(atPath: outputURL.path)
+        let fSize = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+        let outAsset = AVURLAsset(url: outputURL)
+        let playable = (try? await outAsset.load(.isPlayable)) ?? false
+        guard fSize > 1024, playable else { throw PipelineError.outputCorrupted }
+
+        progress(PipelineProgress(fraction: 1.0, currentFrame: frameIndex, totalFrames: max(frameIndex, 1), etaSeconds: 0, thermalWarning: false))
+    }
+
+    /// v9.4 Pass 1: Fast lightweight trajectory pre-scan + bidirectional gap bridging + zero-phase smoothing.
+    private func runPass1PreScan(asset: AVAsset,
+                                 videoTrack: AVAssetTrack,
+                                 clipRange: CMTimeRange,
+                                 exif: CGImagePropertyOrientation,
+                                 scale: CGFloat,
+                                 outW: Int,
+                                 outH: Int,
+                                 bounds: CGRect,
+                                 nominalDt: Double,
+                                 totalFrames: Int,
+                                 targets: [FaceTarget],
+                                 recognizer: ArcFace?,
+                                 options: SwapOptions,
+                                 progress: @escaping (PipelineProgress) -> Void) async throws -> [[PreScannedTargetMatch]] {
+        let reader1 = try AVAssetReader(asset: asset)
+        reader1.timeRange = clipRange
+        let out1 = AVAssetReaderTrackOutput(
+            track: videoTrack,
+            outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+        )
+        out1.alwaysCopiesSampleData = false
+        guard reader1.canAdd(out1) else { return [] }
+        reader1.add(out1)
+        guard reader1.startReading() else { return [] }
+
+        var pbOpt: CVPixelBuffer?
+        let attrs: [String: Any] = [
+            kCVPixelBufferCGImageCompatibilityKey as String: true,
+            kCVPixelBufferCGBitmapContextCompatibilityKey as String: true,
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:]
+        ]
+        guard CVPixelBufferCreate(kCFAllocatorDefault, outW, outH, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pbOpt) == kCVReturnSuccess,
+              let workBuf = pbOpt else {
+            reader1.cancelReading()
+            return []
+        }
+
+        // v14.1: Reuse self.detector instead of loading a duplicate SCRFD Core ML model in RAM!
+        let scanDetector = self.detector
+        let scanTracker = TargetTracker(targets: targets)
+        let scanCam = CameraMotionEstimator()
+        var rawFrames: [[PreScannedTargetMatch]] = []
+        rawFrames.reserveCapacity(totalFrames + 16)
+        var prevLuma: [Float] = []
+        var lastScanBox: CGRect? = nil
+        var lastMoveRatio: CGFloat = 1.0
+        var sceneId = 0
+        var idx = 0
+
+        while reader1.status == .reading {
+            if isCancelled {
+                reader1.cancelReading()
+                throw PipelineError.cancelled
+            }
+            guard let sample = out1.copyNextSampleBuffer() else { break }
+
+            // v16.1 Velocity-Adaptive Pass 1 Stride: skip odd frames ONLY when head is calm (move < 5.5%);
+            // automatically switches to 100% full-frame scanning during fast head shakes/actions!
+            if idx > 1 && (idx & 1) == 1 && lastMoveRatio < 0.018 && !rawFrames.isEmpty && !rawFrames[rawFrames.count - 1].isEmpty {
+                rawFrames.append([])
+                idx += 1
+                continue
+            }
+
+            var frameMatches: [PreScannedTargetMatch] = []
+            autoreleasepool {
+                guard let srcBuf = CMSampleBufferGetImageBuffer(sample) else { return }
+                let ci = CIImage(cvPixelBuffer: srcBuf).oriented(exif)
+                let extent = ci.extent
+                let shifted = ci.transformed(by: CGAffineTransform(translationX: -extent.origin.x, y: -extent.origin.y))
+                let scaled = shifted.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+                self.renderCI(scaled, to: workBuf, bounds: bounds)
+
+                let faces = (try? scanDetector.detectWithAutoRotation(
+                    in: workBuf, tracked: true, allowRotation: options.autoRotation, hintBoxes: scanTracker.predictedBoxes, expectedCount: max(1, targets.count)
+                )) ?? []
+
+                CVPixelBufferLockBaseAddress(workBuf, .readOnly)
+                defer { CVPixelBufferUnlockBaseAddress(workBuf, .readOnly) }
+                guard let base = CVPixelBufferGetBaseAddress(workBuf) else { return }
+                let bpr = CVPixelBufferGetBytesPerRow(workBuf)
+                let ptr = base.bindMemory(to: UInt8.self, capacity: bpr * outH)
+                let curLuma = Self.sampleFrameLuma(ptr: UnsafePointer(ptr), outW: outW, outH: outH, bpr: bpr)
+                if prevLuma.count == curLuma.count {
+                    var mad: Float = 0
+                    for i in 0..<curLuma.count { mad += abs(curLuma[i] - prevLuma[i]) }
+                    if (mad / Float(curLuma.count)) > 0.48 {
+                        sceneId += 1
+                        scanTracker.resetAll()
+                        scanCam.reset()
+                    }
+                }
+                prevLuma = curLuma
+
+                let p1Cam = scanCam.estimateShift(framePtr: UnsafePointer(ptr), width: outW, height: outH, bpr: bpr)
+                let updated = scanTracker.update(
+                    faces: faces, dt: nominalDt,
+                    frameWidth: outW, frameHeight: outH,
+                    framePtr: UnsafePointer(ptr), bpr: bpr,
+                    recognizer: recognizer,
+                    camDx: p1Cam.dx, camDy: p1Cam.dy
+                )
+                frameMatches = updated.map { m in
+                    PreScannedTargetMatch(
+                        targetIndex: m.targetIndex,
+                        face: m.face,
+                        smoothPoints: m.smoothPoints,
+                        coastFade: m.coastFade,
+                        isRealDetection: m.isRealDetection,
+                        sceneId: sceneId,
+                        vx: 0, vy: 0
+                    )
+                }
+            }
+            if let firstBox = frameMatches.first?.face.box {
+                if let prevB = lastScanBox {
+                    let mv = hypot(firstBox.midX - prevB.midX, firstBox.midY - prevB.midY)
+                    lastMoveRatio = mv / max(32.0, max(prevB.width, prevB.height))
+                } else {
+                    lastMoveRatio = 1.0
+                }
+                lastScanBox = firstBox
+            } else {
+                lastMoveRatio = 1.0
+                lastScanBox = nil
+            }
+            rawFrames.append(frameMatches)
+            idx += 1
+            if idx % 6 == 0 || idx == totalFrames {
+                let frac = min(0.155, 0.155 * (Double(idx) / Double(max(1, totalFrames))))
+                progress(PipelineProgress(fraction: frac, currentFrame: idx, totalFrames: totalFrames, etaSeconds: nil, thermalWarning: false))
+            }
+        }
+
+        return TwoPassBidirectionalSmoother.refine(frames: rawFrames, targetCount: targets.count)
+    }
+
+    /// v13.3 Pre-Swap Clean Infill: fills occluded regions (hands, mics, cups, dark rims) with luminance-matched
+    /// clean face pixels from previous frames BEFORE feeding into HyperSwap so HyperSwap never blurs or distorts!
+    private static func applyPreSwapCleanInfill(orig: [Float],
+                                                cleanCache: [Float]?,
+                                                prevMask: [Float]?,
+                                                size: Int,
+                                                out: inout [Float]) {
+        let plane = size * size
+        guard let clean = cleanCache, let pm = prevMask,
+              clean.count == plane * 3, pm.count == plane, orig.count == plane * 3 else { return }
+
+        var sumOrig: Float = 0, sumClean: Float = 0, cnt: Float = 0
+        for i in stride(from: 0, to: plane, by: 4) {
+            if pm[i] > 0.80 {
+                sumOrig += 0.299 * orig[i] + 0.587 * orig[plane + i] + 0.114 * orig[2 * plane + i]
+                sumClean += 0.299 * clean[i] + 0.587 * clean[plane + i] + 0.114 * clean[2 * plane + i]
+                cnt += 1
+            }
+        }
+        guard cnt >= 32, sumClean > 1e-3 else { return }
+        let gain = min(1.45, max(0.65, sumOrig / sumClean))
+
+        for i in 0..<plane {
+            let m = pm[i]
+            if m < 0.55 {
+                let fillW = min(0.85, (0.55 - m) / 0.55)
+                let invW = 1.0 - fillW
+                out[i]             = orig[i] * invW + min(1.0, clean[i] * gain) * fillW
+                out[plane + i]     = orig[plane + i] * invW + min(1.0, clean[plane + i] * gain) * fillW
+                out[2 * plane + i] = orig[2 * plane + i] * invW + min(1.0, clean[2 * plane + i] * gain) * fillW
+            }
+        }
+    }
+
+    private static func updateCleanOrigCache(cache: inout [Int: [Float]],
+                                             targetIndex: Int,
+                                             orig: [Float],
+                                             mask: [Float],
+                                             size: Int) {
+        let plane = size * size
+        guard orig.count == plane * 3, mask.count == plane else { return }
+        if var existing = cache[targetIndex], existing.count == plane * 3 {
+            for i in 0..<plane where mask[i] > 0.82 {
+                existing[i]             = existing[i] * 0.82 + orig[i] * 0.18
+                existing[plane + i]     = existing[plane + i] * 0.82 + orig[plane + i] * 0.18
+                existing[2 * plane + i] = existing[2 * plane + i] * 0.82 + orig[2 * plane + i] * 0.18
+            }
+            cache[targetIndex] = existing
+        } else {
+            cache[targetIndex] = orig
+        }
+    }
+
+    /// Exact port of LiveFaceCam's `_run_swapper` 2x Pixel Boost:
+    /// Splits 512x512 aligned crop into 4 interleaved 256x256 tiles, swaps each with HyperSwap 256, and weaves back to 512x512!
+    private static func swapPixelBoost2x(swapper: HyperSwapper, orig512: [Float]) -> ([Float], [Float]?)? {
+        let s = 256, big = 512
+        let sPlane = s * s, bPlane = big * big
+        var outFace = [Float](repeating: 0, count: bPlane * 3)
+        var outMask = [Float](repeating: 1.0, count: bPlane)
+        var hasMask = false
+        var tile = [Float](repeating: 0, count: sPlane * 3)
+
+        for dy in 0..<2 {
+            for dx in 0..<2 {
+                for c in 0..<3 {
+                    let sOff = c * sPlane, bOff = c * bPlane
+                    for y in 0..<s {
+                        let by = y * 2 + dy
+                        for x in 0..<s {
+                            tile[sOff + y * s + x] = orig512[bOff + by * big + (x * 2 + dx)]
+                        }
+                    }
+                }
+                guard let tileRes = try? swapper.swap(targetPlanarRGB: tile) else {
+                    // v12.5 Anti-Flash Fix: NEVER paste raw unswapped `tile` back into 512px output!
+                    // Returning nil triggers clean `prevFaceCache` hold so swapped face never flashes back to original.
+                    return nil
+                }
+                let swappedTile = tileRes.face
+                let maskTile = tileRes.aiMask
+                for c in 0..<3 {
+                    let sOff = c * sPlane, bOff = c * bPlane
+                    for y in 0..<s {
+                        let by = y * 2 + dy
+                        for x in 0..<s {
+                            outFace[bOff + by * big + (x * 2 + dx)] = swappedTile[sOff + y * s + x]
+                        }
+                    }
+                }
+                if let mt = maskTile {
+                    hasMask = true
+                    for y in 0..<s {
+                        let by = y * 2 + dy
+                        for x in 0..<s {
+                            outMask[by * big + (x * 2 + dx)] = mt[y * s + x]
+                        }
+                    }
+                }
+            }
+        }
+        return (outFace, hasMask ? outMask : nil)
+    }
+
+    /// Exact port of LiveFaceCam's `_create_elliptical_mask` (center=0.5, axes=0.44, wide smooth feather).
+    private static func liveFaceCamEllipseMask(size: Int) -> [Float] {
+        var mask = [Float](repeating: 0, count: size * size)
+        let cx = Double(size) * 0.5
+        let cy = Double(size) * 0.5
+        let rx = Double(size) * 0.44
+        let ry = Double(size) * 0.44
+        let inner = 0.72
+        let outer = 1.00
+        for y in 0..<size {
+            for x in 0..<size {
+                let dx = (Double(x) - cx) / rx
+                let dy = (Double(y) - cy) / ry
+                let d = (dx * dx + dy * dy).squareRoot()
+                let v: Double
+                if d <= inner { v = 1.0 }
+                else if d >= outer { v = 0.0 }
+                else {
+                    let t = (d - inner) / (outer - inner)
+                    v = 1.0 - (t * t * (3.0 - 2.0 * t))
+                }
+                mask[y * size + x] = Float(v)
+            }
+        }
+        return mask
+    }
+
+    private func checkStorageSpace(for videoURL: URL) throws {
+        let attrs = try? FileManager.default.attributesOfItem(atPath: videoURL.path)
+        let srcBytes = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+        let values = try? URL(fileURLWithPath: NSTemporaryDirectory()).resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+        if let avail = values?.volumeAvailableCapacityForImportantUsage, srcBytes > 0, avail < srcBytes * 3 {
+            throw PipelineError.lowStorage
+        }
+    }
+
+    private func req(_ url: URL?, _ name: String) throws -> URL {
+        guard let url = url else { throw ModelError.missing(name) }
+        return url
+    }
+
+    private func mux(videoURL: URL, original: AVAsset, audioRange: CMTimeRange, outputURL: URL) async throws {
+        let comp = AVMutableComposition()
+        let videoAsset = AVURLAsset(url: videoURL)
+        guard let srcVideo = try await videoAsset.loadTracks(withMediaType: .video).first,
+              let vTrack = comp.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid) else {
+            throw PipelineError.exportFailed
+        }
+        let vDur = try await videoAsset.load(.duration)
+        try vTrack.insertTimeRange(CMTimeRange(start: .zero, duration: vDur), of: srcVideo, at: .zero)
+
+        if let srcAudio = try await original.loadTracks(withMediaType: .audio).first,
+           let aTrack = comp.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) {
+            let useDur = CMTimeCompare(audioRange.duration, vDur) < 0 ? audioRange.duration : vDur
+            try? aTrack.insertTimeRange(CMTimeRange(start: audioRange.start, duration: useDur), of: srcAudio, at: .zero)
+        }
+
+        // v14.1 Bulletproof 3-tier audio mux:
+        // Tier 1: Fast passthrough to .mp4 (zero re-encode)
+        // Tier 2: Re-encode audio/container via HighestQuality if iPhone .mov uses LPCM/ALAC/Spatial audio incompatible with .mp4 passthrough
+        // Tier 3: Never discard a finished swap at 98% — copy swapped video track cleanly if audio track is unexportable
+        func runExport(preset: String) async -> Bool {
+            try? FileManager.default.removeItem(at: outputURL)
+            guard let export = AVAssetExportSession(asset: comp, presetName: preset) else { return false }
+            export.outputURL = outputURL
+            export.outputFileType = .mp4
+            export.shouldOptimizeForNetworkUse = true
+            return await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+                export.exportAsynchronously {
+                    cont.resume(returning: export.status == .completed)
+                }
+            }
+        }
+
+        if await runExport(preset: AVAssetExportPresetPassthrough) { return }
+        if await runExport(preset: AVAssetExportPresetHighestQuality) { return }
+        try? FileManager.default.removeItem(at: outputURL)
+        try FileManager.default.copyItem(at: videoURL, to: outputURL)
+    }
+
+
+    /// FaceFusion Face Debugger overlay: draws cyan bounding box + bright green 5-point landmarks directly on frame.
+    static func drawDebugOverlay(frame ptr: UnsafeMutablePointer<UInt8>,
+                                 width: Int, height: Int, bpr: Int,
+                                 box: CGRect, points: [CGPoint]) {
+        func putPx(_ x: Int, _ y: Int, _ r: UInt8, _ g: UInt8, _ b: UInt8) {
+            guard x >= 0, y >= 0, x < width, y < height else { return }
+            let p = y * bpr + x * 4
+            ptr[p] = b; ptr[p + 1] = g; ptr[p + 2] = r
+        }
+        let x0 = max(0, Int(box.minX)), y0 = max(0, Int(box.minY))
+        let x1 = min(width - 1, Int(box.maxX)), y1 = min(height - 1, Int(box.maxY))
+        for t in 0..<2 {
+            for x in x0...x1 { putPx(x, y0 + t, 0, 235, 255); putPx(x, y1 - t, 0, 235, 255) }
+            for y in y0...y1 { putPx(x0 + t, y, 0, 235, 255); putPx(x1 - t, y, 0, 235, 255) }
+        }
+        for pt in points {
+            let cx = Int(pt.x.rounded()), cy = Int(pt.y.rounded())
+            for dy in -3...3 { for dx in -3...3 { if dx * dx + dy * dy <= 9 { putPx(cx + dx, cy + dy, 40, 255, 110) } } }
+        }
+    }
+
+    static func exifOrientation(_ t: CGAffineTransform) -> CGImagePropertyOrientation {
+        let eps: CGFloat = 0.01
+        func eq(_ a: CGFloat, _ b: CGFloat) -> Bool { abs(a - b) < eps }
+        if eq(t.a, 1) && eq(t.b, 0) && eq(t.c, 0) && eq(t.d, 1) { return .up }
+        if eq(t.a, 0) && eq(t.b, 1) && eq(t.c, -1) && eq(t.d, 0) { return .right }
+        if eq(t.a, 0) && eq(t.b, -1) && eq(t.c, 1) && eq(t.d, 0) { return .left }
+        if eq(t.a, -1) && eq(t.b, 0) && eq(t.c, 0) && eq(t.d, -1) { return .down }
+        if eq(t.a, -1) && eq(t.b, 0) && eq(t.c, 0) && eq(t.d, 1) { return .upMirrored }
+        if eq(t.a, 1) && eq(t.b, 0) && eq(t.c, 0) && eq(t.d, -1) { return .downMirrored }
+        if eq(t.a, 0) && eq(t.b, -1) && eq(t.c, -1) && eq(t.d, 0) { return .leftMirrored }
+        if eq(t.a, 0) && eq(t.b, 1) && eq(t.c, 1) && eq(t.d, 0) { return .rightMirrored }
+        return .up
+    }
+}
