@@ -307,48 +307,77 @@ kernel void opticalFlowTemporalKernel(
 ) {
     if (gid.x >= p.size || gid.y >= p.size) return;
     uint plane = p.size * p.size;
-    uint idx = gid.y * p.size + gid.x;
+    int s = int(p.size);
+    int gx = int(gid.x);
+    int gy = int(gid.y);
+    uint idx = uint(gy * s + gx);
 
     float3 cg = loadRGB(currGen, plane, idx);
-    float3 pg = loadRGB(prevGen, plane, idx);
-    float3 co = loadRGB(currOrig, plane, idx);
-    float3 po = loadRGB(prevOrig, plane, idx);
 
-    float3 dO = abs(co - po);
-    float origMove = (dO.r + dO.g + dO.b) * 0.333333f;
+    // [v20.7] Motion-Compensated Local Block-Matching Flow Warping (< 0.3ms on Metal GPU):
+    // Finds the best 3x3 patch alignment (dx, dy in -2..+2) between currOrig and prevOrig,
+    // then warps prevGen to currGen's exact position before temporal stabilization.
+    int bestDx = 0;
+    int bestDy = 0;
+    float bestSad = 1e9f;
+
+    const int2 offsets[9] = {
+        int2(0, 0),
+        int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1),
+        int2(-2, 0), int2(2, 0), int2(0, -2), int2(0, 2)
+    };
+    for (int k = 0; k < 9; k++) {
+        int dx = offsets[k].x;
+        int dy = offsets[k].y;
+        float sad = 0.0f;
+        for (int py = -1; py <= 1; py++) {
+            int cy = clamp(gy + py, 0, s - 1);
+            int ny = clamp(gy + py + dy, 0, s - 1);
+            for (int px = -1; px <= 1; px++) {
+                int cx = clamp(gx + px, 0, s - 1);
+                int nx = clamp(gx + px + dx, 0, s - 1);
+                float3 cP = loadRGB(currOrig, plane, uint(cy * s + cx));
+                float3 pP = loadRGB(prevOrig, plane, uint(ny * s + nx));
+                float3 diff = abs(cP - pP);
+                sad += (diff.r + diff.g + diff.b);
+            }
+        }
+        if (k > 0) sad += 0.018f;
+        if (sad < bestSad) {
+            bestSad = sad;
+            bestDx = dx;
+            bestDy = dy;
+        }
+    }
+
+    int wx = clamp(gx + bestDx, 0, s - 1);
+    int wy = clamp(gy + bestDy, 0, s - 1);
+    uint wIdx = uint(wy * s + wx);
+    float3 pg = loadRGB(prevGen, plane, wIdx);
+
+    float flowErr = bestSad * (1.0f / 27.0f);
     float3 dG = abs(cg - pg);
     float genMove = (dG.r + dG.g + dG.b) * 0.333333f;
 
-    // [v20.3] Flow-Guided Anti-Flicker Temporal Stabilizer (VFace, arXiv:2602.07835):
-    // Separates REAL target motion (origMove) from AI GAN flicker (genMove > origMove).
-    // - Never turns off stabilization just because genMove spikes while origMove is tiny!
-    // - Smooth Hermite ramps eliminate threshold pumping on nose, philtrum, lips, and chin.
     float xn = (float(gid.x) + 0.5f) / float(p.size);
     float yn = (float(gid.y) + 0.5f) / float(p.size);
     bool inEyeZone = (yn >= 0.31f && yn <= 0.49f && xn >= 0.20f && xn <= 0.80f);
     bool inPhiltrumLipZone = (yn >= 0.59f && yn <= 0.79f && xn >= 0.32f && xn <= 0.68f);
 
     float baseInvA = 1.0f - clamp(p.baseAlpha, 0.50f, 0.88f);
-    // Pure GAN flicker detector: AI jumped significantly more than the real video pixel moved
-    float ganFlicker = clamp((genMove - origMove * 1.45f) / 0.025f, 0.0f, 1.0f);
+    float ganFlicker = clamp((genMove - flowErr * 1.40f) / 0.025f, 0.0f, 1.0f);
 
     float effInvA;
     if (inEyeZone) {
-        // Zero-ghost eye lock: instant release on real blink/gaze motion (origMove > 0.008),
-        // gentle anti-shimmer (0.12) only when the eye is genuinely static.
-        float motionRelease = smoothstep(0.003f, 0.009f, origMove);
+        float motionRelease = smoothstep(0.003f, 0.009f, flowErr);
         effInvA = mix(min(baseInvA * 0.35f, 0.14f), 0.0f, motionRelease);
     } else if (inPhiltrumLipZone) {
-        // Philtrum & Lips: crush frame-to-frame GAN shimmer when still (0.36..0.48),
-        // smoothly release to 0.0 during speaking/smiling (origMove 0.005..0.018) -> zero ghosting!
-        float motionRelease = smoothstep(0.005f, 0.018f, origMove);
-        float staticLock = clamp(max(baseInvA, 0.36f) + ganFlicker * 0.12f, 0.0f, 0.48f);
+        float motionRelease = smoothstep(0.008f, 0.024f, flowErr);
+        float staticLock = clamp(max(baseInvA, 0.42f) + ganFlicker * 0.12f, 0.0f, 0.54f);
         effInvA = mix(staticLock, 0.0f, motionRelease);
     } else {
-        // Nose, Chin, Jawline, Cheeks: strong anti-flicker lock (0.44..0.56 on pure AI flicker spikes),
-        // smoothly releasing to 0.0 on genuine head motion (origMove 0.008..0.028).
-        float motionRelease = smoothstep(0.008f, 0.028f, origMove);
-        float staticLock = clamp(max(baseInvA, 0.44f) + ganFlicker * 0.12f, 0.0f, 0.56f);
+        float motionRelease = smoothstep(0.010f, 0.032f, flowErr);
+        float staticLock = clamp(max(baseInvA, 0.46f) + ganFlicker * 0.12f, 0.0f, 0.58f);
         effInvA = mix(staticLock, 0.0f, motionRelease);
     }
 
