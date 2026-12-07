@@ -795,7 +795,17 @@ def main():
         lp_ok = try_optional_model(LP_MOTION_URLS, work / "lp_motion.onnx", lp_m_pkg, size=256, min_bytes=20_000_000, out_root=out, allow_fp32_fallback=False)
     if lp_ok:
         lp_ok = try_optional_model(LP_GENERATOR_URLS, work / "lp_generator.onnx", lp_g_pkg, size=None, min_bytes=50_000_000, out_root=out, allow_fp32_fallback=False)
-    if not lp_ok:
+    if lp_ok:
+        # [v20.8] Enable all 3 lightweight LivePortrait auxiliary MLP modules (~2.3 MB total):
+        # lp_stitcher (seamless jaw/head stitching), lp_eye_retarget (clean full blink/wink closure),
+        # and lp_lip_retarget (crisp lip alignment).
+        try_optional_model(LP_STITCH_URLS, work / "lp_stitcher.onnx", out / "lp_stitcher.mlpackage",
+                           size=None, min_bytes=100_000, out_root=out, allow_fp32_fallback=True)
+        try_optional_model(LP_EYE_URLS, work / "lp_eye_retarget.onnx", out / "lp_eye_retarget.mlpackage",
+                           size=None, min_bytes=100_000, out_root=out, allow_fp32_fallback=True)
+        try_optional_model(LP_LIP_URLS, work / "lp_lip_retarget.onnx", out / "lp_lip_retarget.mlpackage",
+                           size=None, min_bytes=100_000, out_root=out, allow_fp32_fallback=True)
+    else:
         log("LivePortrait 3-model chưa đủ bộ -> dọn sạch lp_* để không tốn dung lượng IPA")
         for p in (lp_f_pkg, lp_m_pkg, lp_g_pkg):
             shutil.rmtree(p, ignore_errors=True)
