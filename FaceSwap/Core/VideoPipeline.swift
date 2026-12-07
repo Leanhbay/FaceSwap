@@ -948,6 +948,14 @@ final class VideoPipeline {
                                         CinemaVFXEngine.applyEyelidClosureSync(orig: orig512, gen: &face, mask: mask, size: 512,
                                                                                meshLeftEye: mEyeL512, meshRightEye: mEyeR512,
                                                                                visionLeftEye: vEyeL512, visionRightEye: vEyeR512, targetIndex: m.targetIndex)
+                                        // [v21.0] 3D Hybrid Mesh Normal + Spherical Harmonics Relighting & Volume Sculpting
+                                        if let lm512 = lm512 {
+                                            CinemaVFXEngine.apply3DSphericalHarmonicsRelight(
+                                                orig: orig512, gen: &face, mask: mask,
+                                                meshPoints: lm512.points, zDepths: lm512.zDepths,
+                                                size: 512, meshScale: 1.0, strength: 0.55
+                                            )
+                                        }
                                         CinemaVFXEngine.applyPerPartAndMakeup(orig: orig512, gen: &face, size: 512,
                                                                               lipSaturationBoost: options.lipSaturationBoost,
                                                                               makeupTransfer: options.makeupTransfer)
@@ -1321,6 +1329,14 @@ final class VideoPipeline {
                                         CinemaVFXEngine.applyEyelidClosureSync(orig: activeOrig, gen: &face, mask: activeMask, size: outSize,
                                                                                meshLeftEye: mEyeL, meshRightEye: mEyeR,
                                                                                visionLeftEye: vEyeL, visionRightEye: vEyeR, targetIndex: m.targetIndex)
+                                        // [v21.0] 3D Hybrid Mesh Normal + Spherical Harmonics Relighting & Volume Sculpting
+                                        if let lm = lm68 {
+                                            CinemaVFXEngine.apply3DSphericalHarmonicsRelight(
+                                                orig: activeOrig, gen: &face, mask: activeMask,
+                                                meshPoints: lm.points, zDepths: lm.zDepths,
+                                                size: outSize, meshScale: meshScale, strength: 0.55
+                                            )
+                                        }
                                         // [08] & [09] Per-Part Lip Grading + Layered Makeup Preservation (only when enabled)
                                         if options.makeupTransfer > 0.01 || abs(options.lipSaturationBoost) > 0.01 {
                                             CinemaVFXEngine.applyPerPartAndMakeup(orig: activeOrig, gen: &face, size: outSize,
