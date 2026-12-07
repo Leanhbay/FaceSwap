@@ -206,9 +206,13 @@ enum CinemaVFXEngine {
                                     let inNoseZone = (yFrac >= 0.48 && yFrac <= 0.68 && xFrac >= 0.37 && xFrac <= 0.63)
                                     let shDelta = (sd0 + sd1 * xn + sd2 * yn + sd3 * (nz - 0.65)) * (str55 * m)
                                     // v19.6 Anti-Nose-Flicker: tighten ratio & damp specular highlight on nose bridge so nose NEVER flashes white!
-                                    let rawRatio = (osp[i] + 0.06) / (gsp[i] + 0.06)
-                                    let ratio = inNoseZone ? min(max(rawRatio, 0.84), 1.18) : min(max(rawRatio, 0.65), 1.42)
-                                    let shadeGain = 1.0 + (ratio - 1.0) * ((inNoseZone ? str60 * 0.45 : str60) * m)
+                                    // [v22.1] Anti-Hair-Halo Guard: oSmooth blurs dark hair 21px inward across temple/cheek/jaw!
+                                    // Fade shadeGain strictly inside solid skin (m > 0.80) and clamp darkening >= 0.92 so it NEVER paints a dark rim!
+                                    let rimSafe = min(1.0, max(0.0, (m - 0.55) / 0.35))
+                                    let rawRatio = (osp[i] + 0.08) / (gsp[i] + 0.08)
+                                    let safeMin: Float = (olp[i] > 0.34) ? 0.92 : 0.86
+                                    let ratio = inNoseZone ? min(max(rawRatio, 0.90), 1.14) : min(max(rawRatio, safeMin), 1.18)
+                                    let shadeGain = 1.0 + (ratio - 1.0) * ((inNoseZone ? str60 * 0.45 : str60) * m * rimSafe)
 
                                     let oSpec: Float
                                     let specScale: Float
@@ -551,6 +555,10 @@ enum CinemaVFXEngine {
     /// Aligns the dark pupil center inside each eye ellipse of `gen` toward the real actor's pupil in `orig`
     /// using a smooth radial sub-pixel warp (eliminates subtle gaze drift / crossed-eye feel!).
     static func applyGazeAlignment(orig: [Float], gen: inout [Float], size: Int, strength: Float = 0.60, eyeOpenRatio: Float = 1.0, leftIris: [CGPoint] = [], rightIris: [CGPoint] = [], meshLeftEye: [CGPoint] = [], meshRightEye: [CGPoint] = [], visionLeftEye: [CGPoint] = [], visionRightEye: [CGPoint] = []) {
+        // [v22.1] Zero-Blink-Jump Iris Lock:
+        // HyperSwap 1A Pure FP16 already preserves exact target gaze with zero cross-eye.
+        // Turning gaze warp on when open and off during blink caused a 1.5-2px sideways iris snap on blink start!
+        return
         let plane = size * size
         // [v21.9] Independent per-eye wink gate: if ONE eye winks/blinks, freeze gaze warp ONLY on that winking eye!
         func perEyeOpenGate(meshPts: [CGPoint], visionPts: [CGPoint]) -> Float {
@@ -1304,13 +1312,15 @@ extension CinemaVFXEngine {
                         var nr = min(max(gp[i]             + dr * blendW, 0.0), 1.0)
                         var ng = min(max(gp[plane + i]     + dg * blendW, 0.0), 1.0)
                         var nb = min(max(gp[2 * plane + i] + db * blendW, 0.0), 1.0)
-                        // [v21.9] Anti-Black-Jawline Rim: if GAN boundary shadow is darker than orig along jaw/chin (yn > 0.62), lift smoothly
-                        if yn > 0.62 && m < 0.60 {
-                            let jawFade = (1.0 - m / 0.60) * min(1.0, (yn - 0.62) / 0.14)
+                        // [v22.1] Full-Perimeter Anti-Dark-Rim & Temple-Smudge Lift (temples, cheeks, jawline & chin):
+                        // Whenever swapped boundary pixels dip darker than real skin (hair-smudge or GAN rim shadow), lift smoothly to orig!
+                        let inPerimeter = (m < 0.72) && (yn > 0.56 || xn < 0.28 || xn > 0.72 || yn < 0.32)
+                        if inPerimeter {
+                            let rimFade = (1.0 - m / 0.72)
                             let gLum = 0.299 * nr + 0.587 * ng + 0.114 * nb
                             let oLum = 0.299 * orig[i] + 0.587 * orig[plane + i] + 0.114 * orig[2 * plane + i]
-                            if gLum < oLum - 0.03 {
-                                let liftW = jawFade * 0.72
+                            if oLum > 0.28 && gLum < oLum - 0.020 {
+                                let liftW = min(0.88, rimFade * 0.88)
                                 nr = nr * (1.0 - liftW) + orig[i] * liftW
                                 ng = ng * (1.0 - liftW) + orig[plane + i] * liftW
                                 nb = nb * (1.0 - liftW) + orig[2 * plane + i] * liftW

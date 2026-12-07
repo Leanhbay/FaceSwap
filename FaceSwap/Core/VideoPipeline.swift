@@ -1491,11 +1491,10 @@ final class VideoPipeline {
                                             let row = fy * outSize
                                             for fx in 0..<outSize {
                                                 let i = row + fx
-                                                if yn > 0.22 {
-                                                    activeMask[i] = min(blurredMask[i], preFeatherMask[i])
-                                                } else {
-                                                    activeMask[i] = blurredMask[i]
-                                                }
+                                                // [v22.1] Smooth inward-only feather across temples, cheeks, jawline & chin (zero temple step!)
+                                                let inwardW = min(1.0, max(0.0, (yn - 0.12) / 0.14))
+                                                let clamped = min(blurredMask[i], preFeatherMask[i])
+                                                activeMask[i] = blurredMask[i] * (1.0 - inwardW) + clamped * inwardW
                                             }
                                         }
                                         // [02] Lens Defocus / Depth-of-Field Sharpness Match

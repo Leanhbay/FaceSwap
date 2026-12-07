@@ -722,14 +722,14 @@ enum ImageOps {
                     gen[plane + i]     = gen[plane + i]     * (1.0 - w) + orig[plane + i]     * w
                     gen[2 * plane + i] = gen[2 * plane + i] * (1.0 - w) + orig[2 * plane + i] * w
                 }
-                // Gentle anti-black-mouth lift inside mouth cavity
+                // [v22.1] Soft warm-lip parting lift: prevents harsh black outline along slightly parted lip line
                 let gr = gen[i], gg = gen[plane + i], gb = gen[2 * plane + i]
                 let gLuma = 0.299 * gr + 0.587 * gg + 0.114 * gb
-                if gLuma < 0.065 && rawW > 0.15 {
-                    let lift = (0.065 - gLuma) * rawW * 0.75
-                    gen[i]             = min(1.0, gr + lift * 1.35)
-                    gen[plane + i]     = min(1.0, gg + lift * 0.78)
-                    gen[2 * plane + i] = min(1.0, gb + lift * 0.75)
+                if gLuma < 0.18 && rawW > 0.05 {
+                    let lift = (0.18 - gLuma) * min(1.0, rawW * 1.35) * 0.45
+                    gen[i]             = min(1.0, gr + lift * 1.28)
+                    gen[plane + i]     = min(1.0, gg + lift * 0.80)
+                    gen[2 * plane + i] = min(1.0, gb + lift * 0.78)
                 }
             }
         }
