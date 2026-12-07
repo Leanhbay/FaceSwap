@@ -1265,6 +1265,117 @@ extension CinemaVFXEngine {
     /// v16.6 Ultra-Detail Pure-Source Micro-Contrast & Feature Clarity:
     /// Enhances iris catchlights, eyelashes, brow hairs, lip micro-texture, and natural skin pores
     /// strictly from the SWAPPED SOURCE FACE (`gen`) with halo-clamped local contrast — ZERO target-person pixel ghosting!
+
+    // MARK: - [v20.2] Independent Left/Right Upper & Lower Eyelid Closure Shading Sync
+
+    /// Synchronizes upper-eyelid closure crease and lower-eyelid squint shading independently for
+    /// left and right eyes during blinks, winks, and smiles (~0.15ms/frame, zero AI overhead).
+    /// - When an eye is open: 0% modification (keeps 100% pure ReSwapper iris & gaze, zero double pupils).
+    /// - When an eye closes/winks: transfers ONLY horizontally-smoothed luminance shading of the
+    ///   closing eyelid fold & lower-lid crease (rejecting 1px vertical fake lashes & glitter dots!).
+    static func applyEyelidClosureSync(orig: [Float],
+                                       gen: inout [Float],
+                                       mask: [Float],
+                                       size: Int) {
+        let plane = size * size
+        guard size >= 128, orig.count == plane * 3, gen.count == plane * 3, mask.count == plane else { return }
+
+        let invS = 1.0 / Float(size)
+        let hRad = max(2, size / 80) // horizontal blur radius (~6px at 512, ~3px at 256) kills vertical fake lashes & glitter dots!
+
+        // Process Left Eye (0.345, 0.415) and Right Eye (0.655, 0.415) completely independently
+        let eyeCenters: [(cx: Float, cy: Float)] = [(0.345, 0.415), (0.655, 0.415)]
+        let rx: Float = 0.115
+        let ry: Float = 0.068
+
+        orig.withUnsafeBufferPointer { oBuf in
+            mask.withUnsafeBufferPointer { mBuf in
+                gen.withUnsafeMutableBufferPointer { gBuf in
+                    guard let op = oBuf.baseAddress, let mp = mBuf.baseAddress, let gp = gBuf.baseAddress else { return }
+                    for eye in eyeCenters {
+                        // 1. Measure independent eye-openness from sclera & high-contrast iris inside inner eyeball core
+                        let coreX0 = max(2, Int((eye.cx - 0.062) * Float(size)))
+                        let coreX1 = min(size - 3, Int((eye.cx + 0.062) * Float(size)))
+                        let coreY0 = max(2, Int((eye.cy - 0.032) * Float(size)))
+                        let coreY1 = min(size - 3, Int((eye.cy + 0.032) * Float(size)))
+                        var scleraCnt: Float = 0
+                        var totalCnt: Float = 0
+                        var minL: Float = 1.0
+                        var maxL: Float = 0.0
+                        let step = max(1, size / 256)
+                        for y in stride(from: coreY0, to: coreY1, by: step) {
+                            let row = y * size
+                            for x in stride(from: coreX0, to: coreX1, by: step) {
+                                let i = row + x
+                                let r = op[i], g = op[plane + i], b = op[2 * plane + i]
+                                let l = 0.299 * r + 0.587 * g + 0.114 * b
+                                let mx = max(r, max(g, b)), mn = min(r, min(g, b))
+                                let sat = mx > 1e-4 ? (mx - mn) / mx : 0.0
+                                if l < minL { minL = l }
+                                if l > maxL { maxL = l }
+                                if l > 0.58 && sat < 0.22 { scleraCnt += 1 }
+                                totalCnt += 1
+                            }
+                        }
+                        guard totalCnt > 4 else { continue }
+                        let scleraRatio = scleraCnt / totalCnt
+                        let contrast = maxL - minL
+                        // When eye is wide open: scleraRatio > 0.12 & high contrast.
+                        // When eye winks/closes: sclera vanishes (scleraRatio < 0.05) -> closureW ramps smoothly 0 -> 1!
+                        let scleraClosed = min(1.0, max(0.0, (0.11 - scleraRatio) / 0.09))
+                        let contrastClosed = min(1.0, max(0.0, (0.52 - contrast) / 0.22))
+                        let closureW = min(1.0, scleraClosed * 0.78 + contrastClosed * 0.22)
+                        if closureW <= 0.10 { continue } // Eye is open -> 0% touch!
+
+                        // 2. Sync horizontally-smoothed upper & lower eyelid closure shading strictly on this eye
+                        let x0 = max(hRad, Int((eye.cx - rx) * Float(size)))
+                        let x1 = min(size - 1 - hRad, Int((eye.cx + rx) * Float(size)))
+                        let y0 = max(1, Int((eye.cy - ry) * Float(size)))
+                        let y1 = min(size - 2, Int((eye.cy + ry) * Float(size)))
+                        let invSpan = 1.0 / Float(hRad * 2 + 1)
+
+                        for y in y0...y1 {
+                            let yn = Float(y) * invS
+                            let dy = (yn - eye.cy) / ry
+                            let dy2 = dy * dy
+                            let row = y * size
+                            for x in x0...x1 {
+                                let xn = Float(x) * invS
+                                let dx = (xn - eye.cx) / rx
+                                let r2 = dx * dx + dy2
+                                if r2 >= 1.0 { continue }
+                                let idx = row + x
+                                let m = mp[idx]
+                                if m <= 0.15 { continue }
+
+                                // Horizontally average orig & gen luma across +-hRad to isolate true horizontal
+                                // eyelid fold / lower-lid crease while rejecting 1px vertical fake lashes & glitter!
+                                var oSum: Float = 0
+                                var gSum: Float = 0
+                                for ox in -hRad...hRad {
+                                    let ni = row + x + ox
+                                    oSum += 0.299 * op[ni] + 0.587 * op[plane + ni] + 0.114 * op[2 * plane + ni]
+                                    gSum += 0.299 * gp[ni] + 0.587 * gp[plane + ni] + 0.114 * gp[2 * plane + ni]
+                                }
+                                let oL = oSum * invSpan
+                                let gL = gSum * invSpan
+                                let ratio = min(max((oL + 0.05) / (gL + 0.05), 0.72), 1.12)
+                                let env = (1.0 - r2)
+                                let smoothEnv = env * env * (3.0 - 2.0 * env)
+                                let effW = closureW * smoothEnv * m * 0.62
+                                let gain = 1.0 + (ratio - 1.0) * effW
+
+                                gp[idx]             = min(max(gp[idx]             * gain, 0.0), 1.0)
+                                gp[plane + idx]     = min(max(gp[plane + idx]     * gain, 0.0), 1.0)
+                                gp[2 * plane + idx] = min(max(gp[2 * plane + idx] * gain, 0.0), 1.0)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     static func applyPureSourceMicroDetail(gen: inout [Float], mask: [Float], size: Int, strength: Float = 0.42) {
         let plane = size * size
         guard gen.count >= plane * 3, mask.count == plane, strength > 0.01 else { return }

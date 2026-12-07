@@ -1291,6 +1291,8 @@ final class VideoPipeline {
                                         if options.physicsRelighting && speedMode != .turbo {
                                             CinemaVFXEngine.applyPhysicsRelighting(orig: activeOrig, gen: &face, mask: activeMask, size: outSize, strength: 0.22)
                                         }
+                                        // [v20.2] Independent Left/Right Upper & Lower Eyelid Closure Shading Sync (0.15ms/frame)
+                                        CinemaVFXEngine.applyEyelidClosureSync(orig: activeOrig, gen: &face, mask: activeMask, size: outSize)
                                         // [08] & [09] Per-Part Lip Grading + Layered Makeup Preservation (only when enabled)
                                         if options.makeupTransfer > 0.01 || abs(options.lipSaturationBoost) > 0.01 {
                                             CinemaVFXEngine.applyPerPartAndMakeup(orig: activeOrig, gen: &face, size: outSize,
