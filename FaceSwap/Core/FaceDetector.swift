@@ -6,10 +6,126 @@ import CoreGraphics
 import UIKit
 
 struct FaceGeometryMetrics: Codable, Hashable {
-    let jawWidthRatio: Float    // cheek/jaw contour width divided by inter-eye distance (~2.0..2.7)
-    let faceLengthRatio: Float  // eye-mid to chin vertical length divided by inter-eye distance (~1.5..2.3)
+    let jawWidthRatio: Float      // jaw/lower-face width / inter-eye distance (~2.0..2.7)
+    let faceLengthRatio: Float    // eye-mid to chin length / inter-eye distance (~1.5..2.3)
+    let foreheadWidthRatio: Float // [v21.3] forehead width / inter-eye distance (~1.9..2.5)
+    let cheekWidthRatio: Float    // [v21.3] zygomatic cheekbone width / inter-eye distance (~2.1..2.7)
+    let noseWidthRatio: Float     // [v21.3] nostril/alar width / inter-eye distance (~0.50..0.78)
+    let noseBridgeZ: Float        // [v21.3] 3D nasal projection depth from face_mesh_478
+    let lipWidthRatio: Float      // [v21.3] mouth corner width / inter-eye distance (~0.72..1.05)
+    let chinLengthRatio: Float    // [v21.3] lower-lip to chin length / inter-eye distance (~0.45..0.72)
+    let hasMesh3D: Bool           // true when measured from 478-point 3D mesh
+
+    init(jawWidthRatio: Float,
+         faceLengthRatio: Float,
+         foreheadWidthRatio: Float = 2.15,
+         cheekWidthRatio: Float = 2.35,
+         noseWidthRatio: Float = 0.62,
+         noseBridgeZ: Float = 0.08,
+         lipWidthRatio: Float = 0.86,
+         chinLengthRatio: Float = 0.56,
+         hasMesh3D: Bool = false) {
+        self.jawWidthRatio = jawWidthRatio
+        self.faceLengthRatio = faceLengthRatio
+        self.foreheadWidthRatio = foreheadWidthRatio
+        self.cheekWidthRatio = cheekWidthRatio
+        self.noseWidthRatio = noseWidthRatio
+        self.noseBridgeZ = noseBridgeZ
+        self.lipWidthRatio = lipWidthRatio
+        self.chinLengthRatio = chinLengthRatio
+        self.hasMesh3D = hasMesh3D
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.jawWidthRatio      = (try? c.decode(Float.self, forKey: .jawWidthRatio)) ?? 2.25
+        self.faceLengthRatio    = (try? c.decode(Float.self, forKey: .faceLengthRatio)) ?? 1.85
+        self.foreheadWidthRatio = (try? c.decode(Float.self, forKey: .foreheadWidthRatio)) ?? 2.15
+        self.cheekWidthRatio    = (try? c.decode(Float.self, forKey: .cheekWidthRatio)) ?? 2.35
+        self.noseWidthRatio     = (try? c.decode(Float.self, forKey: .noseWidthRatio)) ?? 0.62
+        self.noseBridgeZ        = (try? c.decode(Float.self, forKey: .noseBridgeZ)) ?? 0.08
+        self.lipWidthRatio      = (try? c.decode(Float.self, forKey: .lipWidthRatio)) ?? 0.86
+        self.chinLengthRatio    = (try? c.decode(Float.self, forKey: .chinLengthRatio)) ?? 0.56
+        self.hasMesh3D          = (try? c.decode(Bool.self,  forKey: .hasMesh3D)) ?? false
+    }
 
     static let neutral = FaceGeometryMetrics(jawWidthRatio: 2.25, faceLengthRatio: 1.85)
+
+    /// [v21.3] Extracts full 6-region 3D facial anatomy from `face_mesh_478` landmarks & zDepths.
+    static func fromMesh478(points: [CGPoint], zDepths: [Float], fallback: FaceGeometryMetrics) -> FaceGeometryMetrics {
+        guard points.count >= 468, zDepths.count >= 468 else { return fallback }
+        func dist(_ a: Int, _ b: Int) -> Float {
+            Float(hypot(points[a].x - points[b].x, points[a].y - points[b].y))
+        }
+        // Inter-eye center reference (outer/inner corners)
+        let eLX = (points[33].x + points[133].x) * 0.5, eLY = (points[33].y + points[133].y) * 0.5
+        let eRX = (points[362].x + points[263].x) * 0.5, eRY = (points[362].y + points[263].y) * 0.5
+        let eyeDist = max(8.0, Float(hypot(eRX - eLX, eRY - eLY)))
+        let eyeMidY = Float((eLY + eRY) * 0.5)
+
+        let foreheadW = min(max(dist(103, 332) / eyeDist, 1.75), 2.65)
+        let cheekW    = min(max(dist(234, 454) / eyeDist, 1.90), 2.85)
+        let jawW      = min(max(dist(172, 397) / eyeDist, 1.65), 2.65)
+        let faceLen   = min(max((Float(points[152].y) - eyeMidY) / eyeDist, 1.45), 2.35)
+        let noseW     = min(max(dist(98, 327) / eyeDist, 0.45), 0.85)
+        let lipW      = min(max(dist(61, 291) / eyeDist, 0.65), 1.15)
+        let chinLen   = min(max((Float(points[152].y) - Float(points[17].y)) / eyeDist, 0.35), 0.82)
+        let noseZ     = min(max(((zDepths[234] + zDepths[454]) * 0.5 - zDepths[4]), 0.0), 0.25)
+
+        return FaceGeometryMetrics(
+            jawWidthRatio: jawW,
+            faceLengthRatio: faceLen,
+            foreheadWidthRatio: foreheadW,
+            cheekWidthRatio: cheekW,
+            noseWidthRatio: noseW,
+            noseBridgeZ: noseZ,
+            lipWidthRatio: lipW,
+            chinLengthRatio: chinLen,
+            hasMesh3D: true
+        )
+    }
+
+    /// [v21.3] Fuses 3D anatomy across all uploaded multi-angle source photos (up to 5 angles):
+    /// Frontal (0 deg) leads horizontal widths; side profiles (+-40 deg) lead 3D depth; up/down (+-25 deg) refines chin/forehead.
+    static func fuseMultiAngle(_ items: [(geo: FaceGeometryMetrics, yawDeg: Double, pitchDeg: Double)]) -> FaceGeometryMetrics {
+        guard !items.isEmpty else { return .neutral }
+        if items.count == 1 { return items[0].geo }
+        var wH: Float = 0, wZ: Float = 0, wV: Float = 0
+        var jaw: Float = 0, faceL: Float = 0, fhead: Float = 0, cheek: Float = 0
+        var noseW: Float = 0, noseZ: Float = 0, lipW: Float = 0, chinL: Float = 0
+        var any3D = false
+        for (g, yaw, pitch) in items {
+            let meshBoost: Float = g.hasMesh3D ? 1.8 : 0.7
+            if g.hasMesh3D { any3D = true }
+            let frontW = max(0.20, 1.0 - Float(abs(yaw)) / 55.0) * meshBoost
+            let sideW  = (0.35 + min(1.0, Float(abs(yaw)) / 40.0) * 0.85) * meshBoost
+            let vertW  = (0.50 + min(1.0, Float(abs(pitch)) / 25.0) * 0.50) * meshBoost
+            jaw   += g.jawWidthRatio * frontW
+            fhead += g.foreheadWidthRatio * frontW
+            cheek += g.cheekWidthRatio * frontW
+            noseW += g.noseWidthRatio * frontW
+            lipW  += g.lipWidthRatio * frontW
+            wH    += frontW
+
+            noseZ += g.noseBridgeZ * sideW
+            wZ    += sideW
+
+            faceL += g.faceLengthRatio * vertW
+            chinL += g.chinLengthRatio * vertW
+            wV    += vertW
+        }
+        return FaceGeometryMetrics(
+            jawWidthRatio: jaw / max(0.01, wH),
+            faceLengthRatio: faceL / max(0.01, wV),
+            foreheadWidthRatio: fhead / max(0.01, wH),
+            cheekWidthRatio: cheek / max(0.01, wH),
+            noseWidthRatio: noseW / max(0.01, wH),
+            noseBridgeZ: noseZ / max(0.01, wZ),
+            lipWidthRatio: lipW / max(0.01, wH),
+            chinLengthRatio: chinL / max(0.01, wV),
+            hasMesh3D: any3D
+        )
+    }
 }
 
 struct FaceExpressionMetrics {

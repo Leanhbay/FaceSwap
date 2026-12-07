@@ -1735,10 +1735,13 @@ extension CinemaVFXEngine {
         guard size >= 128, gen.count == plane * 3, mask.count == plane else { return }
 
         // Compute bounded, gentle bone-width & chin-length deltas (clamped +-3.5% so zero rubber artifacts)
-        let rawJawRatio = (sourceGeo.jawWidthRatio - targetGeo.jawWidthRatio) / max(1.5, targetGeo.jawWidthRatio)
+        // [v21.3] Multi-region 478-point 3D bone delta (cheeks, jaw, forehead, chin) — strictly bounded & zero background warp!
+        let srcCheek = sourceGeo.hasMesh3D ? (sourceGeo.cheekWidthRatio * 0.5 + sourceGeo.jawWidthRatio * 0.5) : sourceGeo.jawWidthRatio
+        let tgtCheek = targetGeo.hasMesh3D ? (targetGeo.cheekWidthRatio * 0.5 + targetGeo.jawWidthRatio * 0.5) : targetGeo.jawWidthRatio
+        let rawJawRatio = (srcCheek - tgtCheek) / max(1.5, tgtCheek)
         let rawLenRatio = (sourceGeo.faceLengthRatio - targetGeo.faceLengthRatio) / max(1.4, targetGeo.faceLengthRatio)
-        let jawDelta = min(max(rawJawRatio * 0.45, -0.035), 0.035)
-        let lenDelta = min(max(rawLenRatio * 0.40, -0.032), 0.032)
+        let jawDelta = min(max(rawJawRatio * 0.48, -0.035), 0.035)
+        let lenDelta = min(max(rawLenRatio * 0.42, -0.032), 0.032)
         if abs(jawDelta) < 0.004 && abs(lenDelta) < 0.004 { return }
 
         let src = gen

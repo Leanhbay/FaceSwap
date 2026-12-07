@@ -115,6 +115,16 @@ struct PipelineProgress {
     let totalFrames: Int
     let etaSeconds: Double?
     let thermalWarning: Bool
+    let stageLabel: String
+
+    init(fraction: Double, currentFrame: Int, totalFrames: Int, etaSeconds: Double?, thermalWarning: Bool, stageLabel: String = "") {
+        self.fraction = fraction
+        self.currentFrame = currentFrame
+        self.totalFrames = totalFrames
+        self.etaSeconds = etaSeconds
+        self.thermalWarning = thermalWarning
+        self.stageLabel = stageLabel
+    }
 }
 
 struct FaceTarget {
@@ -631,17 +641,20 @@ final class VideoPipeline {
             let nsPitches: [NSNumber]
             let baseEmb: [Float]
             let classicLatent: [Float]
+            let fusedGeo3D: FaceGeometryMetrics
         }
         let targetSources: [PreparedSource] = targets.map { t in
             let p = t.sourcePoses.isEmpty ? sourcePoses : t.sourcePoses
             let emb = p.first?.embedding ?? []
+            let fused = FaceGeometryMetrics.fuseMultiAngle(p.map { ($0.geometry, $0.yawDeg, $0.pitchDeg) })
             return PreparedSource(
                 poses: p,
                 nsEmbs: p.map { $0.embedding.map { NSNumber(value: $0) } },
                 nsYaws: p.map { NSNumber(value: $0.yawDeg) },
                 nsPitches: p.map { NSNumber(value: $0.pitchDeg) },
                 baseEmb: emb,
-                classicLatent: classicSwapper?.latent(from: emb) ?? []
+                classicLatent: classicSwapper?.latent(from: emb) ?? [],
+                fusedGeo3D: fused
             )
         }
 
@@ -707,6 +720,10 @@ final class VideoPipeline {
         let totalFrames = max(1, Int((clipDuration * Double(nominalFPS)).rounded()))
         let nominalDt = 1.0 / Double(nominalFPS)
         let startWallTime = Date()
+        var renderLoopStart: Date? = nil
+        var lastProgressWall = Date()
+        var lastProgressFrame = 0
+        var emaRenderFPS: Double = 0.0
         let bounds = CGRect(x: 0, y: 0, width: outW, height: outH)
 
         // v9.4: Pass 1 — Fast Bidirectional Zero-Phase Trajectory Pre-Scan (0% -> 16% progress)
@@ -729,6 +746,7 @@ final class VideoPipeline {
         let lightingStabilizer = TemporalLightingStabilizer()
         let cameraMotion = CameraMotionEstimator()
         var prevFaceCache: [Int: [Float]] = [:]
+        var prev3DPoseCache: [Int: (yaw: Double, pitch: Double)] = [:]
         var prevOrigCache: [Int: [Float]] = [:]
         var prevMaskCache: [Int: [Float]] = [:]
         var cleanOrigCache: [Int: [Float]] = [:]
@@ -848,9 +866,12 @@ final class VideoPipeline {
                             let srcInfo = targetSources[m.targetIndex]
                             var activeEmb = srcInfo.baseEmb
                             if srcInfo.poses.count > 1 {
+                                let p3d = prev3DPoseCache[m.targetIndex]
+                                let blendYaw = p3d != nil ? (m.face.yawDeg * 0.45 + p3d!.yaw * 0.55) : m.face.yawDeg
+                                let blendPitch = p3d != nil ? (m.face.pitchDeg * 0.45 + p3d!.pitch * 0.55) : m.face.pitchDeg
                                 let blendedNS = FSPoseIdentityBlender.interpolateEmbeddings(
                                     srcInfo.nsEmbs, yawsDeg: srcInfo.nsYaws, pitchesDeg: srcInfo.nsPitches,
-                                    targetYawDeg: m.face.yawDeg, targetPitchDeg: m.face.pitchDeg
+                                    targetYawDeg: blendYaw, targetPitchDeg: blendPitch
                                 )
                                 let b = blendedNS.map { $0.floatValue }
                                 if b.count == 512 { activeEmb = b }
@@ -949,7 +970,16 @@ final class VideoPipeline {
                                                                                meshLeftEye: mEyeL512, meshRightEye: mEyeR512,
                                                                                visionLeftEye: vEyeL512, visionRightEye: vEyeR512, targetIndex: m.targetIndex)
                                         // [v21.0] 3D Hybrid Mesh Normal + Spherical Harmonics Relighting & Volume Sculpting
+                                        let srcGeo512 = srcInfo.fusedGeo3D
+                                        CinemaVFXEngine.apply3DBoneSculpting(gen: &face, mask: mask, size: 512, sourceGeo: srcGeo512, targetGeo: m.face.geometry)
+                                        var effYaw512 = m.face.yawDeg
+                                        var effPitch512 = m.face.pitchDeg
                                         if let lm512 = lm512 {
+                                            if let pose3D = CinemaVFXEngine.estimate3DPoseDegrees(meshPoints: lm512.points, zDepths: lm512.zDepths, size: 512, meshScale: 1.0) {
+                                                effYaw512 = effYaw512 * 0.45 + pose3D.yawDeg * 0.55
+                                                effPitch512 = effPitch512 * 0.45 + pose3D.pitchDeg * 0.55
+                                                prev3DPoseCache[m.targetIndex] = (pose3D.yawDeg, pose3D.pitchDeg)
+                                            }
                                             CinemaVFXEngine.apply3DSphericalHarmonicsRelight(
                                                 orig: orig512, gen: &face, mask: mask,
                                                 meshPoints: lm512.points, zDepths: lm512.zDepths,
@@ -966,7 +996,7 @@ final class VideoPipeline {
                                         }
                                         CinemaVFXEngine.apply3DMicroFeatureLock(
                                             orig: orig512, gen: &face, mask: mask, size: 512,
-                                            yawDeg: m.face.yawDeg,
+                                            yawDeg: effYaw512,
                                             eyeOpenRatio: m.face.expression.eyeOpenRatio,
                                             mouthOpenRatio: mouthOpenRatio5
                                         )
@@ -980,7 +1010,7 @@ final class VideoPipeline {
                                                 : m.face.innerMouthPoints.map { to512.apply($0) }
                                             ImageOps.restoreNaturalMouthInterior(orig: orig512, gen: &face, innerMouthMask: mouthMask, size: 512, innerLipPolygon: lipPoly512)
                                         }
-                                        CinemaVFXEngine.applyPoseAwareJawContour(mask: &mask, size: 512, yawDeg: m.face.yawDeg, pitchDeg: m.face.pitchDeg)
+                                        CinemaVFXEngine.applyPoseAwareJawContour(mask: &mask, size: 512, yawDeg: effYaw512, pitchDeg: effPitch512)
                                         if !frontHeads.isEmpty {
                                             CinemaVFXEngine.applyMutualFaceExclusion(mask: &mask, toFace: to512, frontHeadBoxes: frontHeads, size: 512)
                                         }
@@ -1330,7 +1360,16 @@ final class VideoPipeline {
                                                                                meshLeftEye: mEyeL, meshRightEye: mEyeR,
                                                                                visionLeftEye: vEyeL, visionRightEye: vEyeR, targetIndex: m.targetIndex)
                                         // [v21.0] 3D Hybrid Mesh Normal + Spherical Harmonics Relighting & Volume Sculpting
+                                        let srcGeo256 = srcInfo.fusedGeo3D
+                                        CinemaVFXEngine.apply3DBoneSculpting(gen: &face, mask: activeMask, size: outSize, sourceGeo: srcGeo256, targetGeo: m.face.geometry)
+                                        var effYaw256 = m.face.yawDeg
+                                        var effPitch256 = m.face.pitchDeg
                                         if let lm = lm68 {
+                                            if let pose3D = CinemaVFXEngine.estimate3DPoseDegrees(meshPoints: lm.points, zDepths: lm.zDepths, size: outSize, meshScale: meshScale) {
+                                                effYaw256 = effYaw256 * 0.45 + pose3D.yawDeg * 0.55
+                                                effPitch256 = effPitch256 * 0.45 + pose3D.pitchDeg * 0.55
+                                                prev3DPoseCache[m.targetIndex] = (pose3D.yawDeg, pose3D.pitchDeg)
+                                            }
                                             CinemaVFXEngine.apply3DSphericalHarmonicsRelight(
                                                 orig: activeOrig, gen: &face, mask: activeMask,
                                                 meshPoints: lm.points, zDepths: lm.zDepths,
@@ -1353,7 +1392,7 @@ final class VideoPipeline {
                                         if options.restoreEyes || options.gazeAlignment {
                                             CinemaVFXEngine.apply3DMicroFeatureLock(
                                                 orig: activeOrig, gen: &face, mask: activeMask, size: outSize,
-                                                yawDeg: m.face.yawDeg,
+                                                yawDeg: effYaw256,
                                                 eyeOpenRatio: m.face.expression.eyeOpenRatio,
                                                 mouthOpenRatio: mouthOpenRatio5
                                             )
@@ -1374,7 +1413,7 @@ final class VideoPipeline {
                                             CinemaVFXEngine.applyDifferencingMask(orig: activeOrig, gen: face, mask: &activeMask, size: outSize, threshold: 0.42)
                                         }
                                         // v9.4: 3D Pose-Aware Jaw & Cheek Silhouette Adaptation (zero 2D stretching!)
-                                        CinemaVFXEngine.applyPoseAwareJawContour(mask: &activeMask, size: outSize, yawDeg: m.face.yawDeg, pitchDeg: m.face.pitchDeg)
+                                        CinemaVFXEngine.applyPoseAwareJawContour(mask: &activeMask, size: outSize, yawDeg: effYaw256, pitchDeg: effPitch256)
                                         // v9.5: Mutual Inter-Face Exclusion (protects foreground person's hair/ear/cheek!)
                                         if !frontHeads.isEmpty {
                                             CinemaVFXEngine.applyMutualFaceExclusion(mask: &activeMask, toFace: activeToFace, frontHeadBoxes: frontHeads, size: outSize)
@@ -1636,14 +1675,30 @@ final class VideoPipeline {
                 }
             }
 
+            if renderLoopStart == nil {
+                renderLoopStart = Date()
+                lastProgressWall = Date()
+                lastProgressFrame = 0
+            }
             frameIndex += 1
             if frameIndex % 3 == 0 || frameIndex == totalFrames {
                 let baseFrac = preScannedFrames != nil ? 0.16 : 0.0
                 let frac = min(0.97, baseFrac + (0.97 - baseFrac) * (Double(frameIndex) / Double(totalFrames)))
-                let elapsed = Date().timeIntervalSince(startWallTime)
-                let eta: Double? = (frameIndex >= 12 && frac > 0.01) ? max(0, elapsed * (1.0 - frac) / frac) : nil
+                let now = Date()
+                let dt = max(0.05, now.timeIntervalSince(lastProgressWall))
+                let df = Double(frameIndex - lastProgressFrame)
+                let instFPS = df / dt
+                emaRenderFPS = emaRenderFPS <= 0.001 ? instFPS : (emaRenderFPS * 0.80 + instFPS * 0.20)
+                lastProgressWall = now
+                lastProgressFrame = frameIndex
+                let totalElapsed = now.timeIntervalSince(renderLoopStart ?? startWallTime)
+                let avgFPS = Double(frameIndex) / max(0.1, totalElapsed)
+                let effFPS = max(0.05, emaRenderFPS * 0.65 + avgFPS * 0.35)
+                let remFrames = max(0, totalFrames - frameIndex)
+                let eta: Double? = frameIndex >= 6 ? (Double(remFrames) / effFPS) : nil
                 progress(PipelineProgress(fraction: frac, currentFrame: frameIndex, totalFrames: totalFrames,
-                                          etaSeconds: eta, thermalWarning: thermal == .serious || thermal == .critical))
+                                          etaSeconds: eta, thermalWarning: thermal == .serious || thermal == .critical,
+                                          stageLabel: "Đang ghép AI"))
             }
         }
 
@@ -1732,6 +1787,7 @@ final class VideoPipeline {
         let scanDetector = self.detector
         let scanTracker = TargetTracker(targets: targets)
         let scanCam = CameraMotionEstimator()
+        let scanStart = Date()
         var rawFrames: [[PreScannedTargetMatch]] = []
         rawFrames.reserveCapacity(totalFrames + 16)
         var prevLuma: [Float] = []
@@ -1821,7 +1877,10 @@ final class VideoPipeline {
             idx += 1
             if idx % 6 == 0 || idx == totalFrames {
                 let frac = min(0.155, 0.155 * (Double(idx) / Double(max(1, totalFrames))))
-                progress(PipelineProgress(fraction: frac, currentFrame: idx, totalFrames: totalFrames, etaSeconds: nil, thermalWarning: false))
+                let scanElapsed = max(0.05, Date().timeIntervalSince(scanStart))
+                let scanFPS = Double(idx) / scanElapsed
+                let scanEta: Double? = idx >= 6 ? (Double(max(0, totalFrames - idx)) / max(0.5, scanFPS)) : nil
+                progress(PipelineProgress(fraction: frac, currentFrame: idx, totalFrames: totalFrames, etaSeconds: scanEta, thermalWarning: false, stageLabel: "Đang quét 3D"))
             }
         }
 
