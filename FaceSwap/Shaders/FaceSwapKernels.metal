@@ -160,11 +160,16 @@ kernel void liveFacePostProcessKernel(
                 }
             }
 
-            // Outer-rim boundary tone feathering (0 < m < 0.35 melts jaw/forehead color seamlessly)
-            if (m < 0.35f) {
-                float rimT = clamp(1.0f - (m / 0.35f), 0.0f, 1.0f);
-                lab.y = mix(lab.y, origLab.y, rimT * 0.55f);
-                lab.z = mix(lab.z, origLab.z, rimT * 0.55f);
+            // [v24.1] Full-LAB Silky Outer-Cheek & Rim Tone Feather (0 < m < 0.55):
+            // Blends L, a, b smoothly (never L-mismatched a/b-only!) when orig is clean skin (origLab.x >= lab.x - 4.0)
+            // so outer cheek blush & brightness melt seamlessly with ZERO grayish blotches!
+            if (m < 0.55f) {
+                float rimT = smoothstep(0.55f, 0.05f, m);
+                if (origLab.x >= lab.x - 4.0f) {
+                    lab.x = mix(lab.x, origLab.x, rimT * 0.50f);
+                }
+                lab.y = mix(lab.y, origLab.y, rimT * 0.65f);
+                lab.z = mix(lab.z, origLab.z, rimT * 0.65f);
             }
         }
         lab.x = clamp(lab.x + p.brightnessOffset * 18.0f * m, 2.0f, 98.0f);
