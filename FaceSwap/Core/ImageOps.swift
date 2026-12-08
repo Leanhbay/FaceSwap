@@ -654,26 +654,36 @@ enum ImageOps {
             // [v22.6] Zero-Crimped-Lip-Ring Mouth Cavity Restoration:
             // Restores the full inner mouth opening (teeth + cavity) cleanly inside innerLipPolygon
             // WITHOUT leaving a 2px dark HyperSwap mouth-cavity ring around the teeth!
-            // [v23.9] Crisp Teeth-Only & Wide-Open Cavity Restoration (lipH > 2.4%):
-            // Restores razor-sharp natural white teeth whenever mouth parts to speak/smile (lipH > 2.4%),
-            // while NEVER touching dark lip-parting seams or lip corners (darkRingW removed, 20%..34% corner taper)!
-            let mouthParted = useLipPoly && (lipH > Float(size) * 0.024)
-            let cornerTrim = useLipPoly ? (lipW * 0.20) : 0.0
+            // [v24.0 Option 2] Inward-Inset Teeth-Only Restoration (lipH > 2.2%):
+            // Pulls innerLipPolygon strictly inward by ~2px vertically (vInset) AND 22%..36% horizontally at lip corners
+            // so original crisp white teeth show cleanly inside the mouth gap while NEVER touching or double-layering the lip border!
+            let mouthParted = useLipPoly && (lipH > Float(size) * 0.022)
+            let cornerTrim = useLipPoly ? (lipW * 0.22) : 0.0
             let safeMinX = lipMinX + cornerTrim
             let safeMaxX = lipMaxX - cornerTrim
             let taperSpan = max(4.0, lipW * 0.14)
-            if mouthParted {
+            let vInset = min(lipH * 0.24, max(1.5, Float(size) * 0.0042))
+            let safeMinY = lipMinY + vInset
+            let safeMaxY = lipMaxY - vInset
+            let vTaper = max(1.5, lipH * 0.18)
+            if mouthParted && safeMaxY > safeMinY {
                 for y in yStart..<yEnd {
+                    let py = Float(y) + 0.5
+                    guard py >= safeMinY && py <= safeMaxY else { continue }
+                    let distV = min(py - safeMinY, safeMaxY - py)
+                    let vt = min(max(distV / vTaper, 0.0), 1.0)
+                    let vSmooth = vt * vt * (3.0 - 2.0 * vt)
+                    if vSmooth <= 0.02 { continue }
                     let row = y * size
                     for x in xStart..<xEnd {
                         let i = row + x
-                        let px = Float(x) + 0.5, py = Float(y) + 0.5
+                        let px = Float(x) + 0.5
                         guard px >= safeMinX && px <= safeMaxX && pointInLipPoly(px, py) else { continue }
                         let distCorner = min(px - safeMinX, safeMaxX - px)
                         let ct = min(max(distCorner / taperSpan, 0.0), 1.0)
                         let cornerSmooth = ct * ct * (3.0 - 2.0 * ct)
                         if cornerSmooth <= 0.02 { continue }
-                        let w = max(min(max(m[i], 0.0), 1.0), 0.78) * cornerSmooth
+                        let w = max(min(max(m[i], 0.0), 1.0), 0.80) * cornerSmooth * vSmooth
                         let r = orig[i], g = orig[plane + i], b = orig[2 * plane + i]
                         let oL = 0.299 * r + 0.587 * g + 0.114 * b
                         let maxC = max(r, max(g, b)), minC = min(r, min(g, b))

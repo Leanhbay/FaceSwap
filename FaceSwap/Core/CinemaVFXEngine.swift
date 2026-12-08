@@ -1895,10 +1895,12 @@ extension CinemaVFXEngine {
                             let nx = min(max(nxBase + dNoseX * noseEnv * 0.45, -0.95), 0.95)
                             let ny = min(max(nyBase + dNoseY * noseEnv * 0.15, -0.95), 0.95)
 
-                            // 3D SH irradiance delta + gentle nose-bridge 3D highlight boost
-                            let shDelta = (c0 + c1x * nx + c1y * ny) * m
-                            let ridgeSculpt = noseZBoost * 0.055 * noseEnv * max(0.0, 1.0 - abs(dNoseX) * 1.4) * m
-                            let gain = min(max(1.0 + shDelta + ridgeSculpt, 0.82), 1.22)
+                            // [v24.0] Center-Focused 3D SH Shading (ZERO outer-cheek gray darkening!):
+                            // Fades directional darkening smoothly to 0.0 on outer cheeks (|nx| > 0.50) and floors gain >= 0.96.
+                            let cheekFade = 1.0 - min(max((abs(nx) - 0.48) / 0.35, 0.0), 1.0)
+                            let shDelta = (c0 + c1x * nx * cheekFade + c1y * ny * cheekFade) * m
+                            let ridgeSculpt = noseZBoost * 0.045 * noseEnv * max(0.0, 1.0 - abs(dNoseX) * 1.4) * m
+                            let gain = min(max(1.0 + max(shDelta, -0.04) + ridgeSculpt, 0.96), 1.14)
 
                             gp[i]             = min(max(gp[i]             * gain, 0.0), 1.0)
                             gp[plane + i]     = min(max(gp[plane + i]     * gain, 0.0), 1.0)

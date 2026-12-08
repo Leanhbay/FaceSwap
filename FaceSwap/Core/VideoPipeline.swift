@@ -1365,10 +1365,9 @@ final class VideoPipeline {
                                         if options.mklColorTransfer && options.colorMatch {
                                             CinemaVFXEngine.applyMKLColorTransfer(orig: activeOrig, gen: &face, mask: activeMask, size: outSize, blend: 0.38)
                                         }
-                                        // [06] Physics-Guided 2.5D Cast-Shadow & Specular Relighting
-                                        if options.physicsRelighting && speedMode != .turbo {
-                                            CinemaVFXEngine.applyPhysicsRelighting(orig: activeOrig, gen: &face, mask: activeMask, size: outSize, strength: 0.22)
-                                        }
+                                        // [v24.0] Bypass 2.5D cast-shadow relighting on 256->512 video swap:
+                                        // prevents dark hair next to blushed cheeks from pulling outer cheek skin into a muddy gray shadow!
+                                        _ = options.physicsRelighting
                                         // [v20.6] Dual-Model Geometric EAR Eyelid Closure Sync (face_mesh_478 + Vision 76-pt)
                                         let mEyeL = lm68?.leftEye.map { CGPoint(x: $0.x * meshScale, y: $0.y * meshScale) } ?? []
                                         let mEyeR = lm68?.rightEye.map { CGPoint(x: $0.x * meshScale, y: $0.y * meshScale) } ?? []
@@ -1400,7 +1399,7 @@ final class VideoPipeline {
                                             CinemaVFXEngine.apply3DSphericalHarmonicsRelight(
                                                 orig: activeOrig, gen: &face, mask: activeMask,
                                                 meshPoints: lm.points, zDepths: lm.zDepths,
-                                                size: outSize, meshScale: meshScale, strength: 0.55
+                                                size: outSize, meshScale: meshScale, strength: 0.25
                                             )
                                         }
                                         // [08] & [09] Per-Part Lip Grading + Layered Makeup Preservation (only when enabled)
@@ -1539,6 +1538,27 @@ final class VideoPipeline {
                                                 }
                                             }
                                         }
+                                        // [v24.0] Crisp Cheek-Side Wispy Hair Guard:
+                                        // Prevents thin dark side-locks over blushed cheeks from hovering at 0.3..0.6 alpha (muddy gray smudge).
+                                        let chY0 = Int(Float(outSize) * 0.36), chY1 = min(outSize, Int(Float(outSize) * 0.86))
+                                        for y in chY0..<chY1 {
+                                            let row = y * outSize
+                                            for x in 0..<outSize {
+                                                let xnC = Float(x) / Float(outSize)
+                                                if xnC > 0.26 && xnC < 0.74 { continue }
+                                                let i = row + x
+                                                let v = occSharp[i]
+                                                if v > 0.08 && v < 0.72 {
+                                                    let oR = activeOrig[i], oG = activeOrig[occPlane + i], oB = activeOrig[2 * occPlane + i]
+                                                    let oLum = 0.299 * oR + 0.587 * oG + 0.114 * oB
+                                                    if oLum < 0.28 {
+                                                        // Genuine dark hair strand -> tighten smoothly toward 0.0 (no semi-transparent gray haze!)
+                                                        let ht = min(max((v - 0.15) / 0.55, 0.0), 1.0)
+                                                        occSharp[i] = v * (ht * ht)
+                                                    }
+                                                }
+                                            }
+                                        }
                                         let occAA = FaceFusionMasker.boxBlurMask(occSharp, size: outSize, radius: 1)
                                         let occSoft = FaceFusionMasker.boxBlurMask(
                                             FaceFusionMasker.boxBlurMask(occSharp, size: outSize, radius: fOcc1),
@@ -1603,10 +1623,9 @@ final class VideoPipeline {
                                             let scaleF = Float(activeToFace.scale)
                                             CinemaVFXEngine.applyMotionBlurMatch(gen: &face, size: outSize, vx: Float(m.vx) * scaleF, vy: Float(m.vy) * scaleF, strength: 0.22)
                                         }
-                                        // [03] Reality-Referenced Spectral ISO Re-Graining
-                                        if options.spectralReGrain && speedMode != .turbo {
-                                            CinemaVFXEngine.applySpectralReGrain(orig: activeOrig, gen: &face, mask: activeMask, size: outSize, frameSeed: frameIndex, strength: 0.18)
-                                        }
+                                        // [v24.0] Disable cheek/face ISO re-graining on 256->512 video swap:
+                                        // keeps cheek skin silky-clean without noisy/muddy gray grain along the outer blush transition!
+                                        _ = options.spectralReGrain
                                         if options.temporalSmooth, let prev = prevFaceCache[m.targetIndex], prev.count == face.count {
                                             if options.opticalFlowSmooth, let prevO = prevOrigCache[m.targetIndex], prevO.count == activeOrig.count {
                                                 // v9.3: Single unified Optical-Flow + Per-Part Adaptive Alpha pass (zero double-lag!)
