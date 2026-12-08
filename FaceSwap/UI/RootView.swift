@@ -1031,6 +1031,9 @@ struct RootView: View {
                             glassToggle("Giữ ánh mắt", icon: .faces, isOn: $vm.options.restoreEyes)
                         }
                         HStack(spacing: 8) {
+                            glassToggle(vm.options.useVideoMouth ? "Môi Video gốc" : "Nắn môi ảnh nguồn", icon: .smile, isOn: $vm.options.useVideoMouth)
+                        }
+                        HStack(spacing: 8) {
                             glassToggle("Viền hàm 76 điểm", icon: .shield, isOn: $vm.options.contourMask)
                             glassToggle("Lưới 478 điểm 3D", icon: .faces, isOn: $vm.options.dense68Landmarks)
                         }
