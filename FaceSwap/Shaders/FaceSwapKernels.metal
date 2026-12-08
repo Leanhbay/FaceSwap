@@ -393,9 +393,9 @@ kernel void opticalFlowTemporalKernel(
         float motionRelease = smoothstep(0.002f, 0.007f, flowErr);
         effInvA = mix(0.06f, 0.0f, motionRelease);
     } else if (inEyelidRim) {
-        // Balanced eyelid & lash stabilization without ghosting
-        float motionRelease = smoothstep(0.005f, 0.015f, flowErr);
-        float rimLock = clamp(0.24f + ganFlicker * 0.10f, 0.0f, 0.34f);
+        // [v23.6] Crisp instant-release eyelid & eyelash tracking (0.06..0.10) -> ZERO double/blurry lashes during blinks & winks!
+        float motionRelease = smoothstep(0.002f, 0.007f, flowErr);
+        float rimLock = clamp(0.06f + ganFlicker * 0.04f, 0.0f, 0.10f);
         effInvA = mix(rimLock, 0.0f, motionRelease);
     } else if (inPhiltrumLipZone) {
         // [v23.1] Instant-tracking lips & lip corners (0.03..0.05) -> 100% faithful expression, ZERO corner smear!
