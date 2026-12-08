@@ -620,6 +620,8 @@ final class VideoPipeline {
         let outW = max(2, Int((baseW * scale).rounded()) & ~1)
         let outH = max(2, Int((baseH * scale).rounded()) & ~1)
 
+        progress(PipelineProgress(fraction: 0.01, currentFrame: 0, totalFrames: 1, etaSeconds: nil, thermalWarning: false, stageLabel: "Đang nạp model HyperSwap…"))
+
         // Load LiveFaceCam HyperSwap 256 (preferred) or InSwapper 128 fallback
         let hyperSwapper: HyperSwapper? = HyperSwapper.makeBestAvailable()
         let classicSwapper: FaceSwapper? = (hyperSwapper == nil)
@@ -658,10 +660,13 @@ final class VideoPipeline {
             )
         }
 
+        progress(PipelineProgress(fraction: 0.02, currentFrame: 0, totalFrames: 1, etaSeconds: nil, thermalWarning: false, stageLabel: "Đang nạp XSeg & 3D Mesh…"))
+
         // FaceFusion Composable Mask Engine (Box Mask + XSeg Occluder + BiSeNet 19-Class Parser)
         let masker = FaceFusionMasker()
         let landmarker68: DenseFaceLandmarker? = options.dense68Landmarks ? DenseFaceLandmarker() : nil
-        let expressionRestorer: ExpressionRestorer? = options.expressionRestorer ? ExpressionRestorer() : nil
+        // [v22.5] Lazy-load LivePortrait ONLY when manual Face Editor is active (saves ~300MB RAM & prevents 4GB iPhone startup stall!)
+        let expressionRestorer: ExpressionRestorer? = (options.expressionRestorer && options.faceEditor.isActive) ? ExpressionRestorer() : nil
         let frameEnhancer: FrameEnhancer? = (options.frameEnhancer && options.frameEnhancerBlend > 0.01) ? FrameEnhancer() : nil
         let ellipse256 = FaceFusionMasker.createBoxMask(size: 256, blur: options.maskBlur, paddingPct: 2)
         let ellipse512 = FaceFusionMasker.createBoxMask(size: 512, blur: options.maskBlur, paddingPct: 2)
