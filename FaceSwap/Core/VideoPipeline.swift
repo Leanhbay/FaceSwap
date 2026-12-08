@@ -1119,15 +1119,9 @@ final class VideoPipeline {
                                         if options.colorMatch {
                                             CinemaVFXEngine.applyBoundarySeamlessSkinBlend(orig: orig512, gen: &face, mask: &mask, size: 512)
                                         }
-                                        if options.laplacianBlend {
-                                            ImageOps.laplacianPasteBack(frame: ptr, width: outW, height: outH, bpr: bpr,
-                                                                        faceToFrame: to512.inverse(), face: face, size: 512,
-                                                                        mask: mask, strength: effBlend512)
-                                        } else {
-                                            ImageOps.pasteBack(frame: ptr, width: outW, height: outH, bpr: bpr,
-                                                               faceToFrame: to512.inverse(), face: face, size: 512,
-                                                               mask: mask, strength: effBlend512)
-                                        }
+                                        ImageOps.pasteBack(frame: ptr, width: outW, height: outH, bpr: bpr,
+                                                           faceToFrame: to512.inverse(), face: face, size: 512,
+                                                           mask: mask, strength: effBlend512)
                                     }
                                 } else {
                                     // Native LiveFaceCam HyperSwap 1B 256x256 + AI Occlusion Mask + Optional GPEN-BFR-256
@@ -1278,9 +1272,12 @@ final class VideoPipeline {
                                         var activeOrig = orig256
                                         var activeMask = mask
                                         var activeToFace = to256
-                                        // [v22.0] Run LivePortrait ExpressionRestorer at native 256px BEFORE 512px Enhancer
-                                        // so the 512px enhancer sharpens final nostrils, philtrum & lips instead of LivePortrait softening them!
-                                        if speedMode != .turbo, let expRestorer = expressionRestorer, (expRestorer.isNeuralReady || options.faceEditor.isActive) {
+                                        // [v22.4] Bypass LivePortrait on tight ArcFace 256 crops during normal video swap:
+                                        // LivePortrait is trained on 2.3x wide head crops; running it on tight 1.0x ArcFace crops
+                                        // caused pinched/blurry double-lip edges, left-temple dark smudge, and dark cheek/chin rims!
+                                        // HyperSwap 1A Pure FP16 + applyEyelidClosureSync already transfers 1:1 natural expressions cleanly.
+                                        // Keep LivePortrait active ONLY when user explicitly uses manual Face Editor sliders.
+                                        if speedMode != .turbo, let expRestorer = expressionRestorer, options.faceEditor.isActive {
                                             face = expRestorer.restore(origPlanarRGB: orig256,
                                                                        swappedPlanarRGB: face,
                                                                        size: 256,
