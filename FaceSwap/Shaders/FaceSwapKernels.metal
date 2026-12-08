@@ -278,7 +278,7 @@ kernel void pureSourceMicroDetailKernel(
     bool isEyeBrow = (yn >= 0.26f && yn <= 0.48f);
     bool isLip = (yn >= 0.62f && yn <= 0.80f);
     bool isNosePhiltrumLip = (xn >= 0.30f && xn <= 0.70f && yn >= 0.46f && yn <= 0.82f);
-    float regionBoost = (inCenter && isEyeBrow) ? 1.35f : ((inCenter && isLip) ? 0.94f : 0.85f);
+    float regionBoost = (inCenter && isEyeBrow) ? 1.35f : ((inCenter && isLip) ? 0.32f : 0.85f);
 
     float fineDetail = centerL - blurFine;
     float medDetail = blurFine - blurMed;
@@ -298,7 +298,7 @@ kernel void pureSourceMicroDetailKernel(
     float safeEnv = innerMaskFade * innerRadFade;
 
     float rawDelta = (fineCored * 0.72f + medDetail * 0.36f) * p.strength * regionBoost * browExtra * safeEnv;
-    float negFloor = (inCenter && isLip) ? -0.015f : ((m < 0.88f || radP > 0.72f) ? 0.0f : -0.055f);
+    float negFloor = (inCenter && isLip) ? 0.0f : ((m < 0.88f || radP > 0.72f) ? 0.0f : -0.055f);
     float delta = clamp(rawDelta, negFloor, 0.085f);
 
     float3 res = clamp(c + float3(delta), float3(0.0f), float3(1.0f));
@@ -398,9 +398,9 @@ kernel void opticalFlowTemporalKernel(
         float rimLock = clamp(0.24f + ganFlicker * 0.10f, 0.0f, 0.34f);
         effInvA = mix(rimLock, 0.0f, motionRelease);
     } else if (inPhiltrumLipZone) {
-        // [v22.8] Ultra-crisp nostrils, philtrum & lips: near-zero temporal lag (0.06..0.10) -> ZERO lip smear/blur!
-        float motionRelease = smoothstep(0.003f, 0.009f, flowErr);
-        float staticLock = clamp(0.06f + ganFlicker * 0.04f, 0.0f, 0.10f);
+        // [v23.1] Instant-tracking lips & lip corners (0.03..0.05) -> 100% faithful expression, ZERO corner smear!
+        float motionRelease = smoothstep(0.002f, 0.006f, flowErr);
+        float staticLock = clamp(0.03f + ganFlicker * 0.02f, 0.0f, 0.05f);
         effInvA = mix(staticLock, 0.0f, motionRelease);
     } else {
         // Nose, cheeks, jawline: clean 0.28..0.38 stabilization without smearing pores or nostrils
