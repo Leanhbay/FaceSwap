@@ -561,17 +561,19 @@ final class FaceEnhancer {
                                     effW *= (t * t * (3.0 - 2.0 * t))
                                 }
                             }
-                            // [v23.1] Expression-Faithful Lip & Corner Balance (0.38 weight on lips/corners):
-                            // Prevents RestoreFormer++ from redrawing a second lip-corner outline over HyperSwap's
-                            // exact target expression, while keeping natural 512px skin & lip texture!
-                            if inLipY && xn >= 0.31 && xn <= 0.69 {
-                                let dlx = (xn - 0.50) / 0.185
-                                let dly = (yn - 0.735) / 0.085
+                            // [v23.7] Zero-Overlap Lip-Seam & Lip-Corner Lock (mirrors proven Eye-Socket Lock!):
+                            // RestoreFormer++ shifts the 1px lip-parting line & corners by 1-2px vs HyperSwap; blending
+                            // them at 0.38 caused jagged double lip seams & noisy corners. Keeping effW = 0.0 inside the
+                            // lip oval guarantees ONE silky, expression-accurate lip line with zero double-layering!
+                            if inLipY && xn >= 0.29 && xn <= 0.71 {
+                                let dlx = (xn - 0.50) / 0.205
+                                let dly = (yn - 0.735) / 0.095
                                 let lr2 = dlx * dlx + dly * dly
-                                if lr2 < 1.0 {
-                                    let lt = min(max((lr2 - 0.42) / 0.58, 0.0), 1.0)
-                                    let lipScale = 0.38 + (1.0 - 0.38) * (lt * lt * (3.0 - 2.0 * lt))
-                                    effW *= lipScale
+                                if lr2 <= 0.62 {
+                                    effW = 0.0
+                                } else if lr2 < 1.0 {
+                                    let lt = (lr2 - 0.62) / 0.38
+                                    effW *= (lt * lt * (3.0 - 2.0 * lt))
                                 }
                             }
                             if effW <= 0.001 {

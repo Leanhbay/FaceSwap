@@ -654,11 +654,10 @@ enum ImageOps {
             // [v22.6] Zero-Crimped-Lip-Ring Mouth Cavity Restoration:
             // Restores the full inner mouth opening (teeth + cavity) cleanly inside innerLipPolygon
             // WITHOUT leaving a 2px dark HyperSwap mouth-cavity ring around the teeth!
-            // [v23.1] Smooth Corner-Protected Mouth Interior:
-            // Only activates on genuinely parted lips (> 4.8%) and smoothly tapers to 0.0 across outer 18%..32%
-            // of left/right lip corners so lip corners & vermilion borders NEVER get overlaid or smudged!
-            let mouthParted = useLipPoly && (lipH > Float(size) * 0.048)
-            let cornerTrim = useLipPoly ? (lipW * 0.18) : 0.0
+            // [v23.7] Wide-Open-Only Mouth Interior (lipH > 6.8%) + Wide Corner Protection (22%..36%):
+            // Keeps closed and slightly parted lips 100% pure single-layer HyperSwap with ZERO jagged inner-lip paste!
+            let mouthParted = useLipPoly && (lipH > Float(size) * 0.068)
+            let cornerTrim = useLipPoly ? (lipW * 0.22) : 0.0
             let safeMinX = lipMinX + cornerTrim
             let safeMaxX = lipMaxX - cornerTrim
             let taperSpan = max(4.0, lipW * 0.14)
