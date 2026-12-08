@@ -1500,23 +1500,27 @@ final class VideoPipeline {
                                         // - Interior face (rad <= 0.68): razor-sharp Guided Edge Refine (eps=0.006) + 1px AA for bangs, hair strands, hands & glasses.
                                         // - Outer jaw/cheek/chin/temple silhouette (rad >= 0.84): silky-wide 2-pass feather (7px+4px at 512px) on BOTH outerMask & occMask
                                         //   so BiSeNet/XSeg NEVER create a hard 1px black cut along the jawline or cheek!
-                                        // [v23.2] True 3-Pass Gaussian Airbrush Slope (10px -> 6px -> 4px at 512px) on outer cheek/jaw/temple:
-                                        // Eliminates any visible transition step or cheek blotch while keeping interior hair/hands/glasses razor-sharp!
-                                        let fRad1 = outSize >= 512 ? 10 : 5
-                                        let fRad2 = outSize >= 512 ? 6  : 3
-                                        let fRad3 = outSize >= 512 ? 4  : 2
-                                        let outerB1 = FaceFusionMasker.boxBlurMask(activeOuterMask, size: outSize, radius: fRad1)
-                                        let outerB2 = FaceFusionMasker.boxBlurMask(outerB1, size: outSize, radius: fRad2)
-                                        let outerSilky = FaceFusionMasker.boxBlurMask(outerB2, size: outSize, radius: fRad3)
+                                        // [v23.4] Curved Silky-Skin Contour Feather + Razor-Sharp Interior Hair/Accessory Cutouts:
+                                        // Balanced 2-pass Gaussian (7px+4px outer contour, 5px+3px outer occluder) prevents 20px muddy gray
+                                        // semi-transparent cheek blur while keeping the cheek/jaw curve silky-smooth and hair/glasses 1px sharp!
+                                        let fOut1 = outSize >= 512 ? 7 : 4
+                                        let fOut2 = outSize >= 512 ? 4 : 2
+                                        let fOcc1 = outSize >= 512 ? 5 : 3
+                                        let fOcc2 = outSize >= 512 ? 3 : 2
+                                        let outerSilky = FaceFusionMasker.boxBlurMask(
+                                            FaceFusionMasker.boxBlurMask(activeOuterMask, size: outSize, radius: fOut1),
+                                            size: outSize, radius: fOut2
+                                        )
 
                                         var occSharp = activeOccMask
                                         if speedMode != .turbo {
                                             FaceFusionMasker.applyGuidedEdgeRefine(mask: &occSharp, orig: activeOrig, size: outSize, radius: outSize >= 512 ? 4 : 2, eps: 0.006)
                                         }
                                         let occAA = FaceFusionMasker.boxBlurMask(occSharp, size: outSize, radius: 1)
-                                        let occS1 = FaceFusionMasker.boxBlurMask(occSharp, size: outSize, radius: fRad1)
-                                        let occS2 = FaceFusionMasker.boxBlurMask(occS1, size: outSize, radius: fRad2)
-                                        let occSoft = FaceFusionMasker.boxBlurMask(occS2, size: outSize, radius: fRad3)
+                                        let occSoft = FaceFusionMasker.boxBlurMask(
+                                            FaceFusionMasker.boxBlurMask(occSharp, size: outSize, radius: fOcc1),
+                                            size: outSize, radius: fOcc2
+                                        )
 
                                         let invDualS = 1.0 / Float(outSize)
                                         for y in 0..<outSize {
@@ -1527,22 +1531,23 @@ final class VideoPipeline {
                                                 let i = row + x
                                                 let dx = (Float(x) * invDualS - 0.50) / 0.38
                                                 let rad = sqrt(dx * dx + dy2)
-                                                // C2 quintic radial transition: 0.0 inside face (sharp hair/hand/glasses) -> 1.0 on outer cheek/jaw/temple!
-                                                let rt = min(max((rad - 0.62) / 0.26, 0.0), 1.0)
+                                                // C2 quintic radial transition: 0.0 inside face (sharp hair/hand/glasses) -> 1.0 on curved outer cheek/jaw!
+                                                let rt = min(max((rad - 0.66) / 0.24, 0.0), 1.0)
                                                 let outerW = rt * rt * rt * (rt * (rt * 6.0 - 15.0) + 10.0)
-                                                // [v23.3] Smooth Inward-Tucked Airbrush Slope:
-                                                // Remaps outerSilky & occSoft via smoothstep(0.18, 0.96, v) so the outermost 6-8px
-                                                // (where HyperSwap paints dark jaw/chin/hairline contours) smoothly reaches 0.0
-                                                // with a silky C2 slope — ZERO hard cut, ZERO black rim, ZERO skin bleed onto hair!
-                                                let osT = min(max((outerSilky[i] - 0.18) / 0.78, 0.0), 1.0)
-                                                let outerInward = osT * osT * (3.0 - 2.0 * osT)
-                                                let ocT = min(max((occSoft[i] - 0.16) / 0.80, 0.0), 1.0)
-                                                let softInward = ocT * ocT * (3.0 - 2.0 * ocT)
+                                                // Clean C2 inward tuck (0.10..0.92): drops outer dark HyperSwap border smoothly to 0.0 without smearing cheek blush!
+                                                let osT = min(max((outerSilky[i] - 0.10) / 0.82, 0.0), 1.0)
+                                                let outerInward = osT * osT * osT * (osT * (osT * 6.0 - 15.0) + 10.0)
+                                                let ocT = min(max((occSoft[i] - 0.10) / 0.82, 0.0), 1.0)
+                                                let softInward = ocT * ocT * ocT * (ocT * (ocT * 6.0 - 15.0) + 10.0)
 
-                                                let sharpVal = (occSharp[i] < 0.45) ? min(occSharp[i], occAA[i]) : occAA[i]
+                                                let sharpVal = (occSharp[i] < 0.48) ? min(occSharp[i], occAA[i]) : occAA[i]
                                                 let occVal = sharpVal * (1.0 - outerW) + softInward * outerW
                                                 let dualMask = min(outerInward, occVal)
-                                                activeMask[i] = (occVal < 0.30 && outerW < 0.5) ? min(activeMask[i], dualMask) : (dualMask * 0.90 + activeMask[i] * 0.10)
+                                                // Smooth temporal blend (no hard occVal < 0.30 binary switch -> zero hair/eyebrow flicker!)
+                                                let occCutW = 1.0 - min(max((occVal - 0.20) / 0.35, 0.0), 1.0)
+                                                let instBlend = min(activeMask[i], dualMask)
+                                                let calmBlend = dualMask * 0.88 + activeMask[i] * 0.12
+                                                activeMask[i] = calmBlend * (1.0 - occCutW) + instBlend * occCutW
                                             }
                                         }
                                         // [02] Lens Defocus / Depth-of-Field Sharpness Match
@@ -1597,40 +1602,50 @@ final class VideoPipeline {
                                                 let xn = Float(x) * invSolidS
                                                 let idx = row + x
                                                 var cur = activeMask[idx]
-                                                // Seal outer eye-wing & fake-eyelash pinholes (rx=0.148 covers outer eyeliner wings!)
-                                                if inEyeY && cur > 0.30 && cur < 0.99 {
+                                                // [v23.4] Continuous Occluder-Gated Solidity Lock (ZERO binary on/off cliff under hair/accessories!):
+                                                // Uses actual unblurred hair/hand/glasses mask `occSharp[idx]` so wispy hair or glasses over the eyebrow tail
+                                                // stay 100% smoothly ON TOP with zero popping/flickering, while unoccluded brows/eyes/lips remain razor-sharp!
+                                                let occFree = occSharp[idx]
+                                                // 1) Eyes: smooth gate (0.0 when hair/glasses/hand covers eye occFree <= 0.45 -> 1.0 when clear occFree >= 0.78)
+                                                if inEyeY && occFree > 0.45 && cur < 0.99 {
                                                     let dlx = (xn - 0.345) / 0.148
                                                     let dly = (yn - 0.415) / 0.072
                                                     let drx = (xn - 0.655) / 0.148
                                                     let dry = (yn - 0.415) / 0.072
                                                     let er2 = min(dlx * dlx + dly * dly, drx * drx + dry * dry)
                                                     if er2 < 1.0 {
-                                                        let eBoost = (1.0 - er2) * 0.92
+                                                        let et = min(max((occFree - 0.45) / 0.33, 0.0), 1.0)
+                                                        let eGate = et * et * (3.0 - 2.0 * et)
+                                                        let eBoost = (1.0 - er2) * 0.90 * eGate
                                                         cur = min(1.0, cur + (1.0 - cur) * eBoost)
                                                         activeMask[idx] = cur
                                                     }
                                                 }
-                                                // [v22.8] Complete Eyebrow Solidity Lock: keeps full eyebrow arch & outer tail 100% crisp!
-                                                if inBrowY && cur > 0.34 && cur < 0.99 {
+                                                // 2) Eyebrows: strictly respect hair/bangs/glasses covering eyebrow tail (occFree <= 0.62 -> 0 boost!)
+                                                // Smoothly ramps 0.0 -> 1.0 across occFree 0.62..0.88 so eyebrow tail NEVER flashes on/off under wispy hair!
+                                                if inBrowY && occFree > 0.62 && cur < 0.99 {
                                                     let blx = (xn - 0.345) / 0.125
                                                     let bly = (yn - 0.295) / 0.046
                                                     let brx = (xn - 0.655) / 0.125
                                                     let bry = (yn - 0.295) / 0.046
                                                     let br2 = min(blx * blx + bly * bly, brx * brx + bry * bry)
                                                     if br2 < 1.0 {
-                                                        let bBoost = (1.0 - br2) * 0.92
+                                                        let bt = min(max((occFree - 0.62) / 0.26, 0.0), 1.0)
+                                                        let bGate = bt * bt * (3.0 - 2.0 * bt)
+                                                        let bBoost = (1.0 - br2) * 0.88 * bGate
                                                         cur = min(1.0, cur + (1.0 - cur) * bBoost)
                                                         activeMask[idx] = cur
                                                     }
                                                 }
-                                                // [v22.0] Nose-Base, Philtrum & Lip-Corner Solidity Lock:
-                                                // Prevents XSeg/BiSeNet dips (0.28..0.85) from ghost-blending original nostrils & mouth corners!
-                                                if yn >= 0.47 && yn <= 0.82 && xn >= 0.30 && xn <= 0.70 && cur > 0.28 && cur < 0.995 {
+                                                // 3) Nose-Base, Philtrum & Lips: smooth gate (occFree 0.42..0.75) so hands/mics still cut cleanly!
+                                                if yn >= 0.47 && yn <= 0.82 && xn >= 0.30 && xn <= 0.70 && occFree > 0.42 && cur < 0.995 {
                                                     let nlx = (xn - 0.50) / 0.20
                                                     let nly = (yn - 0.645) / 0.175
                                                     let nlr2 = nlx * nlx + nly * nly
                                                     if nlr2 < 1.0 {
-                                                        let nlBoost = (1.0 - nlr2 * 0.45) * 0.96
+                                                        let nt = min(max((occFree - 0.42) / 0.33, 0.0), 1.0)
+                                                        let nGate = nt * nt * (3.0 - 2.0 * nt)
+                                                        let nlBoost = (1.0 - nlr2 * 0.45) * 0.92 * nGate
                                                         cur = min(1.0, cur + (1.0 - cur) * nlBoost)
                                                         activeMask[idx] = cur
                                                     }
@@ -1638,8 +1653,10 @@ final class VideoPipeline {
                                                 let dx = (xn - 0.50) / 0.28
                                                 let r2 = dx * dx + dy * dy
                                                 if r2 >= 1.0 { continue }
-                                                if cur > 0.56 && cur < 0.99 {
-                                                    let boost = pow(1.0 - r2, 0.75) * 0.78
+                                                if occFree > 0.62 && cur < 0.99 {
+                                                    let ct = min(max((occFree - 0.62) / 0.26, 0.0), 1.0)
+                                                    let cGate = ct * ct * (3.0 - 2.0 * ct)
+                                                    let boost = pow(1.0 - r2, 0.75) * 0.75 * cGate
                                                     activeMask[idx] = min(1.0, cur + (1.0 - cur) * boost)
                                                 }
                                             }

@@ -1272,12 +1272,12 @@ extension CinemaVFXEngine {
             if m < 0.04 { continue }
             let oR = orig[i], oG = orig[plane + i], oB = orig[2 * plane + i]
             let oLum = 0.299 * oR + 0.587 * oG + 0.114 * oB
-            // Strictly exclude dark hair/background pixels from pulling the color field dark!
-            if oLum < 0.24 || oLum > 0.96 || oR < oB * 0.96 { continue }
+            // [v23.4] Strictly exclude dark hair/shadow pixels (oLum < 0.30) so cheek color field NEVER turns grayish!
+            if oLum < 0.30 || oLum > 0.96 || oR < oB * 0.98 { continue }
             let gR = gen[i], gG = gen[plane + i], gB = gen[2 * plane + i]
             let gLum = 0.299 * gR + 0.587 * gG + 0.114 * gB
-            if gLum < 0.14 || gLum > 0.97 { continue }
-            let sw: Float = min(1.0, (oLum - 0.24) / 0.14)
+            if gLum < 0.20 || gLum > 0.97 { continue }
+            let sw: Float = min(1.0, (oLum - 0.30) / 0.16)
             rawDR[i] = min(max(oR - gR, -0.18), 0.22) * sw
             rawDG[i] = min(max(oG - gG, -0.18), 0.22) * sw
             rawDB[i] = min(max(oB - gB, -0.18), 0.22) * sw
@@ -1303,10 +1303,10 @@ extension CinemaVFXEngine {
                 DispatchQueue.concurrentPerform(iterations: size) { y in
                     let yn = Float(y) * invS
                     let row = y * size
-                    // [v23.3] Smooth Forehead Hairline Feather (above eyebrows at yn < 0.24) -> zero forehead dark smudge!
+                    // [v23.4] Forehead Hairline Feather strictly above eyebrows (yn < 0.20) so eyebrow tails never fade on head tilt!
                     let foreheadRamp: Float
-                    if yn < 0.24 {
-                        let t = min(max((yn - 0.06) / 0.18, 0.0), 1.0)
+                    if yn < 0.20 {
+                        let t = min(max((yn - 0.04) / 0.16, 0.0), 1.0)
                         foreheadRamp = t * t * (3.0 - 2.0 * t)
                     } else {
                         foreheadRamp = 1.0
@@ -1321,7 +1321,7 @@ extension CinemaVFXEngine {
                         if m <= 0.005 { continue }
 
                         let xn = Float(x) * invS
-                        if yn < 0.24 {
+                        if yn < 0.20 {
                             mp[i] = m * foreheadRamp
                         }
                         // [v22.8] Clean Outer-Temple Feather strictly outside eyebrows (xn < 0.15 or > 0.85):
@@ -1416,15 +1416,20 @@ extension CinemaVFXEngine {
                                 ng = ng * (1.0 - streakW) + oG * streakW
                                 nb = nb * (1.0 - streakW) + oB * streakW
                             }
-                            // 3) Strictly on the outermost fade-out edge (m < 0.64) where orig is clean skin (oLum > 0.14),
-                            //    smoothly melt final rim color into orig with a pure C2 quintic slope (ZERO dark contour, ZERO cheek blotch!)
-                            if oLum > 0.14 && m < 0.64 {
-                                let st = min(max((0.64 - m) / 0.60, 0.0), 1.0)
+                            // 3) [v23.4] Clean Outer-Rim Color Finish (m < 0.42, oLum > 0.24, cap 0.48):
+                            //    Prevents double-blending muddy gray smudge on the cheek curve while keeping outer rim warm & clean!
+                            if oLum > 0.24 && m < 0.42 {
+                                let st = min(max((0.42 - m) / 0.38, 0.0), 1.0)
                                 let quintic = st * st * st * (st * (st * 6.0 - 15.0) + 10.0)
-                                let meltW = quintic * 0.90 * rimAllowed
-                                nr = nr * (1.0 - meltW) + oR * meltW
-                                ng = ng * (1.0 - meltW) + oG * meltW
-                                nb = nb * (1.0 - meltW) + oB * meltW
+                                let meltW = quintic * 0.48 * rimAllowed
+                                // Only match warm/bright skin tone, never pull gen darker/grayer toward hair shadow!
+                                let mR = nr * (1.0 - meltW) + oR * meltW
+                                let mG = ng * (1.0 - meltW) + oG * meltW
+                                let mB = nb * (1.0 - meltW) + oB * meltW
+                                let mL = 0.299 * mR + 0.587 * mG + 0.114 * mB
+                                if mL >= postLum - 0.015 {
+                                    nr = mR; ng = mG; nb = mB
+                                }
                             }
                         }
 
