@@ -1303,10 +1303,10 @@ extension CinemaVFXEngine {
                 DispatchQueue.concurrentPerform(iterations: size) { y in
                     let yn = Float(y) * invS
                     let row = y * size
-                    // v19.5 Eyebrow Protection: keep forehead feather strictly above yn=0.19 so pitched-down eyebrows NEVER fade!
+                    // [v23.3] Smooth Forehead Hairline Feather (above eyebrows at yn < 0.24) -> zero forehead dark smudge!
                     let foreheadRamp: Float
-                    if yn < 0.19 {
-                        let t = min(max((yn - 0.03) / 0.16, 0.0), 1.0)
+                    if yn < 0.24 {
+                        let t = min(max((yn - 0.06) / 0.18, 0.0), 1.0)
                         foreheadRamp = t * t * (3.0 - 2.0 * t)
                     } else {
                         foreheadRamp = 1.0
@@ -1321,7 +1321,7 @@ extension CinemaVFXEngine {
                         if m <= 0.005 { continue }
 
                         let xn = Float(x) * invS
-                        if yn < 0.19 {
+                        if yn < 0.24 {
                             mp[i] = m * foreheadRamp
                         }
                         // [v22.8] Clean Outer-Temple Feather strictly outside eyebrows (xn < 0.15 or > 0.85):
@@ -1404,13 +1404,24 @@ extension CinemaVFXEngine {
                                 ng = min(max(ng + lfG * airW, 0.0), 1.0)
                                 nb = min(max(nb + lfB * airW, 0.0), 1.0)
                             }
-                            // 2) Strictly on the outermost fade-out edge (m < 0.58) where orig is clean skin (oLum > 0.14),
+                            // 2) [v23.3] Smooth Anti-Dark-Streak Guard (NO mask punching -> zero cheek blotch!):
+                            //    Only fires when gen has an anomalous dark hairline/jaw shadow streak (oLum - postLum > 0.025)
+                            //    on clean bright orig skin (oLum > 0.28) in the outer forehead/temple/cheek/chin rim!
+                            let postLum = 0.299 * nr + 0.587 * ng + 0.114 * nb
+                            let streakDrop = oLum - postLum
+                            if oLum > 0.28 && streakDrop > 0.025 && effRim > 0.04 {
+                                let dt = min(max((streakDrop - 0.025) / 0.075, 0.0), 1.0)
+                                let streakW = (dt * dt * (3.0 - 2.0 * dt)) * min(1.0, effRim * 1.15) * 0.94
+                                nr = nr * (1.0 - streakW) + oR * streakW
+                                ng = ng * (1.0 - streakW) + oG * streakW
+                                nb = nb * (1.0 - streakW) + oB * streakW
+                            }
+                            // 3) Strictly on the outermost fade-out edge (m < 0.64) where orig is clean skin (oLum > 0.14),
                             //    smoothly melt final rim color into orig with a pure C2 quintic slope (ZERO dark contour, ZERO cheek blotch!)
-                            if oLum > 0.14 && m < 0.58 {
-                                let st = min(max((0.58 - m) / 0.54, 0.0), 1.0)
-                                // C2 quintic smootherstep: zero 1st AND 2nd derivative at endpoints -> invisible airbrush transition!
+                            if oLum > 0.14 && m < 0.64 {
+                                let st = min(max((0.64 - m) / 0.60, 0.0), 1.0)
                                 let quintic = st * st * st * (st * (st * 6.0 - 15.0) + 10.0)
-                                let meltW = quintic * 0.86 * rimAllowed
+                                let meltW = quintic * 0.90 * rimAllowed
                                 nr = nr * (1.0 - meltW) + oR * meltW
                                 ng = ng * (1.0 - meltW) + oG * meltW
                                 nb = nb * (1.0 - meltW) + oB * meltW

@@ -1530,11 +1530,19 @@ final class VideoPipeline {
                                                 // C2 quintic radial transition: 0.0 inside face (sharp hair/hand/glasses) -> 1.0 on outer cheek/jaw/temple!
                                                 let rt = min(max((rad - 0.62) / 0.26, 0.0), 1.0)
                                                 let outerW = rt * rt * rt * (rt * (rt * 6.0 - 15.0) + 10.0)
+                                                // [v23.3] Smooth Inward-Tucked Airbrush Slope:
+                                                // Remaps outerSilky & occSoft via smoothstep(0.18, 0.96, v) so the outermost 6-8px
+                                                // (where HyperSwap paints dark jaw/chin/hairline contours) smoothly reaches 0.0
+                                                // with a silky C2 slope — ZERO hard cut, ZERO black rim, ZERO skin bleed onto hair!
+                                                let osT = min(max((outerSilky[i] - 0.18) / 0.78, 0.0), 1.0)
+                                                let outerInward = osT * osT * (3.0 - 2.0 * osT)
+                                                let ocT = min(max((occSoft[i] - 0.16) / 0.80, 0.0), 1.0)
+                                                let softInward = ocT * ocT * (3.0 - 2.0 * ocT)
+
                                                 let sharpVal = (occSharp[i] < 0.45) ? min(occSharp[i], occAA[i]) : occAA[i]
-                                                let softVal = min(occSoft[i], occAA[i] * 0.35 + occSoft[i] * 0.65)
-                                                let occVal = sharpVal * (1.0 - outerW) + softVal * outerW
-                                                let dualMask = min(outerSilky[i], occVal)
-                                                activeMask[i] = (occVal < 0.30 && outerW < 0.5) ? min(activeMask[i], dualMask) : (dualMask * 0.86 + activeMask[i] * 0.14)
+                                                let occVal = sharpVal * (1.0 - outerW) + softInward * outerW
+                                                let dualMask = min(outerInward, occVal)
+                                                activeMask[i] = (occVal < 0.30 && outerW < 0.5) ? min(activeMask[i], dualMask) : (dualMask * 0.90 + activeMask[i] * 0.10)
                                             }
                                         }
                                         // [02] Lens Defocus / Depth-of-Field Sharpness Match
