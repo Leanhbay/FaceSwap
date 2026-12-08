@@ -1353,28 +1353,26 @@ extension CinemaVFXEngine {
                             let perimRing = pt * pt * (3.0 - 2.0 * pt)
                             let effRim = max(rimBand, perimRing * 0.88) * rimAllowed
 
-                            if oLum > 0.28 && oR >= oB * 0.95 {
-                                // Case A: gen is anomalously darker than orig skin -> smooth luminance lift erases black/dark rim!
-                                if gLum < oLum - 0.008 && effRim > 0.01 {
-                                    let liftStr = min(0.95, effRim * 0.95)
+                            // [v23.0] Covers ALL outer rim pixels down to oLum > 0.08 (including anti-aliased jawline pixels like 58/255 = 0.227!)
+                            // and removes Case C mask-cliff sharpening so the jaw/cheek transition is 100% silky & zero dark rim!
+                            if oLum > 0.08 {
+                                // Case A: NEVER allow gen to darken below orig along the outer cheek/jaw/temple rim!
+                                if gLum < oLum - 0.004 && effRim > 0.01 {
+                                    let liftStr = min(0.98, effRim * 0.98)
                                     let targetLum = gLum + (oLum - gLum) * liftStr
-                                    let gain = min(1.55, targetLum / max(gLum, 0.06))
+                                    let gain = min(1.85, targetLum / max(gLum, 0.04))
                                     nr = min(1.0, nr * gain)
                                     ng = min(1.0, ng * gain)
                                     nb = min(1.0, nb * gain)
                                 }
-                                // Case B: silky skin-to-skin color melt along outer transition band (m < 0.62)
-                                if m < 0.62 {
-                                    let st = min(max((0.62 - m) / 0.56, 0.0), 1.0)
-                                    let smoothMelt = st * st * (3.0 - 2.0 * st) * 0.72 * rimAllowed
+                                // Case B: silky continuous color melt along outer transition band (m < 0.68)
+                                if m < 0.68 {
+                                    let st = min(max((0.68 - m) / 0.64, 0.0), 1.0)
+                                    let smoothMelt = st * st * (3.0 - 2.0 * st) * 0.78 * rimAllowed
                                     nr = nr * (1.0 - smoothMelt) + oR * smoothMelt
                                     ng = ng * (1.0 - smoothMelt) + oG * smoothMelt
                                     nb = nb * (1.0 - smoothMelt) + oB * smoothMelt
                                 }
-                            } else if oLum <= 0.26 && m < 0.48 {
-                                // Case C: orig is dark hair/background right at the outer edge -> tighten mask inward so bright skin never halos dark hair!
-                                let ht = min(max((m - 0.12) / 0.36, 0.0), 1.0)
-                                mp[i] *= (ht * ht * (3.0 - 2.0 * ht))
                             }
                         }
 

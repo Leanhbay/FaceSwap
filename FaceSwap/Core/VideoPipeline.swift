@@ -1496,25 +1496,41 @@ final class VideoPipeline {
                                             }
                                         }
                                         prevMaskCache[m.targetIndex] = activeMask
-                                        // [v22.9] 2-Tier Dual-Mask Feathering:
-                                        // Tier 1 (outerSilky): wide 2-pass silky feather (6px+3px at 512px) for invisible cheek/jaw/chin/temple blend.
-                                        // Tier 2 (occSharp): high-precision Guided Edge Refine (eps=0.006) + 1px inward-only AA for razor-sharp
-                                        // hair strands, bangs, hands, glasses frames & accessories — ZERO skin bleed onto dark hair!
-                                        let fRad = outSize >= 512 ? 6 : 3
+                                        // [v23.0] True Radial 2-Tier Dual-Mask Feathering:
+                                        // - Interior face (rad <= 0.68): razor-sharp Guided Edge Refine (eps=0.006) + 1px AA for bangs, hair strands, hands & glasses.
+                                        // - Outer jaw/cheek/chin/temple silhouette (rad >= 0.84): silky-wide 2-pass feather (7px+4px at 512px) on BOTH outerMask & occMask
+                                        //   so BiSeNet/XSeg NEVER create a hard 1px black cut along the jawline or cheek!
+                                        let fRad = outSize >= 512 ? 7 : 4
+                                        let fRad2 = outSize >= 512 ? 4 : 2
                                         let outerBlur1 = FaceFusionMasker.boxBlurMask(activeOuterMask, size: outSize, radius: fRad)
-                                        let outerSilky = FaceFusionMasker.boxBlurMask(outerBlur1, size: outSize, radius: max(2, fRad / 2))
+                                        let outerSilky = FaceFusionMasker.boxBlurMask(outerBlur1, size: outSize, radius: fRad2)
 
                                         var occSharp = activeOccMask
                                         if speedMode != .turbo {
                                             FaceFusionMasker.applyGuidedEdgeRefine(mask: &occSharp, orig: activeOrig, size: outSize, radius: outSize >= 512 ? 4 : 2, eps: 0.006)
                                         }
                                         let occAA = FaceFusionMasker.boxBlurMask(occSharp, size: outSize, radius: 1)
-                                        for i in 0..<activeMask.count {
-                                            // Inward-only clamp on hair/occluders (< 0.48) stops swapped skin from EVER bleeding onto dark hair/hands/glasses!
-                                            let occVal = (occSharp[i] < 0.48) ? min(occSharp[i], occAA[i]) : occAA[i]
-                                            // Respect temporal mask stabilization while enforcing razor-sharp occluder cut & silky outer edge
-                                            let dualMask = min(outerSilky[i], occVal)
-                                            activeMask[i] = (occVal < 0.35) ? min(activeMask[i], dualMask) : (dualMask * 0.82 + activeMask[i] * 0.18)
+                                        let occSoft1 = FaceFusionMasker.boxBlurMask(occSharp, size: outSize, radius: fRad)
+                                        let occSoft = FaceFusionMasker.boxBlurMask(occSoft1, size: outSize, radius: fRad2)
+
+                                        let invDualS = 1.0 / Float(outSize)
+                                        for y in 0..<outSize {
+                                            let dy = (Float(y) * invDualS - 0.50) / 0.42
+                                            let dy2 = dy * dy
+                                            let row = y * outSize
+                                            for x in 0..<outSize {
+                                                let i = row + x
+                                                let dx = (Float(x) * invDualS - 0.50) / 0.38
+                                                let rad = sqrt(dx * dx + dy2)
+                                                // 0.0 inside face (sharp hair/hand/glasses) -> 1.0 on outer cheek/jaw/temple (silky feather!)
+                                                let rt = min(max((rad - 0.66) / 0.20, 0.0), 1.0)
+                                                let outerW = rt * rt * (3.0 - 2.0 * rt)
+                                                let sharpVal = (occSharp[i] < 0.45) ? min(occSharp[i], occAA[i]) : occAA[i]
+                                                let softVal = min(occSoft[i], occAA[i] * 0.35 + occSoft[i] * 0.65)
+                                                let occVal = sharpVal * (1.0 - outerW) + softVal * outerW
+                                                let dualMask = min(outerSilky[i], occVal)
+                                                activeMask[i] = (occVal < 0.30 && outerW < 0.5) ? min(activeMask[i], dualMask) : (dualMask * 0.86 + activeMask[i] * 0.14)
+                                            }
                                         }
                                         // [02] Lens Defocus / Depth-of-Field Sharpness Match
                                         if options.defocusMatch && speedMode != .turbo && m.face.box.width >= 100.0 {

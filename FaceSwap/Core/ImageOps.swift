@@ -875,16 +875,16 @@ enum ImageOps {
                 let w01 = (1 - ax) * ay
                 let w11 = ax * ay
 
-                // Smoothstep S-curve mask feathering eliminates hard circular seams
+                // [v23.0] Linear silky alpha on transition rim (no S-curve steepening) + ringing-free Bilinear on rim
+                // (Catmull-Rom Bicubic has negative ringing lobes that created dark undershoot outlines on jaw/hair edges;
+                // keep crystal-sharp Bicubic strictly inside the solid face core where rawMask >= 0.94!)
                 let rawMask = Double(mask[i00]) * w00 + Double(mask[i10]) * w10 + Double(mask[i01]) * w01 + Double(mask[i11]) * w11
-                if !rawMask.isFinite || rawMask <= 0.004 { continue }
+                if !rawMask.isFinite || rawMask <= 0.003 { continue }
                 let clampedM = min(max(rawMask, 0.0), 1.0)
-                let smoothM = clampedM * clampedM * (3.0 - 2.0 * clampedM)
-                let a = min(max(smoothM * strength, 0.0), 1.0)
+                let a = min(max(clampedM * strength, 0.0), 1.0)
                 let p = rowBase + fx * 4
 
-                // Catmull-Rom Bicubic sampling of face RGB (crystal-sharp on 1080p/4K close-ups, zero pixelation!)
-                let useBicubic = !fastLiveMode && (gx0 >= 1 && gy0 >= 1 && gx0 + 2 < size && gy0 + 2 < size)
+                let useBicubic = !fastLiveMode && (clampedM >= 0.94) && (gx0 >= 1 && gy0 >= 1 && gx0 + 2 < size && gy0 + 2 < size)
                 let fax = Float(ax), fay = Float(ay)
                 let wx0 = useBicubic ? cubicWeight(fax + 1) : 0
                 let wx1 = useBicubic ? cubicWeight(fax)     : 0
@@ -923,16 +923,8 @@ enum ImageOps {
                     default: idx = p         // B
                     }
                     let orig = Double(base[idx])
-                    // 2-Band Multi-Band Blending along transition rim (0.04 < a < 0.94):
-                    let blended: Double
-                    if a > 0.04 && a < 0.94 && gx0 >= 1 && gy0 >= 1 && gx0 + 1 < size && gy0 + 1 < size {
-                        let faceLow = Double(face[off + i00] + face[off + i10] + face[off + i01] + face[off + i11]) * 0.25 * 255.0
-                        let faceHigh = v255 - faceLow
-                        let aHigh = pow(a, 1.32)
-                        blended = (orig * (1.0 - a) + faceLow * a) + faceHigh * aHigh
-                    } else {
-                        blended = orig * (1.0 - a) + v255 * a
-                    }
+                    // [v23.0] Clean monotonic alpha blend along transition rim (zero high-frequency dark overshoot!)
+                    let blended = orig * (1.0 - a) + v255 * a
                     base[idx] = UInt8(min(max(blended, 0.0), 255.0).rounded())
                 }
             }
