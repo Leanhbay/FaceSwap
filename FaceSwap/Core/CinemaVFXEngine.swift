@@ -1315,25 +1315,28 @@ extension CinemaVFXEngine {
                         var ng = min(max(gp[plane + i]     + dg * blendW, 0.0), 1.0)
                         var nb = min(max(gp[2 * plane + i] + db * blendW, 0.0), 1.0)
 
-                        // [v22.9] Zero-Dark-Rim Continuous Perimeter Guard (100% excludes eyebrows, eyes, nose & lips!):
-                        // Smoothly protects core facial features while eliminating ANY dark/black cheek/jaw/chin/temple contour.
-                        let inBrowBox = (xn >= 0.18 && xn <= 0.82 && yn >= 0.22 && yn <= 0.36)
-                        let inEyeBox  = (xn >= 0.20 && xn <= 0.80 && yn >= 0.34 && yn <= 0.49)
-                        let inMidBox  = (xn >= 0.30 && xn <= 0.70 && yn >= 0.47 && yn <= 0.84)
+                        // [v23.1] Zero-Dark-Rim + Clean Temple Guard (tight eyebrow ellipses free the temple skin while protecting 100% of brows!):
                         var coreProt: Float = 0.0
-                        if inBrowBox {
-                            let fx = min(min((xn - 0.18) / 0.04, (0.82 - xn) / 0.04), 1.0)
-                            let fy = min(min((yn - 0.22) / 0.03, (0.36 - yn) / 0.03), 1.0)
+                        // Tight left & right eyebrow ellipses (preserves full eyebrow arch & tail, leaves temple skin above/outside cleanable!)
+                        if yn >= 0.25 && yn <= 0.345 {
+                            let blx = (xn - 0.350) / 0.118, bly = (yn - 0.295) / 0.042
+                            let brx = (xn - 0.650) / 0.118, bry = (yn - 0.295) / 0.042
+                            let br2 = min(blx * blx + bly * bly, brx * brx + bry * bry)
+                            if br2 < 1.0 {
+                                let bt = min(max((1.0 - br2) / 0.45, 0.0), 1.0)
+                                coreProt = max(coreProt, bt * bt * (3.0 - 2.0 * bt))
+                            }
+                        }
+                        // Eyes protection
+                        if xn >= 0.22 && xn <= 0.78 && yn >= 0.345 && yn <= 0.49 {
+                            let fx = min(min((xn - 0.22) / 0.04, (0.78 - xn) / 0.04), 1.0)
+                            let fy = min(min((yn - 0.345) / 0.03, (0.49 - yn) / 0.03), 1.0)
                             coreProt = max(coreProt, min(fx, fy))
                         }
-                        if inEyeBox {
-                            let fx = min(min((xn - 0.20) / 0.04, (0.80 - xn) / 0.04), 1.0)
-                            let fy = min(min((yn - 0.34) / 0.03, (0.49 - yn) / 0.03), 1.0)
-                            coreProt = max(coreProt, min(fx, fy))
-                        }
-                        if inMidBox {
-                            let fx = min(min((xn - 0.30) / 0.04, (0.70 - xn) / 0.04), 1.0)
-                            let fy = min(min((yn - 0.47) / 0.04, (0.84 - yn) / 0.04), 1.0)
+                        // Nose & lips protection
+                        if xn >= 0.31 && xn <= 0.69 && yn >= 0.47 && yn <= 0.83 {
+                            let fx = min(min((xn - 0.31) / 0.04, (0.69 - xn) / 0.04), 1.0)
+                            let fy = min(min((yn - 0.47) / 0.04, (0.83 - yn) / 0.04), 1.0)
                             coreProt = max(coreProt, min(fx, fy))
                         }
                         let rimAllowed = 1.0 - min(max(coreProt, 0.0), 1.0)
@@ -1343,32 +1346,35 @@ extension CinemaVFXEngine {
                             let oLum = 0.299 * oR + 0.587 * oG + 0.114 * oB
                             let gLum = 0.299 * nr + 0.587 * ng + 0.114 * nb
 
-                            // Continuous rim weight: strong across outer feather (m < 0.94) + outer cheek/jaw/temple ring
-                            let mt = min(max((0.94 - m) / 0.84, 0.0), 1.0)
+                            // Continuous rim weight: covers outer feather (m < 0.96) + outer cheek/jaw/chin/temple ring
+                            let mt = min(max((0.96 - m) / 0.86, 0.0), 1.0)
                             let rimBand = mt * mt * (3.0 - 2.0 * mt)
-                            let dxR = (xn - 0.50) / 0.36
-                            let dyR = (yn - 0.50) / 0.40
+                            let dxR = (xn - 0.50) / 0.34
+                            let dyR = (yn - 0.50) / 0.38
                             let radR = sqrt(dxR * dxR + dyR * dyR)
-                            let pt = min(max((radR - 0.80) / 0.26, 0.0), 1.0)
+                            let pt = min(max((radR - 0.76) / 0.24, 0.0), 1.0)
                             let perimRing = pt * pt * (3.0 - 2.0 * pt)
-                            let effRim = max(rimBand, perimRing * 0.88) * rimAllowed
+                            let effRim = max(rimBand, perimRing * 0.92) * rimAllowed
 
-                            // [v23.0] Covers ALL outer rim pixels down to oLum > 0.08 (including anti-aliased jawline pixels like 58/255 = 0.227!)
-                            // and removes Case C mask-cliff sharpening so the jaw/cheek transition is 100% silky & zero dark rim!
+                            // [v23.1] Direct Clean-Skin Replacement + Smooth Mask Release on Dark Rim / Temple Smudge:
+                            // Instead of multiplying a dark hair/shadow pixel from gen by a gain (which leaves muddy gray!),
+                            // smoothly melt directly to orig's clean skin AND release mask alpha whenever gen darkens below orig!
                             if oLum > 0.08 {
-                                // Case A: NEVER allow gen to darken below orig along the outer cheek/jaw/temple rim!
-                                if gLum < oLum - 0.004 && effRim > 0.01 {
-                                    let liftStr = min(0.98, effRim * 0.98)
-                                    let targetLum = gLum + (oLum - gLum) * liftStr
-                                    let gain = min(1.85, targetLum / max(gLum, 0.04))
-                                    nr = min(1.0, nr * gain)
-                                    ng = min(1.0, ng * gain)
-                                    nb = min(1.0, nb * gain)
+                                let darkDrop = oLum - gLum
+                                if darkDrop > 0.004 && effRim > 0.01 {
+                                    // Stronger direct skin melt the darker gen drops below orig (kills black jaw rim & temple smudge 100%!)
+                                    let dropSeverity = min(1.0, darkDrop / 0.055)
+                                    let replaceW = min(0.98, effRim * (0.65 + 0.35 * dropSeverity))
+                                    nr = nr * (1.0 - replaceW) + oR * replaceW
+                                    ng = ng * (1.0 - replaceW) + oG * replaceW
+                                    nb = nb * (1.0 - replaceW) + oB * replaceW
+                                    // Smoothly release mask so orig's clean skin shows through with ZERO dark halo
+                                    mp[i] *= (1.0 - replaceW * 0.72)
                                 }
-                                // Case B: silky continuous color melt along outer transition band (m < 0.68)
-                                if m < 0.68 {
-                                    let st = min(max((0.68 - m) / 0.64, 0.0), 1.0)
-                                    let smoothMelt = st * st * (3.0 - 2.0 * st) * 0.78 * rimAllowed
+                                // Silky continuous skin-to-skin color melt along outer cheek/jaw/temple transition (m < 0.76)
+                                if m < 0.76 {
+                                    let st = min(max((0.76 - m) / 0.72, 0.0), 1.0)
+                                    let smoothMelt = st * st * (3.0 - 2.0 * st) * 0.82 * rimAllowed
                                     nr = nr * (1.0 - smoothMelt) + oR * smoothMelt
                                     ng = ng * (1.0 - smoothMelt) + oG * smoothMelt
                                     nb = nb * (1.0 - smoothMelt) + oB * smoothMelt

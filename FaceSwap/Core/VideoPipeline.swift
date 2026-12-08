@@ -1500,8 +1500,8 @@ final class VideoPipeline {
                                         // - Interior face (rad <= 0.68): razor-sharp Guided Edge Refine (eps=0.006) + 1px AA for bangs, hair strands, hands & glasses.
                                         // - Outer jaw/cheek/chin/temple silhouette (rad >= 0.84): silky-wide 2-pass feather (7px+4px at 512px) on BOTH outerMask & occMask
                                         //   so BiSeNet/XSeg NEVER create a hard 1px black cut along the jawline or cheek!
-                                        let fRad = outSize >= 512 ? 7 : 4
-                                        let fRad2 = outSize >= 512 ? 4 : 2
+                                        let fRad = outSize >= 512 ? 9 : 5
+                                        let fRad2 = outSize >= 512 ? 5 : 3
                                         let outerBlur1 = FaceFusionMasker.boxBlurMask(activeOuterMask, size: outSize, radius: fRad)
                                         let outerSilky = FaceFusionMasker.boxBlurMask(outerBlur1, size: outSize, radius: fRad2)
 

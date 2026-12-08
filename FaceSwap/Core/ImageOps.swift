@@ -654,10 +654,14 @@ enum ImageOps {
             // [v22.6] Zero-Crimped-Lip-Ring Mouth Cavity Restoration:
             // Restores the full inner mouth opening (teeth + cavity) cleanly inside innerLipPolygon
             // WITHOUT leaving a 2px dark HyperSwap mouth-cavity ring around the teeth!
-            let mouthParted = useLipPoly && (lipH > Float(size) * 0.042)
-            let cornerTrim = useLipPoly ? (lipW * 0.10) : 0.0
+            // [v23.1] Smooth Corner-Protected Mouth Interior:
+            // Only activates on genuinely parted lips (> 4.8%) and smoothly tapers to 0.0 across outer 18%..32%
+            // of left/right lip corners so lip corners & vermilion borders NEVER get overlaid or smudged!
+            let mouthParted = useLipPoly && (lipH > Float(size) * 0.048)
+            let cornerTrim = useLipPoly ? (lipW * 0.18) : 0.0
             let safeMinX = lipMinX + cornerTrim
             let safeMaxX = lipMaxX - cornerTrim
+            let taperSpan = max(4.0, lipW * 0.14)
             if mouthParted {
                 for y in yStart..<yEnd {
                     let row = y * size
@@ -665,18 +669,22 @@ enum ImageOps {
                         let i = row + x
                         let px = Float(x) + 0.5, py = Float(y) + 0.5
                         guard px >= safeMinX && px <= safeMaxX && pointInLipPoly(px, py) else { continue }
-                        let w = max(min(max(m[i], 0.0), 1.0), 0.72)
+                        let distCorner = min(px - safeMinX, safeMaxX - px)
+                        let ct = min(max(distCorner / taperSpan, 0.0), 1.0)
+                        let cornerSmooth = ct * ct * (3.0 - 2.0 * ct)
+                        if cornerSmooth <= 0.02 { continue }
+                        let w = max(min(max(m[i], 0.0), 1.0), 0.72) * cornerSmooth
                         let r = orig[i], g = orig[plane + i], b = orig[2 * plane + i]
                         let oL = 0.299 * r + 0.587 * g + 0.114 * b
                         let gL = 0.299 * gen[i] + 0.587 * gen[plane + i] + 0.114 * gen[2 * plane + i]
                         let maxC = max(r, max(g, b)), minC = min(r, min(g, b))
                         let sat = maxC > 1e-4 ? (maxC - minC) / maxC : 0
                         // 1) Crisp white teeth
-                        let teethW: Float = (oL > 0.38 && sat < 0.26) ? min(1.0, (oL - 0.36) / 0.18) : 0.0
-                        // 2) Anti-crimped-dark-ring: if HyperSwap painted a dark seam darker than orig inside inner lip, lift cleanly!
-                        let darkRingW: Float = (gL < oL - 0.045) ? min(0.92, (oL - gL - 0.045) / 0.14) : 0.0
+                        let teethW: Float = (oL > 0.42 && sat < 0.24) ? min(1.0, (oL - 0.38) / 0.18) : 0.0
+                        // 2) Anti-crimped-dark-ring strictly inside central gap (never near lip corners)
+                        let darkRingW: Float = (gL < oL - 0.055) ? min(0.88, (oL - gL - 0.055) / 0.14) : 0.0
                         // 3) Wide-open tongue
-                        let tongueW: Float = (lipH > Float(size) * 0.048 && r > g * 1.22 && r > b * 1.20 && oL > 0.18 && oL < 0.65) ? 0.75 : 0.0
+                        let tongueW: Float = (lipH > Float(size) * 0.055 && r > g * 1.24 && r > b * 1.22 && oL > 0.18 && oL < 0.62) ? 0.72 : 0.0
                         rawMask[i] = max(rawMask[i], max(teethW, max(darkRingW, tongueW)) * w)
                     }
                 }
