@@ -875,6 +875,8 @@ final class SwapViewModel: ObservableObject {
 
         phase = .processing
         progress = 0
+        stageLabel = "Đang khởi tạo AI…"
+        etaCountdownText = ""
         progressDetail = ""
         thermalWarning = false
         hint = "Đang xử lý offline trên Neural Engine & Metal GPU…"
@@ -882,24 +884,29 @@ final class SwapViewModel: ObservableObject {
         let outURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("FaceSwapPro-\(Int(Date().timeIntervalSince1970)).mp4")
 
+        // [v22.5] Snapshot all @MainActor state up front & run VideoPipeline on a true detached background thread
+        // so MainActor / SwiftUI NEVER freezes on "Đang xử lý AI"!
+        UIApplication.shared.isIdleTimerDisabled = true
+        let useBg = self.backgroundEnabled
+        let customMap = self.customSources
+        let opts = self.options
+        let capturedVideoName = self.videoName
+        let capturedDefaultPoses = defaultPoseRefs
+        let capturedChosen = chosen
+
         workTask?.cancel()
-        workTask = Task { [weak self] in
+        workTask = Task.detached(priority: .userInitiated) { [weak self] in
             guard let self = self else { return }
             do {
-                let useBg = await MainActor.run {
-                    UIApplication.shared.isIdleTimerDisabled = true
-                    return self.backgroundEnabled
-                }
                 BackgroundRenderManager.shared.beginBackgroundWork(keepAliveAudio: useBg)
                 let pipe = VideoPipeline()
                 await MainActor.run { self.pipeline = pipe }
-                let customMap = await MainActor.run { self.customSources }
-                let targets: [FaceTarget] = chosen.compactMap { cand in
+                let targets: [FaceTarget] = capturedChosen.compactMap { cand in
                     let poses: [PoseReferenceFace]
                     if let cst = customMap[cand.id], cst.isValid, let emb = cst.embedding {
                         poses = [PoseReferenceFace(yawDeg: cst.detectedYaw, pitchDeg: cst.detectedPitch, embedding: emb, geometry: cst.geometry)]
                     } else {
-                        poses = defaultPoseRefs
+                        poses = capturedDefaultPoses
                     }
                     guard !poses.isEmpty else { return nil }
                     return FaceTarget(startTime: cand.time,
@@ -908,11 +915,10 @@ final class SwapViewModel: ObservableObject {
                                       sourcePoses: poses)
                 }
                 guard !targets.isEmpty else { throw ModelError.badIO("no valid source face") }
-                let opts = await MainActor.run { self.options }
 
                 try await pipe.process(inputURL: url,
                                        outputURL: outURL,
-                                       sourcePoses: defaultPoseRefs,
+                                       sourcePoses: capturedDefaultPoses,
                                        targets: targets,
                                        options: opts) { p in
                     BackgroundRenderManager.shared.updateProgress(
@@ -938,7 +944,7 @@ final class SwapViewModel: ObservableObject {
                     }
                 }
 
-                let archived = await LocalVaultStore.shared.archiveSwappedVideo(from: outURL, title: self.videoName)
+                let archived = await LocalVaultStore.shared.archiveSwappedVideo(from: outURL, title: capturedVideoName)
                 let finalURL = archived.map { LocalVaultStore.shared.videoURL(for: $0) } ?? outURL
                 // v14.1: Remove temporary export copy once safely archived in LocalVaultStore
                 if archived != nil {
