@@ -288,9 +288,17 @@ kernel void pureSourceMicroDetailKernel(
     float xnMicro = (float(gid.x) + 0.5f) / float(p.size);
     bool inBrowMicro = (ynMicro >= 0.24f && ynMicro <= 0.34f && xnMicro >= 0.20f && xnMicro <= 0.80f);
     float browExtra = inBrowMicro ? 1.35f : 1.0f;
-    float rawDelta = (fineCored * 0.72f + medDetail * 0.36f) * p.strength * regionBoost * browExtra * m;
-    // [v22.1] Never carve harsh black dark-ringing lines onto parted lips or along outer cheek/jaw/temple rim!
-    float negFloor = (inCenter && isLip) ? -0.015f : ((m < 0.75f) ? -0.012f : -0.065f);
+    // [v23.0] Strictly zero out unsharp-mask darkening on the outer jaw/cheek/temple silhouette!
+    // Prevents the -17 luma dark-ringing halo that carved a hard black outline along the jawline.
+    float dxP = (xn - 0.50f) / 0.38f;
+    float dyP = (yn - 0.50f) / 0.42f;
+    float radP = sqrt(dxP * dxP + dyP * dyP);
+    float innerMaskFade = smoothstep(0.45f, 0.92f, m);
+    float innerRadFade  = 1.0f - smoothstep(0.72f, 0.92f, radP);
+    float safeEnv = innerMaskFade * innerRadFade;
+
+    float rawDelta = (fineCored * 0.72f + medDetail * 0.36f) * p.strength * regionBoost * browExtra * safeEnv;
+    float negFloor = (inCenter && isLip) ? -0.015f : ((m < 0.88f || radP > 0.72f) ? 0.0f : -0.055f);
     float delta = clamp(rawDelta, negFloor, 0.085f);
 
     float3 res = clamp(c + float3(delta), float3(0.0f), float3(1.0f));
