@@ -1640,20 +1640,21 @@ extension CinemaVFXEngine {
                         let shiftG = min(max(gRingG - oRingG, -0.075), 0.075)
                         let shiftB = min(max(gRingB - oRingB, -0.075), 0.075)
 
-                        // 4. [v23.5] Upper-Eyelid & Lash-Crease Closure Sync ONLY — strictly protects lower under-eye bag (dy > 0.36)!
-                        // Prevents the bright white flash on the lower eyelid / aegyo-sal bag during blinks & winks!
-                        let x0 = max(hRad, Int((eye.cx - eye.rx) * Float(size)))
-                        let x1 = min(size - 1 - hRad, Int((eye.cx + eye.rx) * Float(size)))
+                        // 4. [v23.6] Razor-Sharp Closed-Eyelash & Upper-Eyelid Sync (ZERO 9px horizontal lash blur!):
+                        // Samples exact crisp orig pixels directly so individual eyelashes & eyeliner stay 100% sharp during
+                        // blinks/winks, protects dark lash contrast from skin-tone washout, and shields lower under-eye bag (dy > 0.52)!
+                        _ = hRad
+                        let x0 = max(1, Int((eye.cx - eye.rx) * Float(size)))
+                        let x1 = min(size - 2, Int((eye.cx + eye.rx) * Float(size)))
                         let y0 = max(1, Int((eye.cy - eye.ry) * Float(size)))
-                        let y1 = min(size - 2, Int((eye.cy + eye.ry * 0.44) * Float(size)))
-                        let invSpan = 1.0 / Float(hRad * 2 + 1)
+                        let y1 = min(size - 2, Int((eye.cy + eye.ry * 0.54) * Float(size)))
 
                         for y in y0...y1 {
                             let yn = Float(y) * invS
                             let dy = (yn - eye.cy) / eye.ry
                             let dy2 = dy * dy
-                            // Smoothly fade closure to 0.0 before reaching the lower under-eye bag (dy: 0.08 -> 0.42)
-                            let lowerT = min(max((0.42 - dy) / 0.34, 0.0), 1.0)
+                            // Seal full lash line cleanly (dy <= 0.26) then fade smoothly to 0.0 before lower under-eye bag (dy = 0.52)
+                            let lowerT = min(max((0.52 - dy) / 0.26, 0.0), 1.0)
                             let lowerBagProtect = lowerT * lowerT * (3.0 - 2.0 * lowerT)
                             if lowerBagProtect <= 0.01 { continue }
                             let row = y * size
@@ -1666,29 +1667,27 @@ extension CinemaVFXEngine {
                                 let m = mp[idx]
                                 if m <= 0.15 { continue }
 
-                                var sr: Float = 0, sg: Float = 0, sb: Float = 0
-                                for ox in -hRad...hRad {
-                                    let ni = row + x + ox
-                                    sr += op[ni]
-                                    sg += op[plane + ni]
-                                    sb += op[2 * plane + ni]
-                                }
-                                let baseR = sr * invSpan, baseG = sg * invSpan, baseB = sb * invSpan
-                                var tr = min(max(baseR + shiftR, 0.0), 1.0)
-                                var tg = min(max(baseG + shiftG, 0.0), 1.0)
-                                var tb = min(max(baseB + shiftB, 0.0), 1.0)
-                                // Anti-flash luminance ceiling: closed eyelid pixel NEVER flashes brighter than gen's local ceiling + 0.04
+                                // Direct crisp 1:1 orig pixel (no horizontal smear across vertical eyelashes!)
+                                let baseR = op[idx], baseG = op[plane + idx], baseB = op[2 * plane + idx]
+                                let oLuma = 0.299 * baseR + 0.587 * baseG + 0.114 * baseB
+                                // Protect dark eyelashes & eyeliner from being washed out by skin-tone shift!
+                                let skinToneW = min(max((oLuma - ringL * 0.42) / max(ringL * 0.34, 0.08), 0.0), 1.0)
+                                var tr = min(max(baseR + shiftR * skinToneW, 0.0), 1.0)
+                                var tg = min(max(baseG + shiftG * skinToneW, 0.0), 1.0)
+                                var tb = min(max(baseB + shiftB * skinToneW, 0.0), 1.0)
+
+                                // Anti-flash luminance ceiling on eyelid skin (never flashes brighter than gen's local ceiling + 0.03)
                                 let gLum = 0.299 * gp[idx] + 0.587 * gp[plane + idx] + 0.114 * gp[2 * plane + idx]
                                 let tLum = 0.299 * tr + 0.587 * tg + 0.114 * tb
-                                let maxAllowedLum = max(gLum, 0.299 * gRingR + 0.587 * gRingG + 0.114 * gRingB) + 0.035
+                                let maxAllowedLum = max(gLum, 0.299 * gRingR + 0.587 * gRingG + 0.114 * gRingB) + 0.030
                                 if tLum > maxAllowedLum && tLum > 0.05 {
                                     let sc = maxAllowedLum / tLum
                                     tr *= sc; tg *= sc; tb *= sc
                                 }
 
-                                let env = min(1.0, max(0.0, (1.0 - r2) / 0.55))
+                                let env = min(1.0, max(0.0, (1.0 - r2) / 0.50))
                                 let smoothEnv = env * env * (3.0 - 2.0 * env) * lowerBagProtect
-                                let alpha = min(0.95, closureW * smoothEnv * m * 0.95)
+                                let alpha = min(0.96, closureW * smoothEnv * m * 0.96)
                                 let invA = 1.0 - alpha
 
                                 gp[idx]             = gp[idx]             * invA + tr * alpha
