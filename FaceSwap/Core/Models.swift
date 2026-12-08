@@ -561,15 +561,19 @@ final class FaceEnhancer {
                                     effW *= (t * t * (3.0 - 2.0 * t))
                                 }
                             }
-                            // [v23.8] Pure Single-Layer 512px Crisp Lips (effW = 0.94 on lips/corners):
-                            // Never 50/50 mix HyperSwap 256 + RestoreFormer++ 512 (which doubles the lip seam) and never
-                            // drop to 0.0 (which blurs lips to 256px). Pure 512px single layer + solid mask = razor-sharp single lips!
+                            // [v23.9] Pure Single-Layer Zero-Flicker Lip & Corner Lock (effW = 0.0 inside lip oval):
+                            // Since enhancerBlend defaults to 0.48, RestoreFormer++ ran at 0.55 on lips (45% HyperSwap + 55% RestoreFormer++),
+                            // creating a flickering double lip-crease & codebook micro-dots! Paired with v23.8's solid activeMask=1.0,
+                            // effW = 0.0 guarantees ONE smooth, expression-faithful, zero-flicker lip surface from corner to corner!
                             if inLipY && xn >= 0.29 && xn <= 0.71 {
                                 let dlx = (xn - 0.50) / 0.205
                                 let dly = (yn - 0.735) / 0.095
                                 let lr2 = dlx * dlx + dly * dly
-                                if lr2 < 1.0 {
-                                    effW = max(effW, min(0.95, w * 1.15))
+                                if lr2 <= 0.62 {
+                                    effW = 0.0
+                                } else if lr2 < 1.0 {
+                                    let lt = (lr2 - 0.62) / 0.38
+                                    effW *= (lt * lt * (3.0 - 2.0 * lt))
                                 }
                             }
                             if effW <= 0.001 {
