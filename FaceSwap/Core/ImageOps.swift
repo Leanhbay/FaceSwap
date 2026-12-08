@@ -651,41 +651,34 @@ enum ImageOps {
         if let m = innerMouthMask, m.count == plane {
             let lipW = max(8.0, lipMaxX - lipMinX)
             let lipH = max(0.0, lipMaxY - lipMinY)
-            // [v22.2] Zero-Double-Lip Guard:
-            // When mouth is closed or barely parted (lipH < 4.5% of face), NEVER copy pink/red pixels
-            // (which matched original pink lips and overlaid them on top of swapped lips!).
-            let mouthWideOpen = useLipPoly && (lipH > Float(size) * 0.052)
-            let cornerTrim = useLipPoly ? (lipW * 0.15) : 0.0
+            // [v22.6] Zero-Crimped-Lip-Ring Mouth Cavity Restoration:
+            // Restores the full inner mouth opening (teeth + cavity) cleanly inside innerLipPolygon
+            // WITHOUT leaving a 2px dark HyperSwap mouth-cavity ring around the teeth!
+            let mouthParted = useLipPoly && (lipH > Float(size) * 0.018)
+            let cornerTrim = useLipPoly ? (lipW * 0.10) : 0.0
             let safeMinX = lipMinX + cornerTrim
             let safeMaxX = lipMaxX - cornerTrim
-            let margin = max(2.0, Float(size) / 115.0)
-            for y in yStart..<yEnd {
-                let row = y * size
-                for x in xStart..<xEnd {
-                    let i = row + x
-                    var w = min(max(m[i], 0.0), 1.0)
-                    if useLipPoly {
+            if mouthParted {
+                for y in yStart..<yEnd {
+                    let row = y * size
+                    for x in xStart..<xEnd {
+                        let i = row + x
                         let px = Float(x) + 0.5, py = Float(y) + 0.5
-                        if px < safeMinX || px > safeMaxX || !pointInLipPoly(px, py) {
-                            w = 0.0
-                        } else {
-                            let deepInside = pointInLipPoly(px - margin, py) && pointInLipPoly(px + margin, py)
-                                          && pointInLipPoly(px, py - margin) && pointInLipPoly(px, py + margin)
-                            if !deepInside { w = 0.0 }
-                        }
-                    } else {
-                        // Without exact inner-lip polygon, never risk copying lip borders
-                        w = 0.0
+                        guard px >= safeMinX && px <= safeMaxX && pointInLipPoly(px, py) else { continue }
+                        let w = max(min(max(m[i], 0.0), 1.0), 0.72)
+                        let r = orig[i], g = orig[plane + i], b = orig[2 * plane + i]
+                        let oL = 0.299 * r + 0.587 * g + 0.114 * b
+                        let gL = 0.299 * gen[i] + 0.587 * gen[plane + i] + 0.114 * gen[2 * plane + i]
+                        let maxC = max(r, max(g, b)), minC = min(r, min(g, b))
+                        let sat = maxC > 1e-4 ? (maxC - minC) / maxC : 0
+                        // 1) Crisp white teeth
+                        let teethW: Float = (oL > 0.38 && sat < 0.26) ? min(1.0, (oL - 0.36) / 0.18) : 0.0
+                        // 2) Anti-crimped-dark-ring: if HyperSwap painted a dark seam darker than orig inside inner lip, lift cleanly!
+                        let darkRingW: Float = (gL < oL - 0.045) ? min(0.92, (oL - gL - 0.045) / 0.14) : 0.0
+                        // 3) Wide-open tongue
+                        let tongueW: Float = (lipH > Float(size) * 0.048 && r > g * 1.22 && r > b * 1.20 && oL > 0.18 && oL < 0.65) ? 0.75 : 0.0
+                        rawMask[i] = max(rawMask[i], max(teethW, max(darkRingW, tongueW)) * w)
                     }
-                    if w <= 0.15 { continue }
-                    let r = orig[i], g = orig[plane + i], b = orig[2 * plane + i]
-                    let luma = 0.299 * r + 0.587 * g + 0.114 * b
-                    let maxC = max(r, max(g, b)), minC = min(r, min(g, b))
-                    let sat = maxC > 1e-4 ? (maxC - minC) / maxC : 0
-                    // Restore strictly neutral white teeth; only restore tongue when mouth is genuinely wide open!
-                    let teethW: Float = (luma > 0.44 && sat < 0.20) ? min(1.0, (luma - 0.44) / 0.20) : 0.0
-                    let tongueW: Float = (mouthWideOpen && r > g * 1.24 && r > b * 1.22 && luma > 0.20 && luma < 0.62) ? 0.75 : 0.0
-                    rawMask[i] = max(rawMask[i], max(teethW, tongueW) * w)
                 }
             }
         }

@@ -1290,10 +1290,14 @@ extension CinemaVFXEngine {
                         if yn < 0.19 {
                             mp[i] = m * foreheadRamp
                         }
-                        if yn < 0.46 && (xn < 0.15 || xn > 0.85) {
+                        // [v22.6] Smooth Temple Hairline Feather (reaches xn < 0.24 / > 0.76 above brow tail):
+                        // Prevents HyperSwap source-hair shadow from stamping a dark smudge on the left/right temple!
+                        if yn < 0.40 && (xn < 0.24 || xn > 0.76) {
                             let edgeDist = min(xn, 1.0 - xn)
-                            let tt = min(max((edgeDist - 0.03) / 0.12, 0.0), 1.0)
-                            mp[i] *= (tt * tt * (3.0 - 2.0 * tt))
+                            let tt = min(max((edgeDist - 0.08) / 0.16, 0.0), 1.0)
+                            let yFade = min(1.0, max(0.0, (0.40 - yn) / 0.14))
+                            let smoothT = tt * tt * (3.0 - 2.0 * tt)
+                            mp[i] *= (1.0 - yFade * (1.0 - smoothT))
                         }
 
                         if !hasAny { continue }
@@ -1312,15 +1316,16 @@ extension CinemaVFXEngine {
                         var nr = min(max(gp[i]             + dr * blendW, 0.0), 1.0)
                         var ng = min(max(gp[plane + i]     + dg * blendW, 0.0), 1.0)
                         var nb = min(max(gp[2 * plane + i] + db * blendW, 0.0), 1.0)
-                        // [v22.1] Full-Perimeter Anti-Dark-Rim & Temple-Smudge Lift (temples, cheeks, jawline & chin):
-                        // Whenever swapped boundary pixels dip darker than real skin (hair-smudge or GAN rim shadow), lift smoothly to orig!
-                        let inPerimeter = (m < 0.72) && (yn > 0.56 || xn < 0.28 || xn > 0.72 || yn < 0.32)
+                        // [v22.6] Aggressive Temple-Smudge & Cheek/Jaw/Chin Anti-Dark-Rim Lift:
+                        let inTemple = (yn < 0.38) && (xn < 0.28 || xn > 0.72)
+                        let inPerimeter = inTemple || ((m < 0.82) && (yn > 0.52 || xn < 0.28 || xn > 0.72))
                         if inPerimeter {
-                            let rimFade = (1.0 - m / 0.72)
                             let gLum = 0.299 * nr + 0.587 * ng + 0.114 * nb
                             let oLum = 0.299 * orig[i] + 0.587 * orig[plane + i] + 0.114 * orig[2 * plane + i]
-                            if oLum > 0.28 && gLum < oLum - 0.020 {
-                                let liftW = min(0.88, rimFade * 0.88)
+                            if oLum > 0.28 && gLum < oLum - 0.012 {
+                                let baseFade: Float = inTemple ? 0.92 : min(0.92, (1.0 - m / 0.82) * 1.15)
+                                let darkBoost = min(1.0, (oLum - gLum - 0.012) / 0.08)
+                                let liftW = min(0.95, max(baseFade, darkBoost * 0.85))
                                 nr = nr * (1.0 - liftW) + orig[i] * liftW
                                 ng = ng * (1.0 - liftW) + orig[plane + i] * liftW
                                 nb = nb * (1.0 - liftW) + orig[2 * plane + i] * liftW

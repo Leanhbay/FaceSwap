@@ -1480,9 +1480,28 @@ final class VideoPipeline {
                                             }
                                         }
                                         prevMaskCache[m.targetIndex] = activeMask
-                                        // [v22.0] Inward-Only Silhouette Feathering:
-                                        // Preserves soft inner cheek/chin transition while NEVER spilling mask outward onto dark hair or jaw shadow!
-                                        let preFeatherMask = activeMask
+                                        // [v22.6] 2px Inward Silhouette Erosion + Inward-Only Feathering:
+                                        // Pulls outer cheek/jaw/chin silhouette 2px strictly inside clean skin so dark hair/neck borders NEVER ring!
+                                        var preFeatherMask = activeMask
+                                        let erodeRad = outSize >= 512 ? 2 : 1
+                                        let erStartY = Int(Float(outSize) * 0.18)
+                                        for ey in erStartY..<(outSize - erodeRad) {
+                                            let row = ey * outSize
+                                            for ex in erodeRad..<(outSize - erodeRad) {
+                                                let idx = row + ex
+                                                let c = activeMask[idx]
+                                                if c > 0.01 && c < 0.98 {
+                                                    var mn = c
+                                                    let n1 = activeMask[idx - erodeRad]
+                                                    let n2 = activeMask[idx + erodeRad]
+                                                    let n3 = activeMask[idx - erodeRad * outSize]
+                                                    let n4 = activeMask[idx + erodeRad * outSize]
+                                                    if n1 < mn { mn = n1 }; if n2 < mn { mn = n2 }
+                                                    if n3 < mn { mn = n3 }; if n4 < mn { mn = n4 }
+                                                    preFeatherMask[idx] = mn
+                                                }
+                                            }
+                                        }
                                         if speedMode != .turbo {
                                             FaceFusionMasker.applyGuidedEdgeRefine(mask: &activeMask, orig: activeOrig, size: outSize, radius: outSize >= 512 ? 4 : 2, eps: 0.012)
                                         }

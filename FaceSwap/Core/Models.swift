@@ -568,10 +568,12 @@ final class FaceEnhancer {
                                 let ly = (yn - 0.745) / 0.105
                                 let lr2 = lx * lx + ly * ly
                                 if lr2 <= 0.62 {
-                                    effW = 0.0 // 100% single clean HyperSwap lips & mouth corners
+                                    // [v22.6] Keep 86% pure HyperSwap lip shape + 14% subtle 512px texture crispness (sharp & zero double-lip!)
+                                    effW = min(effW, 0.14)
                                 } else if lr2 < 1.0 {
                                     let t = (lr2 - 0.62) / 0.38
-                                    effW *= (t * t * (3.0 - 2.0 * t))
+                                    let s = t * t * (3.0 - 2.0 * t)
+                                    effW = min(effW, 0.14) * (1.0 - s) + effW * s
                                 }
                             }
                             if effW <= 0.001 {
