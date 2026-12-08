@@ -1416,18 +1416,19 @@ extension CinemaVFXEngine {
                                 ng = ng * (1.0 - streakW) + oG * streakW
                                 nb = nb * (1.0 - streakW) + oB * streakW
                             }
-                            // 3) [v23.4] Clean Outer-Rim Color Finish (m < 0.42, oLum > 0.24, cap 0.48):
-                            //    Prevents double-blending muddy gray smudge on the cheek curve while keeping outer rim warm & clean!
-                            if oLum > 0.24 && m < 0.42 {
-                                let st = min(max((0.42 - m) / 0.38, 0.0), 1.0)
+                            // 3) [v23.5] Silky Warm-Skin Curved Arc Rim Match (m < 0.56, oLum > 0.22):
+                            //    Eliminates faint grayish cheek & chin rim by smoothly matching both warm chroma and clean skin
+                            //    luminance into orig along the outer curved arc — never letting rim turn cooler or grayer than orig!
+                            if oLum > 0.22 && m < 0.56 {
+                                let st = min(max((0.56 - m) / 0.52, 0.0), 1.0)
                                 let quintic = st * st * st * (st * (st * 6.0 - 15.0) + 10.0)
-                                let meltW = quintic * 0.48 * rimAllowed
-                                // Only match warm/bright skin tone, never pull gen darker/grayer toward hair shadow!
+                                let meltW = quintic * 0.78 * rimAllowed
                                 let mR = nr * (1.0 - meltW) + oR * meltW
                                 let mG = ng * (1.0 - meltW) + oG * meltW
                                 let mB = nb * (1.0 - meltW) + oB * meltW
                                 let mL = 0.299 * mR + 0.587 * mG + 0.114 * mB
-                                if mL >= postLum - 0.015 {
+                                // Keep warm skin tone; if orig is brighter than postLum, always allow lifting out of gray shadow!
+                                if mL >= min(postLum, oLum) - 0.008 {
                                     nr = mR; ng = mG; nb = mB
                                 }
                             }
@@ -1634,22 +1635,27 @@ extension CinemaVFXEngine {
                         closureW = Self.smoothEyelidClosureState(targetIndex: targetIndex, eyeIndex: eyeIdx, raw: closureW)
                         if closureW <= 0.05 { continue }
 
-                        // 3. Periorbital skin-tone adaptation gain
-                        let gainR = min(max(gRingR / max(oRingR, 0.05), 0.72), 1.38)
-                        let gainG = min(max(gRingG / max(oRingG, 0.05), 0.72), 1.38)
-                        let gainB = min(max(gRingB / max(oRingB, 0.05), 0.72), 1.38)
+                        // 3. [v23.5] Gentle bounded additive skin-tone match (NEVER 1.38x multiplicative boost that flashes under-eye bags!)
+                        let shiftR = min(max(gRingR - oRingR, -0.075), 0.075)
+                        let shiftG = min(max(gRingG - oRingG, -0.075), 0.075)
+                        let shiftB = min(max(gRingB - oRingB, -0.075), 0.075)
 
-                        // 4. Transfer horizontally-smoothed, skin-tone-matched closed eyelid smoothly into `gen`
+                        // 4. [v23.5] Upper-Eyelid & Lash-Crease Closure Sync ONLY — strictly protects lower under-eye bag (dy > 0.36)!
+                        // Prevents the bright white flash on the lower eyelid / aegyo-sal bag during blinks & winks!
                         let x0 = max(hRad, Int((eye.cx - eye.rx) * Float(size)))
                         let x1 = min(size - 1 - hRad, Int((eye.cx + eye.rx) * Float(size)))
                         let y0 = max(1, Int((eye.cy - eye.ry) * Float(size)))
-                        let y1 = min(size - 2, Int((eye.cy + eye.ry) * Float(size)))
+                        let y1 = min(size - 2, Int((eye.cy + eye.ry * 0.44) * Float(size)))
                         let invSpan = 1.0 / Float(hRad * 2 + 1)
 
                         for y in y0...y1 {
                             let yn = Float(y) * invS
                             let dy = (yn - eye.cy) / eye.ry
                             let dy2 = dy * dy
+                            // Smoothly fade closure to 0.0 before reaching the lower under-eye bag (dy: 0.08 -> 0.42)
+                            let lowerT = min(max((0.42 - dy) / 0.34, 0.0), 1.0)
+                            let lowerBagProtect = lowerT * lowerT * (3.0 - 2.0 * lowerT)
+                            if lowerBagProtect <= 0.01 { continue }
                             let row = y * size
                             for x in x0...x1 {
                                 let xn = Float(x) * invS
@@ -1667,12 +1673,21 @@ extension CinemaVFXEngine {
                                     sg += op[plane + ni]
                                     sb += op[2 * plane + ni]
                                 }
-                                let tr = min(max(sr * invSpan * gainR, 0.0), 1.0)
-                                let tg = min(max(sg * invSpan * gainG, 0.0), 1.0)
-                                let tb = min(max(sb * invSpan * gainB, 0.0), 1.0)
+                                let baseR = sr * invSpan, baseG = sg * invSpan, baseB = sb * invSpan
+                                var tr = min(max(baseR + shiftR, 0.0), 1.0)
+                                var tg = min(max(baseG + shiftG, 0.0), 1.0)
+                                var tb = min(max(baseB + shiftB, 0.0), 1.0)
+                                // Anti-flash luminance ceiling: closed eyelid pixel NEVER flashes brighter than gen's local ceiling + 0.04
+                                let gLum = 0.299 * gp[idx] + 0.587 * gp[plane + idx] + 0.114 * gp[2 * plane + idx]
+                                let tLum = 0.299 * tr + 0.587 * tg + 0.114 * tb
+                                let maxAllowedLum = max(gLum, 0.299 * gRingR + 0.587 * gRingG + 0.114 * gRingB) + 0.035
+                                if tLum > maxAllowedLum && tLum > 0.05 {
+                                    let sc = maxAllowedLum / tLum
+                                    tr *= sc; tg *= sc; tb *= sc
+                                }
 
                                 let env = min(1.0, max(0.0, (1.0 - r2) / 0.55))
-                                let smoothEnv = env * env * (3.0 - 2.0 * env)
+                                let smoothEnv = env * env * (3.0 - 2.0 * env) * lowerBagProtect
                                 let alpha = min(0.95, closureW * smoothEnv * m * 0.95)
                                 let invA = 1.0 - alpha
 
