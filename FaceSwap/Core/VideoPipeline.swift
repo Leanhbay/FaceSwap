@@ -64,6 +64,7 @@ struct SwapOptions {
     var xsegOcclusion: Bool = true       // FaceFusion XSeg neural occluder
     var bisenetRegion: Bool = true       // FaceFusion BiSeNet 19-class region parser
     var preserveInnerMouth: Bool = true  // Keep original teeth/tongue/mouth natural
+    var useVideoMouth: Bool = true       // [v24.3] true = Video-Mouth (v24.2), false = Micro Lip-Corner Warp (Source Lips)
     var restoreEyes: Bool = false        // v16.5 Pure Identity: OFF by default so target eyes NEVER overwrite source eyes!
     var restoreEyesBlend: Float = 0.12   // Gentle catchlight blend when manually enabled
     var contourMask: Bool = true         // Vision 76-point jawline/cheek/chin polygon mask
@@ -1428,11 +1429,17 @@ final class VideoPipeline {
                                                 : m.face.innerMouthPoints.map { activeToFace.apply($0) }
                                             ImageOps.restoreNaturalMouthInterior(orig: activeOrig, gen: &face, innerMouthMask: mouthMask, size: outSize, innerLipPolygon: lipPoly)
                                         }
-                                        // [v24.1] Exact Lip-Border, Lip-Corner & Expression Sync (matches video lip contour & corners 1:1!)
+                                        // [v24.3] User-Selectable Lip Mode:
+                                        // ON  (useVideoMouth=true):  100% solid video lips/corners/gloss + 35% source lip tint + corner-dot eraser (v24.2).
+                                        // OFF (useVideoMouth=false): Micro Lip-Corner Geometric Warp keeping 100% source photo lips!
                                         if let lm = lm68, !lm.outerLips.isEmpty {
                                             let outLipPoly = lm.outerLips.map { CGPoint(x: $0.x * meshScale, y: $0.y * meshScale) }
                                             let inLipPoly = lm.innerLips.map { CGPoint(x: $0.x * meshScale, y: $0.y * meshScale) }
-                                            ImageOps.alignLipContourAndCorners(orig: activeOrig, gen: &face, size: outSize, outerLipPolygon: outLipPoly, innerLipPolygon: inLipPoly)
+                                            if options.useVideoMouth {
+                                                ImageOps.alignLipContourAndCorners(orig: activeOrig, gen: &face, size: outSize, outerLipPolygon: outLipPoly, innerLipPolygon: inLipPoly)
+                                            } else {
+                                                ImageOps.warpSourceLipsToVideoContour(orig: activeOrig, gen: &face, size: outSize, outerLipPolygon: outLipPoly)
+                                            }
                                         }
                                         // [v22.9] Route occluder/accessory masks to Tier-2 (activeOccMask) & jaw/cheek envelope to Tier-1 (activeOuterMask):
                                         if options.differencingMask {
@@ -1509,10 +1516,10 @@ final class VideoPipeline {
                                         // - Outer facial arc (cheeks & chin): smooth 9px+5px curved Gaussian roll-off for zero gray rim!
                                         // - Eyebrow band (yn 0.21..0.37): strictly exempt from 8px occSoft blur so hair near eyebrow tails
                                         //   stays 1px crisp and NEVER smears or erases the outer eyebrow tail at any head angle!
-                                        // [v24.2] Clean 2-Pass Curved Feather (8px+4px outer, 4px+2px occSoft):
-                                        // Eliminates the overly wide 22px blurry double-skin halo on both sides near the narrow chin!
-                                        let fOut1 = outSize >= 512 ? 8 : 4
-                                        let fOut2 = outSize >= 512 ? 4 : 2
+                                        // [v24.3] Silky Seamless Cheek-to-Chin Feather (9px+5px outer, 4px+2px occSoft):
+                                        // Smoothly melts cheek-to-chin skin link with zero faint transition line!
+                                        let fOut1 = outSize >= 512 ? 9 : 5
+                                        let fOut2 = outSize >= 512 ? 5 : 3
                                         let fOcc1 = outSize >= 512 ? 4 : 2
                                         let fOcc2 = outSize >= 512 ? 2 : 1
                                         let outerSilky = FaceFusionMasker.boxBlurMask(
@@ -1602,8 +1609,8 @@ final class VideoPipeline {
                                                 let inBrowX = (xnD >= 0.16 && xnD <= 0.84) ? 1.0 : 0.0
                                                 let outerW = baseOuterW * (1.0 - browBandProtect * Float(inBrowX))
 
-                                                // Silky C2 curved-arc inward tuck (0.12..0.92): smoothly tapers cheek & chin arc with zero gray contour!
-                                                let osT = min(max((outerSilky[i] - 0.12) / 0.80, 0.0), 1.0)
+                                                // [v24.3] Gentle C2 curved-arc inward tuck (0.06..0.94): eliminates any faint cheek-to-chin transition seam!
+                                                let osT = min(max((outerSilky[i] - 0.06) / 0.88, 0.0), 1.0)
                                                 let outerInward = osT * osT * osT * (osT * (osT * 6.0 - 15.0) + 10.0)
                                                 let ocT = min(max((occSoft[i] - 0.12) / 0.80, 0.0), 1.0)
                                                 let softInward = ocT * ocT * ocT * (ocT * (ocT * 6.0 - 15.0) + 10.0)

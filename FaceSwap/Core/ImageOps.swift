@@ -708,9 +708,19 @@ enum ImageOps {
 
         let oSkinL: Float = skinCnt > 6 ? (0.299 * oSkinR + 0.587 * oSkinG + 0.114 * oSkinB) / skinCnt : 0.55
 
-        // 2. Composite 100% solid inside outerLipPolygon (+2px outside lip border so border is 100% single-layer!),
-        //    then feather smoothly strictly over smooth chin/philtrum skin (2px .. 2px + featherRad).
-        let solidMargin = max(1.8, Float(size) * 0.0040)
+        // Find exact left & right corners to add an extra +3.8px corner-dot clear zone (erases stray HyperSwap dark corner dots!)
+        var lcX = minX, lcY = (minY + maxY) * 0.5
+        var rcX = maxX, rcY = (minY + maxY) * 0.5
+        for p in outerLipPolygon {
+            let px = Float(p.x), py = Float(p.y)
+            if abs(px - minX) < 1.5 { lcY = py }
+            if abs(px - maxX) < 1.5 { rcY = py }
+        }
+        let cornerClearRad = max(5.5, mouthW * 0.115)
+
+        // 2. Composite 100% solid inside outerLipPolygon (+2.2px outside lip border + corner clear zone so zero stray dark dot peeks out!),
+        //    then feather smoothly strictly over smooth chin/philtrum skin.
+        let solidMargin = max(2.2, Float(size) * 0.0046)
         for y in by0...by1 {
             let py = Float(y) + 0.5
             let row = y * size
@@ -718,13 +728,18 @@ enum ImageOps {
                 let px = Float(x) + 0.5
                 let inside = pointInPoly(px, py, outerLipPolygon)
                 let distOut: Float = inside ? 0.0 : minDistToPoly(px, py, outerLipPolygon)
-                if distOut >= solidMargin + featherRad { continue }
+                // Extra smooth corner-dot eraser around left & right lip corners
+                let dLC = hypot((px - lcX) / cornerClearRad, (py - lcY) / (cornerClearRad * 0.72))
+                let dRC = hypot((px - rcX) / cornerClearRad, (py - rcY) / (cornerClearRad * 0.72))
+                let dc = min(dLC, dRC)
+                let effMargin = solidMargin + (dc < 1.0 ? (1.0 - dc) * 3.8 : 0.0)
+                if distOut >= effMargin + featherRad { continue }
 
                 let w: Float
-                if distOut <= solidMargin {
-                    w = 1.0 // 100% SOLID single-layer video lip, border, corners, teeth & gloss!
+                if distOut <= effMargin {
+                    w = 1.0 // 100% SOLID single-layer video lip, border, corners, teeth & gloss (zero stray corner dot!)
                 } else {
-                    let t = 1.0 - (distOut - solidMargin) / featherRad
+                    let t = 1.0 - (distOut - effMargin) / featherRad
                     w = t * t * t * (t * (t * 6.0 - 15.0) + 10.0) // C2 quintic invisible skin feather!
                 }
 
@@ -751,6 +766,116 @@ enum ImageOps {
                 gen[idx]             = gen[idx]             * invW + tr * w
                 gen[plane + idx]     = gen[plane + idx]     * invW + tg * w
                 gen[2 * plane + idx] = gen[2 * plane + idx] * invW + tb * w
+            }
+        }
+    }
+
+    /// [v24.3] Micro Lip-Corner & Border Geometric Warp (keeps 100% source photo lips from HyperSwap!):
+    /// Measures HyperSwap's generated lip width/corners vs the video's exact `outerLipPolygon` corners
+    /// and applies a bounded smooth local warp (+-3.5px) strictly to `gen`'s lip pixels so the source lips
+    /// align cleanly with the video's smile/pout corners with ZERO double-layering and ZERO stray dark dots!
+    static func warpSourceLipsToVideoContour(orig: [Float],
+                                             gen: inout [Float],
+                                             size: Int,
+                                             outerLipPolygon: [CGPoint]) {
+        let plane = size * size
+        guard orig.count == plane * 3, gen.count == plane * 3, outerLipPolygon.count >= 8 else { return }
+
+        var tMinX = Float.greatestFiniteMagnitude, tMaxX = -Float.greatestFiniteMagnitude
+        var tMinY = Float.greatestFiniteMagnitude, tMaxY = -Float.greatestFiniteMagnitude
+        var lcY: Float = 0, rcY: Float = 0
+        for p in outerLipPolygon {
+            let px = Float(p.x), py = Float(p.y)
+            if px < tMinX { tMinX = px; lcY = py }
+            if px > tMaxX { tMaxX = px; rcY = py }
+            if py < tMinY { tMinY = py }
+            if py > tMaxY { tMaxY = py }
+        }
+        let tWidth = max(16.0, tMaxX - tMinX)
+        let tHeight = max(8.0, tMaxY - tMinY)
+        let cx = (tMinX + tMaxX) * 0.5
+        let cy = (tMinY + tMaxY) * 0.5
+
+        // Estimate HyperSwap's generated lip horizontal span via warm-pink lip chromaticity inside mouth box
+        let sx0 = max(2, Int(tMinX - tWidth * 0.14))
+        let sx1 = min(size - 3, Int(tMaxX + tWidth * 0.14))
+        let sy0 = max(2, Int(tMinY - tHeight * 0.25))
+        let sy1 = min(size - 3, Int(tMaxY + tHeight * 0.25))
+
+        var gMinX = Float.greatestFiniteMagnitude, gMaxX = -Float.greatestFiniteMagnitude
+        var gLipCount = 0
+        for y in sy0...sy1 {
+            let row = y * size
+            for x in sx0...sx1 {
+                let i = row + x
+                let r = gen[i], g = gen[plane + i], b = gen[2 * plane + i]
+                let luma = 0.299 * r + 0.587 * g + 0.114 * b
+                // Lip redness/saturation detector (distinguishes lips from cheek skin)
+                let redness = r - (g * 0.58 + b * 0.42)
+                if redness > 0.115 && luma > 0.16 && luma < 0.78 {
+                    let fx = Float(x)
+                    if fx < gMinX { gMinX = fx }
+                    if fx > gMaxX { gMaxX = fx }
+                    gLipCount += 1
+                }
+            }
+        }
+        guard gLipCount >= 24, gMaxX > gMinX + 10.0 else { return }
+
+        // Bounded horizontal corner shift (clamped to +-3.5px at 512px so lips stay 100% natural, never stretched!)
+        let maxShift = max(2.0, Float(size) * 0.0070)
+        let dLeft  = min(max(tMinX - gMinX, -maxShift), maxShift)
+        let dRight = min(max(tMaxX - gMaxX, -maxShift), maxShift)
+        if abs(dLeft) < 0.45 && abs(dRight) < 0.45 { return }
+
+        let rx = tWidth * 0.68
+        let ry = max(tHeight * 0.95, tWidth * 0.34)
+        let wx0 = max(2, Int(cx - rx - 4))
+        let wx1 = min(size - 3, Int(cx + rx + 4))
+        let wy0 = max(2, Int(cy - ry - 4))
+        let wy1 = min(size - 3, Int(cy + ry + 4))
+
+        let srcCopy = gen
+        for y in wy0...wy1 {
+            let py = Float(y)
+            let ny = (py - cy) / ry
+            let ny2 = ny * ny
+            if ny2 >= 1.0 { continue }
+            let row = y * size
+            for x in wx0...wx1 {
+                let px = Float(x)
+                let nx = (px - cx) / rx
+                let r2 = nx * nx + ny2
+                if r2 >= 1.0 { continue }
+
+                // Smooth C2 Gaussian-like envelope anchored to 0 at boundary of mouth box
+                let env = (1.0 - r2) * (1.0 - r2)
+                // Interpolate smoothly from left corner shift (nx < 0) to right corner shift (nx > 0)
+                let u = min(max((px - tMinX) / tWidth, 0.0), 1.0)
+                let shiftX = (dLeft * (1.0 - u) + dRight * u) * env
+                // Subtle corner lift alignment
+                let cornerY = (lcY * (1.0 - u) + rcY * u) - cy
+                let shiftY = min(max(cornerY * 0.18, -1.5), 1.5) * env
+
+                // Inverse bilinear sample from srcCopy
+                let srcX = min(max(px - shiftX, 0.0), Float(size - 2))
+                let srcY = min(max(py - shiftY, 0.0), Float(size - 2))
+                let x0 = Int(floor(srcX)), y0 = Int(floor(srcY))
+                let ax = srcX - Float(x0), ay = srcY - Float(y0)
+                let i00 = y0 * size + x0
+                let i10 = i00 + 1
+                let i01 = i00 + size
+                let i11 = i01 + 1
+                let w00 = (1.0 - ax) * (1.0 - ay)
+                let w10 = ax * (1.0 - ay)
+                let w01 = (1.0 - ax) * ay
+                let w11 = ax * ay
+
+                let idx = row + x
+                for c in 0..<3 {
+                    let off = c * plane
+                    gen[off + idx] = srcCopy[off + i00] * w00 + srcCopy[off + i10] * w10 + srcCopy[off + i01] * w01 + srcCopy[off + i11] * w11
+                }
             }
         }
     }

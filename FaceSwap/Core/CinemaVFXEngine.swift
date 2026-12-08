@@ -1433,9 +1433,11 @@ extension CinemaVFXEngine {
                                 ng = ng * (1.0 - streakW) + oG * streakW
                                 nb = nb * (1.0 - streakW) + oB * streakW
                             }
-                            // 3) [v24.2] Chin-Tight Silky Cheek-Arc Melt (m < 0.44 near chin yn > 0.68, m < 0.62 on cheeks):
-                            //    Prevents wide blurry double-skin bands on both sides near the narrow chin while keeping cheeks silky!
-                            let meltCap: Float = (yn > 0.68) ? 0.44 : 0.62
+                            // 3) [v24.3] Smooth Continuous Cheek-to-Chin Melt Ramp (NO hard yn > 0.68 step -> zero faint line!):
+                            //    Continuously eases meltCap from 0.62 (cheeks) to 0.46 (chin) across yn = 0.56..0.76!
+                            let chinT = min(max((yn - 0.56) / 0.20, 0.0), 1.0)
+                            let chinSmooth = chinT * chinT * (3.0 - 2.0 * chinT)
+                            let meltCap: Float = 0.62 - 0.16 * chinSmooth
                             if oLum > 0.20 && m < meltCap {
                                 let st = min(max((meltCap - m) / max(0.38, meltCap - 0.04), 0.0), 1.0)
                                 let quintic = st * st * st * (st * (st * 6.0 - 15.0) + 10.0)
