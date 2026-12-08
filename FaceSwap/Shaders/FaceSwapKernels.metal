@@ -390,9 +390,9 @@ kernel void opticalFlowTemporalKernel(
         float rimLock = clamp(0.24f + ganFlicker * 0.10f, 0.0f, 0.34f);
         effInvA = mix(rimLock, 0.0f, motionRelease);
     } else if (inPhiltrumLipZone) {
-        // [v21.8] Crisp philtrum & lips: gentle 0.22..0.32 anti-flicker, releases fast -> ZERO blurry lips/nose!
-        float motionRelease = smoothstep(0.005f, 0.016f, flowErr);
-        float staticLock = clamp(0.22f + ganFlicker * 0.10f, 0.0f, 0.32f);
+        // [v22.8] Ultra-crisp nostrils, philtrum & lips: near-zero temporal lag (0.06..0.10) -> ZERO lip smear/blur!
+        float motionRelease = smoothstep(0.003f, 0.009f, flowErr);
+        float staticLock = clamp(0.06f + ganFlicker * 0.04f, 0.0f, 0.10f);
         effInvA = mix(staticLock, 0.0f, motionRelease);
     } else {
         // Nose, cheeks, jawline: clean 0.28..0.38 stabilization without smearing pores or nostrils
