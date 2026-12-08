@@ -278,11 +278,11 @@ kernel void pureSourceMicroDetailKernel(
     bool isEyeBrow = (yn >= 0.26f && yn <= 0.48f);
     bool isLip = (yn >= 0.62f && yn <= 0.80f);
     bool isNosePhiltrumLip = (xn >= 0.30f && xn <= 0.70f && yn >= 0.46f && yn <= 0.82f);
-    float regionBoost = (inCenter && isEyeBrow) ? 1.35f : ((inCenter && isLip) ? 0.32f : 0.85f);
+    float regionBoost = (inCenter && isEyeBrow) ? 1.35f : ((inCenter && isLip) ? 0.48f : 0.85f);
 
     float fineDetail = centerL - blurFine;
     float medDetail = blurFine - blurMed;
-    float coringThresh = isNosePhiltrumLip ? 0.012f : 0.009f;
+    float coringThresh = (inCenter && isLip) ? 0.015f : (isNosePhiltrumLip ? 0.012f : 0.009f);
     float fineCored = (abs(fineDetail) > coringThresh) ? fineDetail : 0.0f;
     float ynMicro = (float(gid.y) + 0.5f) / float(p.size);
     float xnMicro = (float(gid.x) + 0.5f) / float(p.size);
