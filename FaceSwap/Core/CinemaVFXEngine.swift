@@ -1279,7 +1279,7 @@ extension CinemaVFXEngine {
         let dynCX: Float = mSumW > 4.0 ? min(max(mSumX / mSumW, 0.38), 0.62) : 0.50
         let dynRX: Float = (mMaxX > mMinX + 0.25) ? min(max((mMaxX - mMinX) * 0.46, 0.24), 0.36) : 0.34
 
-        let lfRad = max(6, size / 20)
+        let lfRad = max(8, size / 16)
         var rawDR = [Float](repeating: 0, count: plane)
         var rawDG = [Float](repeating: 0, count: plane)
         var rawDB = [Float](repeating: 0, count: plane)
@@ -1433,18 +1433,16 @@ extension CinemaVFXEngine {
                                 ng = ng * (1.0 - streakW) + oG * streakW
                                 nb = nb * (1.0 - streakW) + oB * streakW
                             }
-                            // 3) [v23.5] Silky Warm-Skin Curved Arc Rim Match (m < 0.56, oLum > 0.22):
-                            //    Eliminates faint grayish cheek & chin rim by smoothly matching both warm chroma and clean skin
-                            //    luminance into orig along the outer curved arc — never letting rim turn cooler or grayer than orig!
-                            if oLum > 0.22 && m < 0.56 {
-                                let st = min(max((0.56 - m) / 0.52, 0.0), 1.0)
+                            // 3) [v24.1] Unified Silky Cheek-Arc Melt (m < 0.72, oLum > 0.20):
+                            //    Smoothly melts outer cheek blush & skin tone over a wider 0.04..0.72 ramp with zero step/blotch!
+                            if oLum > 0.20 && m < 0.72 {
+                                let st = min(max((0.72 - m) / 0.68, 0.0), 1.0)
                                 let quintic = st * st * st * (st * (st * 6.0 - 15.0) + 10.0)
-                                let meltW = quintic * 0.78 * rimAllowed
+                                let meltW = quintic * 0.82 * rimAllowed
                                 let mR = nr * (1.0 - meltW) + oR * meltW
                                 let mG = ng * (1.0 - meltW) + oG * meltW
                                 let mB = nb * (1.0 - meltW) + oB * meltW
                                 let mL = 0.299 * mR + 0.587 * mG + 0.114 * mB
-                                // Keep warm skin tone; if orig is brighter than postLum, always allow lifting out of gray shadow!
                                 if mL >= min(postLum, oLum) - 0.008 {
                                     nr = mR; ng = mG; nb = mB
                                 }

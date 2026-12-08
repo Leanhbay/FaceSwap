@@ -599,6 +599,142 @@ enum ImageOps {
         }
     }
 
+
+    /// [v24.1] Exact Lip-Border, Lip-Corner & Expression Sync:
+    /// Preserves the target video's exact mouth corners (eliminating pale skin notches & double corners)
+    /// and gently anchors the outer vermilion rim & parting crease to the video's exact expression,
+    /// while keeping the swapped person's lip color and body inside the lips.
+    static func alignLipContourAndCorners(orig: [Float],
+                                          gen: inout [Float],
+                                          size: Int,
+                                          outerLipPolygon: [CGPoint],
+                                          innerLipPolygon: [CGPoint]) {
+        let plane = size * size
+        guard orig.count == plane * 3, gen.count == plane * 3, outerLipPolygon.count >= 8 else { return }
+
+        // Find exact left & right mouth corners from outerLipPolygon
+        var leftCorner = outerLipPolygon[0]
+        var rightCorner = outerLipPolygon[0]
+        var minY = Float.greatestFiniteMagnitude, maxY = -Float.greatestFiniteMagnitude
+        for p in outerLipPolygon {
+            if p.x < leftCorner.x { leftCorner = p }
+            if p.x > rightCorner.x { rightCorner = p }
+            let py = Float(p.y)
+            if py < minY { minY = py }
+            if py > maxY { maxY = py }
+        }
+        let mouthW = max(12.0, Float(rightCorner.x - leftCorner.x))
+        let mouthH = max(6.0, maxY - minY)
+
+        // Sample perioral skin tone around mouth to adapt orig corner crease seamlessly to gen's skin tone
+        let pad = max(8.0, mouthW * 0.16)
+        let sx0 = max(2, Int(Float(leftCorner.x) - pad))
+        let sx1 = min(size - 3, Int(Float(rightCorner.x) + pad))
+        let sy0 = max(2, Int(minY - pad * 0.6))
+        let sy1 = min(size - 3, Int(maxY + pad * 0.7))
+        var oR: Float = 0, oG: Float = 0, oB: Float = 0
+        var gR: Float = 0, gG: Float = 0, gB: Float = 0
+        var cnt: Float = 0
+        for y in stride(from: sy0, to: sy1, by: 2) {
+            let row = y * size
+            for x in stride(from: sx0, to: sx1, by: 2) {
+                let fx = Float(x), fy = Float(y)
+                if fx >= Float(leftCorner.x) - 3 && fx <= Float(rightCorner.x) + 3 && fy >= minY - 3 && fy <= maxY + 3 { continue }
+                let i = row + x
+                oR += orig[i]; oG += orig[plane + i]; oB += orig[2 * plane + i]
+                gR += gen[i];  gG += gen[plane + i];  gB += gen[2 * plane + i]
+                cnt += 1
+            }
+        }
+        let shiftR: Float = cnt > 4 ? min(max((gR - oR) / cnt, -0.07), 0.07) : 0.0
+        let shiftG: Float = cnt > 4 ? min(max((gG - oG) / cnt, -0.07), 0.07) : 0.0
+        let shiftB: Float = cnt > 4 ? min(max((gB - oB) / cnt, -0.07), 0.07) : 0.0
+
+        // Distance from point (px, py) to closed polygon segments
+        func minDistToPoly(_ px: Float, _ py: Float, _ poly: [CGPoint]) -> Float {
+            var best2: Float = Float.greatestFiniteMagnitude
+            let n = poly.count
+            for k in 0..<n {
+                let a = poly[k]
+                let b = poly[(k + 1) % n]
+                let ax = Float(a.x), ay = Float(a.y)
+                let bx = Float(b.x), by = Float(b.y)
+                let vx = bx - ax, vy = by - ay
+                let len2 = vx * vx + vy * vy
+                let t = len2 > 1e-4 ? min(max(((px - ax) * vx + (py - ay) * vy) / len2, 0.0), 1.0) : 0.0
+                let dx = px - (ax + t * vx), dy = py - (ay + t * vy)
+                let d2 = dx * dx + dy * dy
+                if d2 < best2 { best2 = d2 }
+            }
+            return sqrt(best2)
+        }
+
+        let cornerRad = max(5.0, mouthW * 0.135)
+        let borderRad = max(2.2, Float(size) * 0.0068)
+        let bx0 = max(1, Int(Float(leftCorner.x) - cornerRad - 2))
+        let bx1 = min(size - 2, Int(Float(rightCorner.x) + cornerRad + 2))
+        let by0 = max(1, Int(minY - borderRad - 3))
+        let by1 = min(size - 2, Int(maxY + borderRad + 3))
+
+        let lcx = Float(leftCorner.x), lcy = Float(leftCorner.y)
+        let rcx = Float(rightCorner.x), rcy = Float(rightCorner.y)
+        let oRingL = cnt > 4 ? (0.299 * oR + 0.587 * oG + 0.114 * oB) / cnt : 0.5
+
+        for y in by0...by1 {
+            let py = Float(y) + 0.5
+            let row = y * size
+            for x in bx0...bx1 {
+                let px = Float(x) + 0.5
+                let idx = row + x
+
+                // 1) Left & Right Lip-Corner Crease Lock (eliminates pale notch & double corner!)
+                let dLC = hypot((px - lcx) / cornerRad, (py - lcy) / (cornerRad * 0.72))
+                let dRC = hypot((px - rcx) / cornerRad, (py - rcy) / (cornerRad * 0.72))
+                let dc = min(dLC, dRC)
+                var wCorner: Float = 0.0
+                if dc < 1.0 {
+                    let ct = 1.0 - dc
+                    wCorner = (ct * ct * (3.0 - 2.0 * ct)) * 0.88
+                }
+
+                // 2) Exact Outer Lip Border Contour Sync (~3px feathered band along outerLips)
+                let dOut = minDistToPoly(px, py, outerLipPolygon)
+                var wBorder: Float = 0.0
+                if dOut < borderRad {
+                    let bt = 1.0 - (dOut / borderRad)
+                    wBorder = (bt * bt * (3.0 - 2.0 * bt)) * 0.58
+                }
+
+                // 3) Inner Lip Parting-Line Sync (strictly 2px along innerLips when mouth is closed/gently parted)
+                var wInner: Float = 0.0
+                if innerLipPolygon.count >= 6 {
+                    let dIn = minDistToPoly(px, py, innerLipPolygon)
+                    let inRad = max(1.8, Float(size) * 0.0045)
+                    if dIn < inRad {
+                        let it = 1.0 - (dIn / inRad)
+                        wInner = (it * it * (3.0 - 2.0 * it)) * 0.62
+                    }
+                }
+
+                let w = max(wCorner, max(wBorder, wInner))
+                if w <= 0.01 { continue }
+
+                let or = orig[idx], og = orig[plane + idx], ob = orig[2 * plane + idx]
+                let oLum = 0.299 * or + 0.587 * og + 0.114 * ob
+                // Preserve dark corner crease contrast while adapting bright surrounding skin smoothly
+                let skinW = min(max((oLum - oRingL * 0.45) / max(oRingL * 0.35, 0.08), 0.0), 1.0)
+                let tr = min(max(or + shiftR * skinW, 0.0), 1.0)
+                let tg = min(max(og + shiftG * skinW, 0.0), 1.0)
+                let tb = min(max(ob + shiftB * skinW, 0.0), 1.0)
+                let invW = 1.0 - w
+
+                gen[idx]             = gen[idx]             * invW + tr * w
+                gen[plane + idx]     = gen[plane + idx]     * invW + tg * w
+                gen[2 * plane + idx] = gen[2 * plane + idx] * invW + tb * w
+            }
+        }
+    }
+
     static func restoreNaturalMouthInterior(orig: [Float],
                                             gen: inout [Float],
                                             innerMouthMask: [Float]?,

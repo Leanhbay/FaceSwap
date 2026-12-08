@@ -1428,6 +1428,12 @@ final class VideoPipeline {
                                                 : m.face.innerMouthPoints.map { activeToFace.apply($0) }
                                             ImageOps.restoreNaturalMouthInterior(orig: activeOrig, gen: &face, innerMouthMask: mouthMask, size: outSize, innerLipPolygon: lipPoly)
                                         }
+                                        // [v24.1] Exact Lip-Border, Lip-Corner & Expression Sync (matches video lip contour & corners 1:1!)
+                                        if let lm = lm68, !lm.outerLips.isEmpty {
+                                            let outLipPoly = lm.outerLips.map { CGPoint(x: $0.x * meshScale, y: $0.y * meshScale) }
+                                            let inLipPoly = lm.innerLips.map { CGPoint(x: $0.x * meshScale, y: $0.y * meshScale) }
+                                            ImageOps.alignLipContourAndCorners(orig: activeOrig, gen: &face, size: outSize, outerLipPolygon: outLipPoly, innerLipPolygon: inLipPoly)
+                                        }
                                         // [v22.9] Route occluder/accessory masks to Tier-2 (activeOccMask) & jaw/cheek envelope to Tier-1 (activeOuterMask):
                                         if options.differencingMask {
                                             CinemaVFXEngine.applyDifferencingMask(orig: activeOrig, gen: face, mask: &activeOccMask, size: outSize, threshold: 0.42)
@@ -1503,13 +1509,17 @@ final class VideoPipeline {
                                         // - Outer facial arc (cheeks & chin): smooth 9px+5px curved Gaussian roll-off for zero gray rim!
                                         // - Eyebrow band (yn 0.21..0.37): strictly exempt from 8px occSoft blur so hair near eyebrow tails
                                         //   stays 1px crisp and NEVER smears or erases the outer eyebrow tail at any head angle!
-                                        let fOut1 = outSize >= 512 ? 9 : 5
-                                        let fOut2 = outSize >= 512 ? 5 : 3
-                                        let fOcc1 = outSize >= 512 ? 6 : 3
-                                        let fOcc2 = outSize >= 512 ? 3 : 2
+                                        let fOut1 = outSize >= 512 ? 11 : 6
+                                        let fOut2 = outSize >= 512 ? 7  : 4
+                                        let fOut3 = outSize >= 512 ? 4  : 2
+                                        let fOcc1 = outSize >= 512 ? 6  : 3
+                                        let fOcc2 = outSize >= 512 ? 3  : 2
                                         let outerSilky = FaceFusionMasker.boxBlurMask(
-                                            FaceFusionMasker.boxBlurMask(activeOuterMask, size: outSize, radius: fOut1),
-                                            size: outSize, radius: fOut2
+                                            FaceFusionMasker.boxBlurMask(
+                                                FaceFusionMasker.boxBlurMask(activeOuterMask, size: outSize, radius: fOut1),
+                                                size: outSize, radius: fOut2
+                                            ),
+                                            size: outSize, radius: fOut3
                                         )
 
                                         var occSharp = activeOccMask
