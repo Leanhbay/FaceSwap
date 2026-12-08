@@ -561,19 +561,15 @@ final class FaceEnhancer {
                                     effW *= (t * t * (3.0 - 2.0 * t))
                                 }
                             }
-                            // [v23.7] Zero-Overlap Lip-Seam & Lip-Corner Lock (mirrors proven Eye-Socket Lock!):
-                            // RestoreFormer++ shifts the 1px lip-parting line & corners by 1-2px vs HyperSwap; blending
-                            // them at 0.38 caused jagged double lip seams & noisy corners. Keeping effW = 0.0 inside the
-                            // lip oval guarantees ONE silky, expression-accurate lip line with zero double-layering!
+                            // [v23.8] Pure Single-Layer 512px Crisp Lips (effW = 0.94 on lips/corners):
+                            // Never 50/50 mix HyperSwap 256 + RestoreFormer++ 512 (which doubles the lip seam) and never
+                            // drop to 0.0 (which blurs lips to 256px). Pure 512px single layer + solid mask = razor-sharp single lips!
                             if inLipY && xn >= 0.29 && xn <= 0.71 {
                                 let dlx = (xn - 0.50) / 0.205
                                 let dly = (yn - 0.735) / 0.095
                                 let lr2 = dlx * dlx + dly * dly
-                                if lr2 <= 0.62 {
-                                    effW = 0.0
-                                } else if lr2 < 1.0 {
-                                    let lt = (lr2 - 0.62) / 0.38
-                                    effW *= (lt * lt * (3.0 - 2.0 * lt))
+                                if lr2 < 1.0 {
+                                    effW = max(effW, min(0.95, w * 1.15))
                                 }
                             }
                             if effW <= 0.001 {

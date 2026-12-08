@@ -1515,7 +1515,29 @@ final class VideoPipeline {
 
                                         var occSharp = activeOccMask
                                         if speedMode != .turbo {
-                                            FaceFusionMasker.applyGuidedEdgeRefine(mask: &occSharp, orig: activeOrig, size: outSize, radius: outSize >= 512 ? 4 : 2, eps: 0.005)
+                                            FaceFusionMasker.applyGuidedEdgeRefine(mask: &occSharp, orig: activeOrig, size: outSize, radius: outSize >= 512 ? 3 : 2, eps: 0.0025)
+                                        }
+                                        // [v23.8] Eyebrow Hair-Strand Precision Recovery:
+                                        // BiSeNet/XSeg create wide 12-16px blobby holes around thin 3px hair strands crossing the eyebrow tail,
+                                        // erasing bright skin & brow hairs adjacent to the strand and causing flicker. Recover occSharp smoothly
+                                        // on genuinely bright skin pixels (oLum > 0.38) in the eyebrow band while keeping real dark hair strands 100% intact!
+                                        let occPlane = outSize * outSize
+                                        let ebY0 = Int(Float(outSize) * 0.21), ebY1 = min(outSize, Int(Float(outSize) * 0.37))
+                                        let ebX0 = Int(Float(outSize) * 0.16), ebX1 = min(outSize, Int(Float(outSize) * 0.84))
+                                        for y in ebY0..<ebY1 {
+                                            let row = y * outSize
+                                            for x in ebX0..<ebX1 {
+                                                let i = row + x
+                                                if occSharp[i] < 0.88 && occSharp[i] > 0.06 {
+                                                    let oR = activeOrig[i], oG = activeOrig[occPlane + i], oB = activeOrig[2 * occPlane + i]
+                                                    let oLum = 0.299 * oR + 0.587 * oG + 0.114 * oB
+                                                    if oLum > 0.38 && oR >= oB * 1.02 {
+                                                        let st = min(max((oLum - 0.38) / 0.16, 0.0), 1.0)
+                                                        let rec = st * st * (3.0 - 2.0 * st) * 0.85
+                                                        occSharp[i] = min(1.0, occSharp[i] + (1.0 - occSharp[i]) * rec)
+                                                    }
+                                                }
+                                            }
                                         }
                                         let occAA = FaceFusionMasker.boxBlurMask(occSharp, size: outSize, radius: 1)
                                         let occSoft = FaceFusionMasker.boxBlurMask(
@@ -1523,6 +1545,10 @@ final class VideoPipeline {
                                             size: outSize, radius: fOcc2
                                         )
 
+                                        // [v23.8] Yaw-Adaptive Curved-Arc Center & Width:
+                                        // Shifts radial feather center smoothly with head yaw so sideways turns NEVER leave a hard dark/gray rim on the far cheek!
+                                        let yawRadShift = min(max(Float(effYaw256) * 0.0020, -0.075), 0.075)
+                                        let yawRx = max(0.28, 0.38 - min(0.08, abs(Float(effYaw256)) * 0.0024))
                                         let invDualS = 1.0 / Float(outSize)
                                         for y in 0..<outSize {
                                             let ynD = Float(y) * invDualS
@@ -1540,10 +1566,10 @@ final class VideoPipeline {
                                             for x in 0..<outSize {
                                                 let i = row + x
                                                 let xnD = Float(x) * invDualS
-                                                let dx = (xnD - 0.50) / 0.38
+                                                let dx = (xnD - (0.50 + yawRadShift)) / yawRx
                                                 let rad = sqrt(dx * dx + dy2)
                                                 // C2 quintic radial transition: 0.0 inside face & eyebrow band -> 1.0 on curved outer cheek/chin arc!
-                                                let rt = min(max((rad - 0.68) / 0.22, 0.0), 1.0)
+                                                let rt = min(max((rad - 0.66) / 0.22, 0.0), 1.0)
                                                 let baseOuterW = rt * rt * rt * (rt * (rt * 6.0 - 15.0) + 10.0)
                                                 let inBrowX = (xnD >= 0.16 && xnD <= 0.84) ? 1.0 : 0.0
                                                 let outerW = baseOuterW * (1.0 - browBandProtect * Float(inBrowX))
@@ -1655,17 +1681,24 @@ final class VideoPipeline {
                                                         activeMask[idx] = cur
                                                     }
                                                 }
-                                                // 3) Nose-Base, Philtrum & Lips: smooth gate (occFree 0.42..0.75) so hands/mics still cut cleanly!
-                                                if yn >= 0.47 && yn <= 0.82 && xn >= 0.30 && xn <= 0.70 && occFree > 0.42 && cur < 0.995 {
-                                                    let nlx = (xn - 0.50) / 0.20
-                                                    let nly = (yn - 0.645) / 0.175
+                                                // 3) [v23.8] Zero-Ghost Solid Lip & Lip-Corner Lock + Nose/Philtrum Lock:
+                                                // XSeg/SelfieMulticlass often dip to 0.15..0.55 on dark lip seams & glossy corners, causing 50/50
+                                                // orig-on-gen double-lip overlap! Use local wide-neighborhood visibility (occSoft[idx] > 0.42)
+                                                // so real hands/mics covering the mouth still cut cleanly, while false lip-seam dips lock solidly to 1.0!
+                                                if yn >= 0.47 && yn <= 0.84 && xn >= 0.28 && xn <= 0.72 && cur < 0.995 {
+                                                    let nlx = (xn - 0.50) / 0.22
+                                                    let nly = (yn - 0.660) / 0.185
                                                     let nlr2 = nlx * nlx + nly * nly
                                                     if nlr2 < 1.0 {
-                                                        let nt = min(max((occFree - 0.42) / 0.33, 0.0), 1.0)
-                                                        let nGate = nt * nt * (3.0 - 2.0 * nt)
-                                                        let nlBoost = (1.0 - nlr2 * 0.45) * 0.92 * nGate
-                                                        cur = min(1.0, cur + (1.0 - cur) * nlBoost)
-                                                        activeMask[idx] = cur
+                                                        let inLipCore = (yn >= 0.63 && yn <= 0.83 && xn >= 0.29 && xn <= 0.71)
+                                                        let occRef = inLipCore ? max(occFree, occSoft[idx]) : occFree
+                                                        if occRef > 0.38 {
+                                                            let nt = min(max((occRef - 0.38) / 0.24, 0.0), 1.0)
+                                                            let nGate = nt * nt * (3.0 - 2.0 * nt)
+                                                            let nlBoost = (inLipCore ? 0.98 : (1.0 - nlr2 * 0.45) * 0.92) * nGate
+                                                            cur = min(1.0, cur + (1.0 - cur) * nlBoost)
+                                                            activeMask[idx] = cur
+                                                        }
                                                     }
                                                 }
                                                 let dx = (xn - 0.50) / 0.28

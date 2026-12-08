@@ -1262,6 +1262,23 @@ extension CinemaVFXEngine {
         // [v23.2] Spatially-Smoothed Low-Frequency Skin Delta Field (Poisson-style Airbrush Harmonization):
         // Smooths (orig - gen) strictly over valid skin pixels (excluding dark hair oLum < 0.24) with a wide ~26px
         // Gaussian-like blur so outer cheeks, blush, jawline & temples blend smoothly with ZERO per-pixel blotchiness!
+        // [v23.8] Compute horizontal mask centroid & effective half-width to auto-track sideways head yaw!
+        var mSumX: Float = 0, mSumW: Float = 0, mMinX: Float = 1.0, mMaxX: Float = 0.0
+        for y in stride(from: size / 4, to: (size * 3) / 4, by: max(2, size / 64)) {
+            let row = y * size
+            for x in stride(from: 0, to: size, by: max(2, size / 64)) {
+                let mv = mask[row + x]
+                if mv > 0.35 {
+                    let xf = Float(x) * invS
+                    mSumX += xf * mv; mSumW += mv
+                    if xf < mMinX { mMinX = xf }
+                    if xf > mMaxX { mMaxX = xf }
+                }
+            }
+        }
+        let dynCX: Float = mSumW > 4.0 ? min(max(mSumX / mSumW, 0.38), 0.62) : 0.50
+        let dynRX: Float = (mMaxX > mMinX + 0.25) ? min(max((mMaxX - mMinX) * 0.46, 0.24), 0.36) : 0.34
+
         let lfRad = max(6, size / 20)
         var rawDR = [Float](repeating: 0, count: plane)
         var rawDG = [Float](repeating: 0, count: plane)
@@ -1383,7 +1400,7 @@ extension CinemaVFXEngine {
                             // Continuous rim weight: covers outer feather (m < 0.96) + outer cheek/jaw/chin/temple ring
                             let mt = min(max((0.96 - m) / 0.86, 0.0), 1.0)
                             let rimBand = mt * mt * (3.0 - 2.0 * mt)
-                            let dxR = (xn - 0.50) / 0.34
+                            let dxR = (xn - dynCX) / dynRX
                             let dyR = (yn - 0.50) / 0.38
                             let radR = sqrt(dxR * dxR + dyR * dyR)
                             let pt = min(max((radR - 0.76) / 0.24, 0.0), 1.0)
