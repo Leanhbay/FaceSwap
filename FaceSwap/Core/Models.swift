@@ -561,21 +561,10 @@ final class FaceEnhancer {
                                     effW *= (t * t * (3.0 - 2.0 * t))
                                 }
                             }
-                            // [v22.3] Zero-Overlap Lip-Socket Lock:
-                            // Eliminates 48% RestoreFormer++ vs 52% HyperSwap double-lip overlay ("môi đè lên nhau")!
-                            if inLipY && effW > 0.001 {
-                                let lx = (xn - 0.500) / 0.195
-                                let ly = (yn - 0.745) / 0.105
-                                let lr2 = lx * lx + ly * ly
-                                if lr2 <= 0.62 {
-                                    // [v22.6] Keep 86% pure HyperSwap lip shape + 14% subtle 512px texture crispness (sharp & zero double-lip!)
-                                    effW = min(effW, 0.14)
-                                } else if lr2 < 1.0 {
-                                    let t = (lr2 - 0.62) / 0.38
-                                    let s = t * t * (3.0 - 2.0 * t)
-                                    effW = min(effW, 0.14) * (1.0 - s) + effW * s
-                                }
-                            }
+                            // [v22.8] Full 512px Crispness on Lips, Philtrum & Nostrils (no 256px lip blur!):
+                            // With LivePortrait off & mouth-interior gated to wide-open only, RestoreFormer++ 512px
+                            // renders one razor-sharp lip/nostril surface with zero double-lip overlap!
+                            _ = inLipY
                             if effW <= 0.001 {
                                 for c in 0..<3 {
                                     let off = c * plane

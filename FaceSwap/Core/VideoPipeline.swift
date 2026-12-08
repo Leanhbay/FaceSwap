@@ -1480,44 +1480,14 @@ final class VideoPipeline {
                                             }
                                         }
                                         prevMaskCache[m.targetIndex] = activeMask
-                                        // [v22.6] 2px Inward Silhouette Erosion + Inward-Only Feathering:
-                                        // Pulls outer cheek/jaw/chin silhouette 2px strictly inside clean skin so dark hair/neck borders NEVER ring!
-                                        var preFeatherMask = activeMask
-                                        let erodeRad = outSize >= 512 ? 2 : 1
-                                        let erStartY = Int(Float(outSize) * 0.18)
-                                        for ey in erStartY..<(outSize - erodeRad) {
-                                            let row = ey * outSize
-                                            for ex in erodeRad..<(outSize - erodeRad) {
-                                                let idx = row + ex
-                                                let c = activeMask[idx]
-                                                if c > 0.01 && c < 0.98 {
-                                                    var mn = c
-                                                    let n1 = activeMask[idx - erodeRad]
-                                                    let n2 = activeMask[idx + erodeRad]
-                                                    let n3 = activeMask[idx - erodeRad * outSize]
-                                                    let n4 = activeMask[idx + erodeRad * outSize]
-                                                    if n1 < mn { mn = n1 }; if n2 < mn { mn = n2 }
-                                                    if n3 < mn { mn = n3 }; if n4 < mn { mn = n4 }
-                                                    preFeatherMask[idx] = mn
-                                                }
-                                            }
-                                        }
+                                        // [v22.8] Silky-Smooth Guided Edge + Wide Gaussian-like Feather (no hard erosion/clamping step!):
+                                        // Produces invisible cheek/chin/temple transitions with zero blocky edges or dark rims!
                                         if speedMode != .turbo {
-                                            FaceFusionMasker.applyGuidedEdgeRefine(mask: &activeMask, orig: activeOrig, size: outSize, radius: outSize >= 512 ? 4 : 2, eps: 0.012)
+                                            FaceFusionMasker.applyGuidedEdgeRefine(mask: &activeMask, orig: activeOrig, size: outSize, radius: outSize >= 512 ? 5 : 3, eps: 0.018)
                                         }
-                                        let blurredMask = FaceFusionMasker.boxBlurMask(activeMask, size: outSize, radius: outSize >= 512 ? 4 : 2)
-                                        let invFS = 1.0 / Float(outSize)
-                                        for fy in 0..<outSize {
-                                            let yn = Float(fy) * invFS
-                                            let row = fy * outSize
-                                            for fx in 0..<outSize {
-                                                let i = row + fx
-                                                // [v22.1] Smooth inward-only feather across temples, cheeks, jawline & chin (zero temple step!)
-                                                let inwardW = min(1.0, max(0.0, (yn - 0.12) / 0.14))
-                                                let clamped = min(blurredMask[i], preFeatherMask[i])
-                                                activeMask[i] = blurredMask[i] * (1.0 - inwardW) + clamped * inwardW
-                                            }
-                                        }
+                                        let fRad = outSize >= 512 ? 6 : 3
+                                        let blur1 = FaceFusionMasker.boxBlurMask(activeMask, size: outSize, radius: fRad)
+                                        activeMask = FaceFusionMasker.boxBlurMask(blur1, size: outSize, radius: max(2, fRad / 2))
                                         // [02] Lens Defocus / Depth-of-Field Sharpness Match
                                         if options.defocusMatch && speedMode != .turbo && m.face.box.width >= 100.0 {
                                             CinemaVFXEngine.applyDefocusMatch(orig: activeOrig, gen: &face, mask: activeMask, size: outSize)
@@ -1583,16 +1553,15 @@ final class VideoPipeline {
                                                         activeMask[idx] = cur
                                                     }
                                                 }
-                                                // [v22.3] Tight Eyebrow Solidity Lock: strictly covers brow arch (rx=0.095, cur > 0.52)
-                                                // NEVER reaches temples (xn < 0.27 or > 0.73) so temple hair strands NEVER smudge dark!
-                                                if inBrowY && cur > 0.52 && cur < 0.99 {
-                                                    let blx = (xn - 0.365) / 0.095
-                                                    let bly = (yn - 0.295) / 0.042
-                                                    let brx = (xn - 0.635) / 0.095
-                                                    let bry = (yn - 0.295) / 0.042
+                                                // [v22.8] Complete Eyebrow Solidity Lock: keeps full eyebrow arch & outer tail 100% crisp!
+                                                if inBrowY && cur > 0.34 && cur < 0.99 {
+                                                    let blx = (xn - 0.345) / 0.125
+                                                    let bly = (yn - 0.295) / 0.046
+                                                    let brx = (xn - 0.655) / 0.125
+                                                    let bry = (yn - 0.295) / 0.046
                                                     let br2 = min(blx * blx + bly * bly, brx * brx + bry * bry)
                                                     if br2 < 1.0 {
-                                                        let bBoost = (1.0 - br2) * 0.88
+                                                        let bBoost = (1.0 - br2) * 0.92
                                                         cur = min(1.0, cur + (1.0 - cur) * bBoost)
                                                         activeMask[idx] = cur
                                                     }

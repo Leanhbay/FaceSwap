@@ -654,7 +654,7 @@ enum ImageOps {
             // [v22.6] Zero-Crimped-Lip-Ring Mouth Cavity Restoration:
             // Restores the full inner mouth opening (teeth + cavity) cleanly inside innerLipPolygon
             // WITHOUT leaving a 2px dark HyperSwap mouth-cavity ring around the teeth!
-            let mouthParted = useLipPoly && (lipH > Float(size) * 0.018)
+            let mouthParted = useLipPoly && (lipH > Float(size) * 0.042)
             let cornerTrim = useLipPoly ? (lipW * 0.10) : 0.0
             let safeMinX = lipMinX + cornerTrim
             let safeMaxX = lipMaxX - cornerTrim
