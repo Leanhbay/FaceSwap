@@ -1433,12 +1433,13 @@ extension CinemaVFXEngine {
                                 ng = ng * (1.0 - streakW) + oG * streakW
                                 nb = nb * (1.0 - streakW) + oB * streakW
                             }
-                            // 3) [v24.1] Unified Silky Cheek-Arc Melt (m < 0.72, oLum > 0.20):
-                            //    Smoothly melts outer cheek blush & skin tone over a wider 0.04..0.72 ramp with zero step/blotch!
-                            if oLum > 0.20 && m < 0.72 {
-                                let st = min(max((0.72 - m) / 0.68, 0.0), 1.0)
+                            // 3) [v24.2] Chin-Tight Silky Cheek-Arc Melt (m < 0.44 near chin yn > 0.68, m < 0.62 on cheeks):
+                            //    Prevents wide blurry double-skin bands on both sides near the narrow chin while keeping cheeks silky!
+                            let meltCap: Float = (yn > 0.68) ? 0.44 : 0.62
+                            if oLum > 0.20 && m < meltCap {
+                                let st = min(max((meltCap - m) / max(0.38, meltCap - 0.04), 0.0), 1.0)
                                 let quintic = st * st * st * (st * (st * 6.0 - 15.0) + 10.0)
-                                let meltW = quintic * 0.82 * rimAllowed
+                                let meltW = quintic * 0.78 * rimAllowed
                                 let mR = nr * (1.0 - meltW) + oR * meltW
                                 let mG = ng * (1.0 - meltW) + oG * meltW
                                 let mB = nb * (1.0 - meltW) + oB * meltW

@@ -1509,17 +1509,15 @@ final class VideoPipeline {
                                         // - Outer facial arc (cheeks & chin): smooth 9px+5px curved Gaussian roll-off for zero gray rim!
                                         // - Eyebrow band (yn 0.21..0.37): strictly exempt from 8px occSoft blur so hair near eyebrow tails
                                         //   stays 1px crisp and NEVER smears or erases the outer eyebrow tail at any head angle!
-                                        let fOut1 = outSize >= 512 ? 11 : 6
-                                        let fOut2 = outSize >= 512 ? 7  : 4
-                                        let fOut3 = outSize >= 512 ? 4  : 2
-                                        let fOcc1 = outSize >= 512 ? 6  : 3
-                                        let fOcc2 = outSize >= 512 ? 3  : 2
+                                        // [v24.2] Clean 2-Pass Curved Feather (8px+4px outer, 4px+2px occSoft):
+                                        // Eliminates the overly wide 22px blurry double-skin halo on both sides near the narrow chin!
+                                        let fOut1 = outSize >= 512 ? 8 : 4
+                                        let fOut2 = outSize >= 512 ? 4 : 2
+                                        let fOcc1 = outSize >= 512 ? 4 : 2
+                                        let fOcc2 = outSize >= 512 ? 2 : 1
                                         let outerSilky = FaceFusionMasker.boxBlurMask(
-                                            FaceFusionMasker.boxBlurMask(
-                                                FaceFusionMasker.boxBlurMask(activeOuterMask, size: outSize, radius: fOut1),
-                                                size: outSize, radius: fOut2
-                                            ),
-                                            size: outSize, radius: fOut3
+                                            FaceFusionMasker.boxBlurMask(activeOuterMask, size: outSize, radius: fOut1),
+                                            size: outSize, radius: fOut2
                                         )
 
                                         var occSharp = activeOccMask

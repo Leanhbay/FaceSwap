@@ -600,10 +600,10 @@ enum ImageOps {
     }
 
 
-    /// [v24.1] Exact Lip-Border, Lip-Corner & Expression Sync:
-    /// Preserves the target video's exact mouth corners (eliminating pale skin notches & double corners)
-    /// and gently anchors the outer vermilion rim & parting crease to the video's exact expression,
-    /// while keeping the swapped person's lip color and body inside the lips.
+    /// [v24.2] Zero-Double-Lip Solid Video-Mouth + Source-Lip Tint Harmonization:
+    /// Uses 100% SOLID (alpha = 1.0) single-layer target lips, corners, teeth & gloss inside `outerLipPolygon`
+    /// (mathematically impossible to double-layer lip borders or corners!), gently harmonizes lip color toward
+    /// the swapped face's lip tone, and feathers strictly on smooth perioral skin 4-6px OUTSIDE the lip border!
     static func alignLipContourAndCorners(orig: [Float],
                                           gen: inout [Float],
                                           size: Int,
@@ -611,52 +611,37 @@ enum ImageOps {
                                           innerLipPolygon: [CGPoint]) {
         let plane = size * size
         guard orig.count == plane * 3, gen.count == plane * 3, outerLipPolygon.count >= 8 else { return }
+        _ = innerLipPolygon
 
-        // Find exact left & right mouth corners from outerLipPolygon
-        var leftCorner = outerLipPolygon[0]
-        var rightCorner = outerLipPolygon[0]
+        var minX = Float.greatestFiniteMagnitude, maxX = -Float.greatestFiniteMagnitude
         var minY = Float.greatestFiniteMagnitude, maxY = -Float.greatestFiniteMagnitude
         for p in outerLipPolygon {
-            if p.x < leftCorner.x { leftCorner = p }
-            if p.x > rightCorner.x { rightCorner = p }
-            let py = Float(p.y)
-            if py < minY { minY = py }
-            if py > maxY { maxY = py }
+            let px = Float(p.x), py = Float(p.y)
+            if px < minX { minX = px }; if px > maxX { maxX = px }
+            if py < minY { minY = py }; if py > maxY { maxY = py }
         }
-        let mouthW = max(12.0, Float(rightCorner.x - leftCorner.x))
+        let mouthW = max(12.0, maxX - minX)
         let mouthH = max(6.0, maxY - minY)
 
-        // Sample perioral skin tone around mouth to adapt orig corner crease seamlessly to gen's skin tone
-        let pad = max(8.0, mouthW * 0.16)
-        let sx0 = max(2, Int(Float(leftCorner.x) - pad))
-        let sx1 = min(size - 3, Int(Float(rightCorner.x) + pad))
-        let sy0 = max(2, Int(minY - pad * 0.6))
-        let sy1 = min(size - 3, Int(maxY + pad * 0.7))
-        var oR: Float = 0, oG: Float = 0, oB: Float = 0
-        var gR: Float = 0, gG: Float = 0, gB: Float = 0
-        var cnt: Float = 0
-        for y in stride(from: sy0, to: sy1, by: 2) {
-            let row = y * size
-            for x in stride(from: sx0, to: sx1, by: 2) {
-                let fx = Float(x), fy = Float(y)
-                if fx >= Float(leftCorner.x) - 3 && fx <= Float(rightCorner.x) + 3 && fy >= minY - 3 && fy <= maxY + 3 { continue }
-                let i = row + x
-                oR += orig[i]; oG += orig[plane + i]; oB += orig[2 * plane + i]
-                gR += gen[i];  gG += gen[plane + i];  gB += gen[2 * plane + i]
-                cnt += 1
+        func pointInPoly(_ px: Float, _ py: Float, _ poly: [CGPoint]) -> Bool {
+            var inside = false
+            var j = poly.count - 1
+            for i in 0..<poly.count {
+                let xi = Float(poly[i].x), yi = Float(poly[i].y)
+                let xj = Float(poly[j].x), yj = Float(poly[j].y)
+                if ((yi > py) != (yj > py)) && (px < (xj - xi) * (py - yi) / ((yj - yi) + 1e-6) + xi) {
+                    inside.toggle()
+                }
+                j = i
             }
+            return inside
         }
-        let shiftR: Float = cnt > 4 ? min(max((gR - oR) / cnt, -0.07), 0.07) : 0.0
-        let shiftG: Float = cnt > 4 ? min(max((gG - oG) / cnt, -0.07), 0.07) : 0.0
-        let shiftB: Float = cnt > 4 ? min(max((gB - oB) / cnt, -0.07), 0.07) : 0.0
 
-        // Distance from point (px, py) to closed polygon segments
         func minDistToPoly(_ px: Float, _ py: Float, _ poly: [CGPoint]) -> Float {
             var best2: Float = Float.greatestFiniteMagnitude
             let n = poly.count
             for k in 0..<n {
-                let a = poly[k]
-                let b = poly[(k + 1) % n]
+                let a = poly[k], b = poly[(k + 1) % n]
                 let ax = Float(a.x), ay = Float(a.y)
                 let bx = Float(b.x), by = Float(b.y)
                 let vx = bx - ax, vy = by - ay
@@ -669,65 +654,100 @@ enum ImageOps {
             return sqrt(best2)
         }
 
-        let cornerRad = max(5.0, mouthW * 0.135)
-        let borderRad = max(2.2, Float(size) * 0.0068)
-        let bx0 = max(1, Int(Float(leftCorner.x) - cornerRad - 2))
-        let bx1 = min(size - 2, Int(Float(rightCorner.x) + cornerRad + 2))
-        let by0 = max(1, Int(minY - borderRad - 3))
-        let by1 = min(size - 2, Int(maxY + borderRad + 3))
+        // 1. Sample perioral skin ring (outside lips) AND inner lip body separately for seamless skin & lip-tint matching
+        let featherRad = max(4.0, min(7.5, Float(size) * 0.0135))
+        let expandCorner = max(3.5, mouthW * 0.065)
+        let bx0 = max(2, Int(minX - expandCorner - featherRad - 2))
+        let bx1 = min(size - 3, Int(maxX + expandCorner + featherRad + 2))
+        let by0 = max(2, Int(minY - featherRad - 3))
+        let by1 = min(size - 3, Int(maxY + featherRad + 3))
 
-        let lcx = Float(leftCorner.x), lcy = Float(leftCorner.y)
-        let rcx = Float(rightCorner.x), rcy = Float(rightCorner.y)
-        let oRingL = cnt > 4 ? (0.299 * oR + 0.587 * oG + 0.114 * oB) / cnt : 0.5
+        var oSkinR: Float = 0, oSkinG: Float = 0, oSkinB: Float = 0
+        var gSkinR: Float = 0, gSkinG: Float = 0, gSkinB: Float = 0
+        var skinCnt: Float = 0
 
+        var oLipR: Float = 0, oLipG: Float = 0, oLipB: Float = 0
+        var gLipR: Float = 0, gLipG: Float = 0, gLipB: Float = 0
+        var lipCnt: Float = 0
+
+        for y in stride(from: by0, through: by1, by: 2) {
+            let py = Float(y) + 0.5
+            let row = y * size
+            for x in stride(from: bx0, through: bx1, by: 2) {
+                let px = Float(x) + 0.5
+                let i = row + x
+                let inside = pointInPoly(px, py, outerLipPolygon)
+                if inside {
+                    let or = orig[i], og = orig[plane + i], ob = orig[2 * plane + i]
+                    let oL = 0.299 * or + 0.587 * og + 0.114 * ob
+                    // Sample genuine pink/red lip tissue (exclude white teeth & dark mouth cavity)
+                    if oL > 0.22 && oL < 0.82 && or > ob * 1.05 {
+                        oLipR += or; oLipG += og; oLipB += ob
+                        gLipR += gen[i]; gLipG += gen[plane + i]; gLipB += gen[2 * plane + i]
+                        lipCnt += 1
+                    }
+                } else {
+                    let d = minDistToPoly(px, py, outerLipPolygon)
+                    if d >= featherRad * 0.65 && d <= featherRad * 1.65 {
+                        oSkinR += orig[i]; oSkinG += orig[plane + i]; oSkinB += orig[2 * plane + i]
+                        gSkinR += gen[i];  gSkinG += gen[plane + i];  gSkinB += gen[2 * plane + i]
+                        skinCnt += 1
+                    }
+                }
+            }
+        }
+
+        let skinShiftR: Float = skinCnt > 6 ? min(max((gSkinR - oSkinR) / skinCnt, -0.09), 0.09) : 0.0
+        let skinShiftG: Float = skinCnt > 6 ? min(max((gSkinG - oSkinG) / skinCnt, -0.09), 0.09) : 0.0
+        let skinShiftB: Float = skinCnt > 6 ? min(max((gSkinB - oSkinB) / skinCnt, -0.09), 0.09) : 0.0
+
+        // Gentle 35% lip tint harmonization so video lips carry the swapped face's natural lip warmth/tone
+        let lipShiftR: Float = lipCnt > 6 ? min(max(((gLipR - oLipR) / lipCnt) * 0.35, -0.045), 0.045) : 0.0
+        let lipShiftG: Float = lipCnt > 6 ? min(max(((gLipG - oLipG) / lipCnt) * 0.35, -0.045), 0.045) : 0.0
+        let lipShiftB: Float = lipCnt > 6 ? min(max(((gLipB - oLipB) / lipCnt) * 0.35, -0.045), 0.045) : 0.0
+
+        let oSkinL: Float = skinCnt > 6 ? (0.299 * oSkinR + 0.587 * oSkinG + 0.114 * oSkinB) / skinCnt : 0.55
+
+        // 2. Composite 100% solid inside outerLipPolygon (+2px outside lip border so border is 100% single-layer!),
+        //    then feather smoothly strictly over smooth chin/philtrum skin (2px .. 2px + featherRad).
+        let solidMargin = max(1.8, Float(size) * 0.0040)
         for y in by0...by1 {
             let py = Float(y) + 0.5
             let row = y * size
             for x in bx0...bx1 {
                 let px = Float(x) + 0.5
+                let inside = pointInPoly(px, py, outerLipPolygon)
+                let distOut: Float = inside ? 0.0 : minDistToPoly(px, py, outerLipPolygon)
+                if distOut >= solidMargin + featherRad { continue }
+
+                let w: Float
+                if distOut <= solidMargin {
+                    w = 1.0 // 100% SOLID single-layer video lip, border, corners, teeth & gloss!
+                } else {
+                    let t = 1.0 - (distOut - solidMargin) / featherRad
+                    w = t * t * t * (t * (t * 6.0 - 15.0) + 10.0) // C2 quintic invisible skin feather!
+                }
+
                 let idx = row + x
-
-                // 1) Left & Right Lip-Corner Crease Lock (eliminates pale notch & double corner!)
-                let dLC = hypot((px - lcx) / cornerRad, (py - lcy) / (cornerRad * 0.72))
-                let dRC = hypot((px - rcx) / cornerRad, (py - rcy) / (cornerRad * 0.72))
-                let dc = min(dLC, dRC)
-                var wCorner: Float = 0.0
-                if dc < 1.0 {
-                    let ct = 1.0 - dc
-                    wCorner = (ct * ct * (3.0 - 2.0 * ct)) * 0.88
-                }
-
-                // 2) Exact Outer Lip Border Contour Sync (~3px feathered band along outerLips)
-                let dOut = minDistToPoly(px, py, outerLipPolygon)
-                var wBorder: Float = 0.0
-                if dOut < borderRad {
-                    let bt = 1.0 - (dOut / borderRad)
-                    wBorder = (bt * bt * (3.0 - 2.0 * bt)) * 0.58
-                }
-
-                // 3) Inner Lip Parting-Line Sync (strictly 2px along innerLips when mouth is closed/gently parted)
-                var wInner: Float = 0.0
-                if innerLipPolygon.count >= 6 {
-                    let dIn = minDistToPoly(px, py, innerLipPolygon)
-                    let inRad = max(1.8, Float(size) * 0.0045)
-                    if dIn < inRad {
-                        let it = 1.0 - (dIn / inRad)
-                        wInner = (it * it * (3.0 - 2.0 * it)) * 0.62
-                    }
-                }
-
-                let w = max(wCorner, max(wBorder, wInner))
-                if w <= 0.01 { continue }
-
                 let or = orig[idx], og = orig[plane + idx], ob = orig[2 * plane + idx]
                 let oLum = 0.299 * or + 0.587 * og + 0.114 * ob
-                // Preserve dark corner crease contrast while adapting bright surrounding skin smoothly
-                let skinW = min(max((oLum - oRingL * 0.45) / max(oRingL * 0.35, 0.08), 0.0), 1.0)
-                let tr = min(max(or + shiftR * skinW, 0.0), 1.0)
-                let tg = min(max(og + shiftG * skinW, 0.0), 1.0)
-                let tb = min(max(ob + shiftB * skinW, 0.0), 1.0)
-                let invW = 1.0 - w
 
+                let tr: Float, tg: Float, tb: Float
+                if inside {
+                    // Preserve crisp dark creases & bright gloss/teeth while applying gentle lip tint harmonization
+                    let lipToneW = min(max((oLum - 0.18) / 0.25, 0.0), 1.0) * min(max((0.86 - oLum) / 0.14, 0.0), 1.0)
+                    tr = min(max(or + lipShiftR * lipToneW, 0.0), 1.0)
+                    tg = min(max(og + lipShiftG * lipToneW, 0.0), 1.0)
+                    tb = min(max(ob + lipShiftB * lipToneW, 0.0), 1.0)
+                } else {
+                    // Smooth perioral skin outside lip border -> adapt directly to gen's skin tone!
+                    let skinW = min(max((oLum - oSkinL * 0.42) / max(oSkinL * 0.35, 0.08), 0.0), 1.0)
+                    tr = min(max(or + skinShiftR * skinW, 0.0), 1.0)
+                    tg = min(max(og + skinShiftG * skinW, 0.0), 1.0)
+                    tb = min(max(ob + skinShiftB * skinW, 0.0), 1.0)
+                }
+
+                let invW = 1.0 - w
                 gen[idx]             = gen[idx]             * invW + tr * w
                 gen[plane + idx]     = gen[plane + idx]     * invW + tg * w
                 gen[2 * plane + idx] = gen[2 * plane + idx] * invW + tb * w
