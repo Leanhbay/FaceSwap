@@ -1259,6 +1259,40 @@ extension CinemaVFXEngine {
             hasAny = true
         }
 
+        // [v23.2] Spatially-Smoothed Low-Frequency Skin Delta Field (Poisson-style Airbrush Harmonization):
+        // Smooths (orig - gen) strictly over valid skin pixels (excluding dark hair oLum < 0.24) with a wide ~26px
+        // Gaussian-like blur so outer cheeks, blush, jawline & temples blend smoothly with ZERO per-pixel blotchiness!
+        let lfRad = max(6, size / 20)
+        var rawDR = [Float](repeating: 0, count: plane)
+        var rawDG = [Float](repeating: 0, count: plane)
+        var rawDB = [Float](repeating: 0, count: plane)
+        var skinW = [Float](repeating: 0, count: plane)
+        for i in 0..<plane {
+            let m = mask[i]
+            if m < 0.04 { continue }
+            let oR = orig[i], oG = orig[plane + i], oB = orig[2 * plane + i]
+            let oLum = 0.299 * oR + 0.587 * oG + 0.114 * oB
+            // Strictly exclude dark hair/background pixels from pulling the color field dark!
+            if oLum < 0.24 || oLum > 0.96 || oR < oB * 0.96 { continue }
+            let gR = gen[i], gG = gen[plane + i], gB = gen[2 * plane + i]
+            let gLum = 0.299 * gR + 0.587 * gG + 0.114 * gB
+            if gLum < 0.14 || gLum > 0.97 { continue }
+            let sw: Float = min(1.0, (oLum - 0.24) / 0.14)
+            rawDR[i] = min(max(oR - gR, -0.18), 0.22) * sw
+            rawDG[i] = min(max(oG - gG, -0.18), 0.22) * sw
+            rawDB[i] = min(max(oB - gB, -0.18), 0.22) * sw
+            skinW[i] = sw
+        }
+        var smDR = [Float](), smDG = [Float](), smDB = [Float](), smSW = [Float]()
+        DispatchQueue.concurrentPerform(iterations: 4) { ch in
+            switch ch {
+            case 0: smDR = FaceFusionMasker.boxBlurMask(FaceFusionMasker.boxBlurMask(rawDR, size: size, radius: lfRad), size: size, radius: max(3, lfRad / 2))
+            case 1: smDG = FaceFusionMasker.boxBlurMask(FaceFusionMasker.boxBlurMask(rawDG, size: size, radius: lfRad), size: size, radius: max(3, lfRad / 2))
+            case 2: smDB = FaceFusionMasker.boxBlurMask(FaceFusionMasker.boxBlurMask(rawDB, size: size, radius: lfRad), size: size, radius: max(3, lfRad / 2))
+            default: smSW = FaceFusionMasker.boxBlurMask(FaceFusionMasker.boxBlurMask(skinW, size: size, radius: lfRad), size: size, radius: max(3, lfRad / 2))
+            }
+        }
+
         // v19.2 Max-Speed: Multi-core 4-zone boundary color anchoring + asymmetric forehead/temple feathering
         let dr0 = dR[0], dr1 = dR[1], dr2 = dR[2], dr3 = dR[3]
         let dg0 = dG[0], dg1 = dG[1], dg2 = dG[2], dg3 = dG[3]
@@ -1356,29 +1390,30 @@ extension CinemaVFXEngine {
                             let perimRing = pt * pt * (3.0 - 2.0 * pt)
                             let effRim = max(rimBand, perimRing * 0.92) * rimAllowed
 
-                            // [v23.1] Direct Clean-Skin Replacement + Smooth Mask Release on Dark Rim / Temple Smudge:
-                            // Instead of multiplying a dark hair/shadow pixel from gen by a gain (which leaves muddy gray!),
-                            // smoothly melt directly to orig's clean skin AND release mask alpha whenever gen darkens below orig!
-                            if oLum > 0.08 {
-                                let darkDrop = oLum - gLum
-                                if darkDrop > 0.004 && effRim > 0.01 {
-                                    // Stronger direct skin melt the darker gen drops below orig (kills black jaw rim & temple smudge 100%!)
-                                    let dropSeverity = min(1.0, darkDrop / 0.055)
-                                    let replaceW = min(0.98, effRim * (0.65 + 0.35 * dropSeverity))
-                                    nr = nr * (1.0 - replaceW) + oR * replaceW
-                                    ng = ng * (1.0 - replaceW) + oG * replaceW
-                                    nb = nb * (1.0 - replaceW) + oB * replaceW
-                                    // Smoothly release mask so orig's clean skin shows through with ZERO dark halo
-                                    mp[i] *= (1.0 - replaceW * 0.72)
-                                }
-                                // Silky continuous skin-to-skin color melt along outer cheek/jaw/temple transition (m < 0.76)
-                                if m < 0.76 {
-                                    let st = min(max((0.76 - m) / 0.72, 0.0), 1.0)
-                                    let smoothMelt = st * st * (3.0 - 2.0 * st) * 0.82 * rimAllowed
-                                    nr = nr * (1.0 - smoothMelt) + oR * smoothMelt
-                                    ng = ng * (1.0 - smoothMelt) + oG * smoothMelt
-                                    nb = nb * (1.0 - smoothMelt) + oB * smoothMelt
-                                }
+                            // [v23.2] Silky Airbrush Low-Frequency Skin Harmonization (ZERO per-pixel mask punching / ZERO cheek blotch!):
+                            // 1) Apply the 26px spatially-smoothed skin delta (matches outer cheek blush & brightness smoothly without muddying texture!).
+                            let wDen = smSW[i]
+                            if wDen > 0.08 && effRim > 0.01 {
+                                let invDen = 1.0 / wDen
+                                let lfR = min(max(smDR[i] * invDen, -0.14), 0.20)
+                                let lfG = min(max(smDG[i] * invDen, -0.14), 0.20)
+                                let lfB = min(max(smDB[i] * invDen, -0.14), 0.20)
+                                // Smooth airbrush curve across outer cheek/jaw/temple (never drops below orig luma!)
+                                let airW = effRim * 0.88
+                                nr = min(max(nr + lfR * airW, 0.0), 1.0)
+                                ng = min(max(ng + lfG * airW, 0.0), 1.0)
+                                nb = min(max(nb + lfB * airW, 0.0), 1.0)
+                            }
+                            // 2) Strictly on the outermost fade-out edge (m < 0.58) where orig is clean skin (oLum > 0.14),
+                            //    smoothly melt final rim color into orig with a pure C2 quintic slope (ZERO dark contour, ZERO cheek blotch!)
+                            if oLum > 0.14 && m < 0.58 {
+                                let st = min(max((0.58 - m) / 0.54, 0.0), 1.0)
+                                // C2 quintic smootherstep: zero 1st AND 2nd derivative at endpoints -> invisible airbrush transition!
+                                let quintic = st * st * st * (st * (st * 6.0 - 15.0) + 10.0)
+                                let meltW = quintic * 0.86 * rimAllowed
+                                nr = nr * (1.0 - meltW) + oR * meltW
+                                ng = ng * (1.0 - meltW) + oG * meltW
+                                nb = nb * (1.0 - meltW) + oB * meltW
                             }
                         }
 

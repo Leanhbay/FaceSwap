@@ -1500,18 +1500,23 @@ final class VideoPipeline {
                                         // - Interior face (rad <= 0.68): razor-sharp Guided Edge Refine (eps=0.006) + 1px AA for bangs, hair strands, hands & glasses.
                                         // - Outer jaw/cheek/chin/temple silhouette (rad >= 0.84): silky-wide 2-pass feather (7px+4px at 512px) on BOTH outerMask & occMask
                                         //   so BiSeNet/XSeg NEVER create a hard 1px black cut along the jawline or cheek!
-                                        let fRad = outSize >= 512 ? 9 : 5
-                                        let fRad2 = outSize >= 512 ? 5 : 3
-                                        let outerBlur1 = FaceFusionMasker.boxBlurMask(activeOuterMask, size: outSize, radius: fRad)
-                                        let outerSilky = FaceFusionMasker.boxBlurMask(outerBlur1, size: outSize, radius: fRad2)
+                                        // [v23.2] True 3-Pass Gaussian Airbrush Slope (10px -> 6px -> 4px at 512px) on outer cheek/jaw/temple:
+                                        // Eliminates any visible transition step or cheek blotch while keeping interior hair/hands/glasses razor-sharp!
+                                        let fRad1 = outSize >= 512 ? 10 : 5
+                                        let fRad2 = outSize >= 512 ? 6  : 3
+                                        let fRad3 = outSize >= 512 ? 4  : 2
+                                        let outerB1 = FaceFusionMasker.boxBlurMask(activeOuterMask, size: outSize, radius: fRad1)
+                                        let outerB2 = FaceFusionMasker.boxBlurMask(outerB1, size: outSize, radius: fRad2)
+                                        let outerSilky = FaceFusionMasker.boxBlurMask(outerB2, size: outSize, radius: fRad3)
 
                                         var occSharp = activeOccMask
                                         if speedMode != .turbo {
                                             FaceFusionMasker.applyGuidedEdgeRefine(mask: &occSharp, orig: activeOrig, size: outSize, radius: outSize >= 512 ? 4 : 2, eps: 0.006)
                                         }
                                         let occAA = FaceFusionMasker.boxBlurMask(occSharp, size: outSize, radius: 1)
-                                        let occSoft1 = FaceFusionMasker.boxBlurMask(occSharp, size: outSize, radius: fRad)
-                                        let occSoft = FaceFusionMasker.boxBlurMask(occSoft1, size: outSize, radius: fRad2)
+                                        let occS1 = FaceFusionMasker.boxBlurMask(occSharp, size: outSize, radius: fRad1)
+                                        let occS2 = FaceFusionMasker.boxBlurMask(occS1, size: outSize, radius: fRad2)
+                                        let occSoft = FaceFusionMasker.boxBlurMask(occS2, size: outSize, radius: fRad3)
 
                                         let invDualS = 1.0 / Float(outSize)
                                         for y in 0..<outSize {
@@ -1522,9 +1527,9 @@ final class VideoPipeline {
                                                 let i = row + x
                                                 let dx = (Float(x) * invDualS - 0.50) / 0.38
                                                 let rad = sqrt(dx * dx + dy2)
-                                                // 0.0 inside face (sharp hair/hand/glasses) -> 1.0 on outer cheek/jaw/temple (silky feather!)
-                                                let rt = min(max((rad - 0.66) / 0.20, 0.0), 1.0)
-                                                let outerW = rt * rt * (3.0 - 2.0 * rt)
+                                                // C2 quintic radial transition: 0.0 inside face (sharp hair/hand/glasses) -> 1.0 on outer cheek/jaw/temple!
+                                                let rt = min(max((rad - 0.62) / 0.26, 0.0), 1.0)
+                                                let outerW = rt * rt * rt * (rt * (rt * 6.0 - 15.0) + 10.0)
                                                 let sharpVal = (occSharp[i] < 0.45) ? min(occSharp[i], occAA[i]) : occAA[i]
                                                 let softVal = min(occSoft[i], occAA[i] * 0.35 + occSoft[i] * 0.65)
                                                 let occVal = sharpVal * (1.0 - outerW) + softVal * outerW
