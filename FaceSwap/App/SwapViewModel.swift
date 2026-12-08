@@ -253,6 +253,8 @@ final class SwapViewModel: ObservableObject {
 
     private var pipeline: VideoPipeline?
     private var workTask: Task<Void, Never>?
+    private var activeRunID = UUID()
+    private var swapStartedAt: Date = .distantPast
 
     var modelsReady: Bool { FaceModels.isReady }
     var hasEnhancer: Bool { FaceModels.enhancer != nil }
@@ -313,6 +315,8 @@ final class SwapViewModel: ObservableObject {
         phase = .scanning
         hint = "Đang đọc thông số và quét mặt trong video…"
 
+        let scanRunID = UUID()
+        activeRunID = scanRunID
         workTask?.cancel()
         workTask = Task { [weak self] in
             guard let self = self else { return }
@@ -372,7 +376,10 @@ final class SwapViewModel: ObservableObject {
                     }
                 }
             } catch {
+                if error is CancellationError { return }
                 await MainActor.run {
+                    guard self.activeRunID == scanRunID else { return }
+                    self.isScanningVideo = false
                     self.phase = .failed(error.localizedDescription)
                     self.hint = error.localizedDescription
                 }
@@ -819,6 +826,8 @@ final class SwapViewModel: ObservableObject {
         progress = 0.25
         progressDetail = "Đang ghép ảnh bằng FaceFusion Core ML…"
         let opts = options
+        let photoRunID = UUID()
+        activeRunID = photoRunID
         workTask?.cancel()
         workTask = Task { [weak self] in
             guard let self = self else { return }
@@ -831,7 +840,9 @@ final class SwapViewModel: ObservableObject {
                     self.hint = "Hoán đổi ảnh hoàn tất ✔"
                 }
             } catch {
+                if error is CancellationError { return }
                 await MainActor.run {
+                    guard self.activeRunID == photoRunID else { return }
                     self.phase = .failed(error.localizedDescription)
                     self.hint = error.localizedDescription
                 }
@@ -884,21 +895,23 @@ final class SwapViewModel: ObservableObject {
         let outURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("FaceSwapPro-\(Int(Date().timeIntervalSince1970)).mp4")
 
-        // [v22.5] Snapshot all @MainActor state up front & run VideoPipeline on a true detached background thread
-        // so MainActor / SwiftUI NEVER freezes on "Đang xử lý AI"!
+        // [v22.7] Snapshot all @MainActor state, assign unique runID & start background work safely on MainActor
         UIApplication.shared.isIdleTimerDisabled = true
         let useBg = self.backgroundEnabled
+        BackgroundRenderManager.shared.beginBackgroundWork(keepAliveAudio: useBg)
         let customMap = self.customSources
         let opts = self.options
         let capturedVideoName = self.videoName
         let capturedDefaultPoses = defaultPoseRefs
         let capturedChosen = chosen
 
+        let runID = UUID()
+        activeRunID = runID
+        swapStartedAt = Date()
         workTask?.cancel()
         workTask = Task.detached(priority: .userInitiated) { [weak self] in
             guard let self = self else { return }
             do {
-                BackgroundRenderManager.shared.beginBackgroundWork(keepAliveAudio: useBg)
                 let pipe = VideoPipeline()
                 await MainActor.run { self.pipeline = pipe }
                 let targets: [FaceTarget] = capturedChosen.compactMap { cand in
@@ -960,8 +973,20 @@ final class SwapViewModel: ObservableObject {
                     self.hint = "Hoàn tất & đã lưu vào Kho ✔"
                 }
             } catch {
-                BackgroundRenderManager.shared.endBackgroundWork(notifySuccess: false)
+                if error is CancellationError {
+                    await MainActor.run {
+                        guard self.activeRunID == runID else { return }
+                        UIApplication.shared.isIdleTimerDisabled = false
+                        BackgroundRenderManager.shared.endBackgroundWork(notifySuccess: false)
+                        self.phase = .idle
+                        self.progress = 0
+                        self.hint = "Đã huỷ xử lý an toàn"
+                    }
+                    return
+                }
                 await MainActor.run {
+                    guard self.activeRunID == runID else { return }
+                    BackgroundRenderManager.shared.endBackgroundWork(notifySuccess: false)
                     UIApplication.shared.isIdleTimerDisabled = false
                     self.phase = .failed(error.localizedDescription)
                     self.hint = error.localizedDescription
@@ -971,6 +996,8 @@ final class SwapViewModel: ObservableObject {
     }
 
     func cancel() {
+        if Date().timeIntervalSince(swapStartedAt) < 0.6 { return }
+        activeRunID = UUID()
         UIApplication.shared.isIdleTimerDisabled = false
         BackgroundRenderManager.shared.endBackgroundWork(notifySuccess: false)
         pipeline?.isCancelled = true
