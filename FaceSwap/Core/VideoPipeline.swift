@@ -1229,29 +1229,35 @@ final class VideoPipeline {
                                     if let (swapped256, aiMask256) = swapRes256 {
                                         var face = swapped256
                                         var outSize = 256
-                                        var mask = ellipse256
+                                        // [v22.9] 2-Tier Dual-Mask Separation:
+                                        // Tier 1 (outerMask256): silky-smooth cheek/jaw/chin/forehead envelope.
+                                        // Tier 2 (occMask256): razor-sharp hair strands, bangs, hands, glasses & accessories.
+                                        var outerMask256 = ellipse256
+                                        var occMask256 = [Float](repeating: 1.0, count: 256 * 256)
                                         if let am = aiMask256 {
-                                            for i in 0..<mask.count { mask[i] = min(mask[i], am[i]) }
+                                            for i in 0..<occMask256.count { occMask256[i] = min(occMask256[i], am[i]) }
                                         }
                                         if let xm = parXSeg {
-                                            for i in 0..<mask.count { mask[i] = min(mask[i], xm[i]) }
+                                            for i in 0..<occMask256.count { occMask256[i] = min(occMask256[i], xm[i]) }
                                         }
                                         if let sm = parSelfie {
-                                            for i in 0..<mask.count { mask[i] = min(mask[i], sm[i]) }
+                                            for i in 0..<occMask256.count { occMask256[i] = min(occMask256[i], sm[i]) }
                                         }
                                         if options.contourMask, let cm = FaceFusionMasker.createLandmarkContourMask(contourPoints: m.face.contourPoints, toFace: to256, size: 256, blur: options.maskBlur) {
                                             let cmMean = cm.reduce(Float(0), +) / Float(max(1, cm.count))
                                             if cmMean > 0.22 {
-                                                for i in 0..<mask.count { mask[i] = min(mask[i], cm[i]) }
+                                                for i in 0..<outerMask256.count { outerMask256[i] = min(outerMask256[i], cm[i]) }
                                             }
                                         }
                                         let cachedMouth256: [Float]? = parBiMouth
                                         if let rm = parBiRegion {
                                             let rmMean = rm.reduce(Float(0), +) / Float(max(1, rm.count))
                                             if rmMean > 0.20 {
-                                                for i in 0..<mask.count { mask[i] = min(mask[i], rm[i]) }
+                                                for i in 0..<occMask256.count { occMask256[i] = min(occMask256[i], rm[i]) }
                                             }
                                         }
+                                        var mask = [Float](repeating: 0.0, count: 256 * 256)
+                                        for i in 0..<mask.count { mask[i] = min(outerMask256[i], occMask256[i]) }
                                         Self.updateCleanOrigCache(cache: &cleanOrigCache, targetIndex: m.targetIndex, orig: orig256, mask: mask, size: 256)
                                         // v17.5: Keep parLM68 for eye landmarks ONLY — never slice cheek/jaw with rigid 478-mesh polygon (eliminates 00:03.39 diagonal cheek cut!)
                                         let lm68 = parLM68
@@ -1276,6 +1282,8 @@ final class VideoPipeline {
                                         let effectiveGpenWeight: Float = allow512Enhancer ? (options.enhancerBlend * visScale) : 0.0
                                         var activeOrig = orig256
                                         var activeMask = mask
+                                        var activeOuterMask = outerMask256
+                                        var activeOccMask = occMask256
                                         var activeToFace = to256
                                         // [v22.4] Bypass LivePortrait on tight ArcFace 256 crops during normal video swap:
                                         // LivePortrait is trained on 2.3x wide head crops; running it on tight 1.0x ArcFace crops
@@ -1298,6 +1306,8 @@ final class VideoPipeline {
                                             if outSize == 512 {
                                                 ImageOps.upscaleBicubic(src: orig256, fromSize: 256, toSize: 512, out: &activeOrig)
                                                 activeMask = FaceFusionMasker.resizeMask(mask, fromSize: 256, toSize: 512)
+                                                activeOuterMask = FaceFusionMasker.resizeMask(outerMask256, fromSize: 256, toSize: 512)
+                                                activeOccMask = FaceFusionMasker.resizeMask(occMask256, fromSize: 256, toSize: 512)
                                                 activeToFace = FaceAlign.weightedSimilarity(from: m.smoothPoints, to: FaceAlign.template(size: 512), mouthOpenRatio: mouthOpenRatio5) ?? to256
                                             }
                                         } else if let enh = enhancer, effectiveGpenWeight > 0.05,
@@ -1308,6 +1318,8 @@ final class VideoPipeline {
                                             if outSize == 512 {
                                                 ImageOps.upscaleBicubic(src: orig256, fromSize: 256, toSize: 512, out: &activeOrig)
                                                 activeMask = FaceFusionMasker.resizeMask(mask, fromSize: 256, toSize: 512)
+                                                activeOuterMask = FaceFusionMasker.resizeMask(outerMask256, fromSize: 256, toSize: 512)
+                                                activeOccMask = FaceFusionMasker.resizeMask(occMask256, fromSize: 256, toSize: 512)
                                                 activeToFace = FaceAlign.weightedSimilarity(from: m.smoothPoints, to: FaceAlign.template(size: 512), mouthOpenRatio: mouthOpenRatio5) ?? to256
                                             }
                                         }
@@ -1377,6 +1389,7 @@ final class VideoPipeline {
                                         let srcGeo256 = srcInfo.fusedGeo3D
                                         var effYaw256 = m.face.yawDeg
                                         var effPitch256 = m.face.pitchDeg
+                                        CinemaVFXEngine.cleanOuterMaskBorder(&activeOuterMask, size: outSize)
                                         CinemaVFXEngine.cleanOuterMaskBorder(&activeMask, size: outSize)
                                         if let lm = lm68 {
                                             if let pose3D = CinemaVFXEngine.estimate3DPoseDegrees(meshPoints: lm.points, zDepths: lm.zDepths, size: outSize, meshScale: meshScale) {
@@ -1416,19 +1429,22 @@ final class VideoPipeline {
                                                 : m.face.innerMouthPoints.map { activeToFace.apply($0) }
                                             ImageOps.restoreNaturalMouthInterior(orig: activeOrig, gen: &face, innerMouthMask: mouthMask, size: outSize, innerLipPolygon: lipPoly)
                                         }
-                                        // [11] VisoMaster Differencing Mask for thin accessories/hair strands
+                                        // [v22.9] Route occluder/accessory masks to Tier-2 (activeOccMask) & jaw/cheek envelope to Tier-1 (activeOuterMask):
                                         if options.differencingMask {
-                                            CinemaVFXEngine.applyDifferencingMask(orig: activeOrig, gen: face, mask: &activeMask, size: outSize, threshold: 0.42)
+                                            CinemaVFXEngine.applyDifferencingMask(orig: activeOrig, gen: face, mask: &activeOccMask, size: outSize, threshold: 0.42)
                                         }
-                                        // v9.4: 3D Pose-Aware Jaw & Cheek Silhouette Adaptation (zero 2D stretching!)
-                                        CinemaVFXEngine.applyPoseAwareJawContour(mask: &activeMask, size: outSize, yawDeg: effYaw256, pitchDeg: effPitch256)
-                                        // v9.5: Mutual Inter-Face Exclusion (protects foreground person's hair/ear/cheek!)
+                                        // v9.4: 3D Pose-Aware Jaw & Cheek Silhouette Adaptation (Tier 1 outer envelope)
+                                        CinemaVFXEngine.applyPoseAwareJawContour(mask: &activeOuterMask, size: outSize, yawDeg: effYaw256, pitchDeg: effPitch256)
+                                        // v9.5: Mutual Inter-Face Exclusion (Tier 2 foreground person's hair/ear/cheek)
                                         if !frontHeads.isEmpty {
-                                            CinemaVFXEngine.applyMutualFaceExclusion(mask: &activeMask, toFace: activeToFace, frontHeadBoxes: frontHeads, size: outSize)
+                                            CinemaVFXEngine.applyMutualFaceExclusion(mask: &activeOccMask, toFace: activeToFace, frontHeadBoxes: frontHeads, size: outSize)
                                         }
-                                        // v9.2/v9.3: Thin-Frame Eyewear Edge Lock (protects thin metal rims & nose bridge from fading)
+                                        // v9.2/v9.3: Thin-Frame Eyewear Edge Lock (Tier 2 thin metal rims & nose bridge)
                                         if options.glassesReflection || options.differencingMask {
-                                            CinemaVFXEngine.applyThinEyewearEdgeLock(orig: activeOrig, gen: face, mask: &activeMask, size: outSize)
+                                            CinemaVFXEngine.applyThinEyewearEdgeLock(orig: activeOrig, gen: face, mask: &activeOccMask, size: outSize)
+                                        }
+                                        for i in 0..<activeMask.count {
+                                            activeMask[i] = min(activeOuterMask[i], activeOccMask[i])
                                         }
                                         // v9.3: Temporal Mask EMA + Anti-Collapse Guard (prevents sudden mask dropout flashing!)
                                         if options.temporalSmooth, let prevM = prevMaskCache[m.targetIndex], prevM.count == activeMask.count {
@@ -1480,14 +1496,26 @@ final class VideoPipeline {
                                             }
                                         }
                                         prevMaskCache[m.targetIndex] = activeMask
-                                        // [v22.8] Silky-Smooth Guided Edge + Wide Gaussian-like Feather (no hard erosion/clamping step!):
-                                        // Produces invisible cheek/chin/temple transitions with zero blocky edges or dark rims!
-                                        if speedMode != .turbo {
-                                            FaceFusionMasker.applyGuidedEdgeRefine(mask: &activeMask, orig: activeOrig, size: outSize, radius: outSize >= 512 ? 5 : 3, eps: 0.018)
-                                        }
+                                        // [v22.9] 2-Tier Dual-Mask Feathering:
+                                        // Tier 1 (outerSilky): wide 2-pass silky feather (6px+3px at 512px) for invisible cheek/jaw/chin/temple blend.
+                                        // Tier 2 (occSharp): high-precision Guided Edge Refine (eps=0.006) + 1px inward-only AA for razor-sharp
+                                        // hair strands, bangs, hands, glasses frames & accessories — ZERO skin bleed onto dark hair!
                                         let fRad = outSize >= 512 ? 6 : 3
-                                        let blur1 = FaceFusionMasker.boxBlurMask(activeMask, size: outSize, radius: fRad)
-                                        activeMask = FaceFusionMasker.boxBlurMask(blur1, size: outSize, radius: max(2, fRad / 2))
+                                        let outerBlur1 = FaceFusionMasker.boxBlurMask(activeOuterMask, size: outSize, radius: fRad)
+                                        let outerSilky = FaceFusionMasker.boxBlurMask(outerBlur1, size: outSize, radius: max(2, fRad / 2))
+
+                                        var occSharp = activeOccMask
+                                        if speedMode != .turbo {
+                                            FaceFusionMasker.applyGuidedEdgeRefine(mask: &occSharp, orig: activeOrig, size: outSize, radius: outSize >= 512 ? 4 : 2, eps: 0.006)
+                                        }
+                                        let occAA = FaceFusionMasker.boxBlurMask(occSharp, size: outSize, radius: 1)
+                                        for i in 0..<activeMask.count {
+                                            // Inward-only clamp on hair/occluders (< 0.48) stops swapped skin from EVER bleeding onto dark hair/hands/glasses!
+                                            let occVal = (occSharp[i] < 0.48) ? min(occSharp[i], occAA[i]) : occAA[i]
+                                            // Respect temporal mask stabilization while enforcing razor-sharp occluder cut & silky outer edge
+                                            let dualMask = min(outerSilky[i], occVal)
+                                            activeMask[i] = (occVal < 0.35) ? min(activeMask[i], dualMask) : (dualMask * 0.82 + activeMask[i] * 0.18)
+                                        }
                                         // [02] Lens Defocus / Depth-of-Field Sharpness Match
                                         if options.defocusMatch && speedMode != .turbo && m.face.box.width >= 100.0 {
                                             CinemaVFXEngine.applyDefocusMatch(orig: activeOrig, gen: &face, mask: activeMask, size: outSize)

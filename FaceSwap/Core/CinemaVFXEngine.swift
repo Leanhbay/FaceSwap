@@ -1298,11 +1298,11 @@ extension CinemaVFXEngine {
                             mp[i] *= (tt * tt * (3.0 - 2.0 * tt))
                         }
 
-                        if !hasAny { continue }
+                        // [v22.9] Always run Anti-Dark-Rim Guard even when 4-zone color stats are sparse
+                        let effHasAny = hasAny
                         let edgeW = (m < 0.94) ? pow(1.0 - m, 0.72) * 0.82 : 0.0
                         let foreW = (yn < 0.22) ? (1.0 - yn / 0.22) * 0.42 : 0.0
-                        let blendW = min(0.88, max(edgeW, foreW))
-                        if blendW <= 0.01 { continue }
+                        let blendW: Float = effHasAny ? min(0.88, max(edgeW, foreW)) : 0.0
 
                         let wL = max(0.0, 1.0 - xn / 0.50)
                         let wR = max(0.0, (xn - 0.50) / 0.50)
@@ -1314,18 +1314,70 @@ extension CinemaVFXEngine {
                         var nr = min(max(gp[i]             + dr * blendW, 0.0), 1.0)
                         var ng = min(max(gp[plane + i]     + dg * blendW, 0.0), 1.0)
                         var nb = min(max(gp[2 * plane + i] + db * blendW, 0.0), 1.0)
-                        // [v22.8] Silky Continuous Outer-Rim Blend (NO hard luminance threshold -> zero broken temple/brow pixels!):
-                        // Strictly on the soft outer cheek/jaw/chin feather (m < 0.42, yn > 0.46), smoothly match rim tone to orig skin.
-                        if m < 0.42 && yn > 0.46 {
-                            let rimT = 1.0 - (m / 0.42)
-                            let smoothRim = rimT * rimT * (3.0 - 2.0 * rimT) * 0.45
-                            let oLum = 0.299 * orig[i] + 0.587 * orig[plane + i] + 0.114 * orig[2 * plane + i]
-                            if oLum > 0.30 {
-                                nr = nr * (1.0 - smoothRim) + orig[i] * smoothRim
-                                ng = ng * (1.0 - smoothRim) + orig[plane + i] * smoothRim
-                                nb = nb * (1.0 - smoothRim) + orig[2 * plane + i] * smoothRim
+
+                        // [v22.9] Zero-Dark-Rim Continuous Perimeter Guard (100% excludes eyebrows, eyes, nose & lips!):
+                        // Smoothly protects core facial features while eliminating ANY dark/black cheek/jaw/chin/temple contour.
+                        let inBrowBox = (xn >= 0.18 && xn <= 0.82 && yn >= 0.22 && yn <= 0.36)
+                        let inEyeBox  = (xn >= 0.20 && xn <= 0.80 && yn >= 0.34 && yn <= 0.49)
+                        let inMidBox  = (xn >= 0.30 && xn <= 0.70 && yn >= 0.47 && yn <= 0.84)
+                        var coreProt: Float = 0.0
+                        if inBrowBox {
+                            let fx = min(min((xn - 0.18) / 0.04, (0.82 - xn) / 0.04), 1.0)
+                            let fy = min(min((yn - 0.22) / 0.03, (0.36 - yn) / 0.03), 1.0)
+                            coreProt = max(coreProt, min(fx, fy))
+                        }
+                        if inEyeBox {
+                            let fx = min(min((xn - 0.20) / 0.04, (0.80 - xn) / 0.04), 1.0)
+                            let fy = min(min((yn - 0.34) / 0.03, (0.49 - yn) / 0.03), 1.0)
+                            coreProt = max(coreProt, min(fx, fy))
+                        }
+                        if inMidBox {
+                            let fx = min(min((xn - 0.30) / 0.04, (0.70 - xn) / 0.04), 1.0)
+                            let fy = min(min((yn - 0.47) / 0.04, (0.84 - yn) / 0.04), 1.0)
+                            coreProt = max(coreProt, min(fx, fy))
+                        }
+                        let rimAllowed = 1.0 - min(max(coreProt, 0.0), 1.0)
+
+                        if rimAllowed > 0.01 {
+                            let oR = orig[i], oG = orig[plane + i], oB = orig[2 * plane + i]
+                            let oLum = 0.299 * oR + 0.587 * oG + 0.114 * oB
+                            let gLum = 0.299 * nr + 0.587 * ng + 0.114 * nb
+
+                            // Continuous rim weight: strong across outer feather (m < 0.94) + outer cheek/jaw/temple ring
+                            let mt = min(max((0.94 - m) / 0.84, 0.0), 1.0)
+                            let rimBand = mt * mt * (3.0 - 2.0 * mt)
+                            let dxR = (xn - 0.50) / 0.36
+                            let dyR = (yn - 0.50) / 0.40
+                            let radR = sqrt(dxR * dxR + dyR * dyR)
+                            let pt = min(max((radR - 0.80) / 0.26, 0.0), 1.0)
+                            let perimRing = pt * pt * (3.0 - 2.0 * pt)
+                            let effRim = max(rimBand, perimRing * 0.88) * rimAllowed
+
+                            if oLum > 0.28 && oR >= oB * 0.95 {
+                                // Case A: gen is anomalously darker than orig skin -> smooth luminance lift erases black/dark rim!
+                                if gLum < oLum - 0.008 && effRim > 0.01 {
+                                    let liftStr = min(0.95, effRim * 0.95)
+                                    let targetLum = gLum + (oLum - gLum) * liftStr
+                                    let gain = min(1.55, targetLum / max(gLum, 0.06))
+                                    nr = min(1.0, nr * gain)
+                                    ng = min(1.0, ng * gain)
+                                    nb = min(1.0, nb * gain)
+                                }
+                                // Case B: silky skin-to-skin color melt along outer transition band (m < 0.62)
+                                if m < 0.62 {
+                                    let st = min(max((0.62 - m) / 0.56, 0.0), 1.0)
+                                    let smoothMelt = st * st * (3.0 - 2.0 * st) * 0.72 * rimAllowed
+                                    nr = nr * (1.0 - smoothMelt) + oR * smoothMelt
+                                    ng = ng * (1.0 - smoothMelt) + oG * smoothMelt
+                                    nb = nb * (1.0 - smoothMelt) + oB * smoothMelt
+                                }
+                            } else if oLum <= 0.26 && m < 0.48 {
+                                // Case C: orig is dark hair/background right at the outer edge -> tighten mask inward so bright skin never halos dark hair!
+                                let ht = min(max((m - 0.12) / 0.36, 0.0), 1.0)
+                                mp[i] *= (ht * ht * (3.0 - 2.0 * ht))
                             }
                         }
+
                         gp[i]             = nr
                         gp[plane + i]     = ng
                         gp[2 * plane + i] = nb
