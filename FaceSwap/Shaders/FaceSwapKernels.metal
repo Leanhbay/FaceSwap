@@ -278,11 +278,11 @@ kernel void pureSourceMicroDetailKernel(
     bool isEyeBrow = (yn >= 0.26f && yn <= 0.48f);
     bool isLip = (yn >= 0.62f && yn <= 0.80f);
     bool isNosePhiltrumLip = (xn >= 0.30f && xn <= 0.70f && yn >= 0.46f && yn <= 0.82f);
-    float regionBoost = (inCenter && isEyeBrow) ? 1.35f : ((inCenter && isLip) ? 0.48f : 0.85f);
+    float regionBoost = (inCenter && isEyeBrow) ? 1.35f : ((inCenter && isLip) ? 0.56f : 0.85f);
 
     float fineDetail = centerL - blurFine;
     float medDetail = blurFine - blurMed;
-    float coringThresh = (inCenter && isLip) ? 0.015f : (isNosePhiltrumLip ? 0.012f : 0.009f);
+    float coringThresh = (inCenter && isLip) ? 0.011f : (isNosePhiltrumLip ? 0.012f : 0.009f);
     float fineCored = (abs(fineDetail) > coringThresh) ? fineDetail : 0.0f;
     float ynMicro = (float(gid.y) + 0.5f) / float(p.size);
     float xnMicro = (float(gid.x) + 0.5f) / float(p.size);
@@ -398,9 +398,9 @@ kernel void opticalFlowTemporalKernel(
         float rimLock = clamp(0.06f + ganFlicker * 0.04f, 0.0f, 0.10f);
         effInvA = mix(rimLock, 0.0f, motionRelease);
     } else if (inPhiltrumLipZone) {
-        // [v23.1] Instant-tracking lips & lip corners (0.03..0.05) -> 100% faithful expression, ZERO corner smear!
+        // [v23.9] Zero-Flicker Still Lips (0.14) + Instant Motion Release (0.002..0.006 -> 0.0) when speaking/smiling!
         float motionRelease = smoothstep(0.002f, 0.006f, flowErr);
-        float staticLock = clamp(0.03f + ganFlicker * 0.02f, 0.0f, 0.05f);
+        float staticLock = clamp(0.12f + ganFlicker * 0.04f, 0.0f, 0.16f);
         effInvA = mix(staticLock, 0.0f, motionRelease);
     } else {
         // Nose, cheeks, jawline: clean 0.28..0.38 stabilization without smearing pores or nostrils
