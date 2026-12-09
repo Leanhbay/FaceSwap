@@ -887,9 +887,11 @@ enum ImageOps {
             return sqrt(best2)
         }
 
+        // [v24.14] Razor-narrow surgical crease band (2.5px at 256px) — lifts ONLY the 2-3px dark black video-lip line
+        // without ever creating a wide blurry band in the middle of swapInput256!
         let scale = Float(size) / 256.0
-        let seamRad = max(4.2, 5.5 * scale)
-        let cornerRad = max(5.2, 6.8 * scale)
+        let seamRad = max(2.0, 2.5 * scale)
+        let cornerRad = max(3.6, 4.5 * scale)
         let pad = Int(ceil(cornerRad + 5.0))
         let bx0 = max(5, Int(tMinX) - pad)
         let bx1 = min(size - 6, Int(tMaxX) + pad)
@@ -932,11 +934,7 @@ enum ImageOps {
 
                 if insideOut {
                     let distSeam = hasInner ? minDistToPoly(px, py, innerLipPolygon) : abs(py - cy)
-                    let distOut = minDistToPoly(px, py, outerLipPolygon)
-                    // [v24.12] Also softly flatten high-contrast original upper-lip border (py < cy, distOut <= 2.6*scale)
-                    // on swapInput256 so HyperSwap 1A NEVER echoes a faint ghost of the original video's upper lip!
-                    let inUpperBorder = (py < cy && distOut <= max(2.2, 2.8 * scale))
-                    if distSeam > seamRad && dCorner > cornerRad && !inUpperBorder { continue }
+                    if distSeam > seamRad && dCorner > cornerRad { continue }
 
                     let u = min(max((px - tMinX) / tWidth, 0.0), 1.0)
                     let cornerProx = max(1.0 - min(u / 0.30, 1.0), 1.0 - min((1.0 - u) / 0.30, 1.0))
@@ -956,23 +954,20 @@ enum ImageOps {
                     if min(topL, botL) < 0.16 { continue }
                     let surrL = 0.5 * (topL + botL)
                     let valleyDrop = surrL - lum
-                    if valleyDrop <= 0.006 { continue }
+                    if valleyDrop <= 0.024 { continue }
 
-                    let vt = min(max((valleyDrop - 0.006) / 0.042, 0.0), 1.0)
+                    let vt = min(max((valleyDrop - 0.024) / 0.065, 0.0), 1.0)
                     let valleyS = vt * vt * (3.0 - 2.0 * vt)
                     let seamEnv = 1.0 - min(max(distSeam / seamRad, 0.0), 1.0)
                     let cornerEnv = 1.0 - min(max(dCorner / cornerRad, 0.0), 1.0)
-                    let borderEnv: Float = inUpperBorder ? (1.0 - min(max(distOut / max(2.2, 2.8 * scale), 0.0), 1.0)) * 0.78 : 0.0
-                    let spatial = max(max(seamEnv * seamEnv * (3.0 - 2.0 * seamEnv), cornerEnv * cornerEnv * (3.0 - 2.0 * cornerEnv)), borderEnv)
+                    let spatial = max(seamEnv * seamEnv * (3.0 - 2.0 * seamEnv), cornerEnv * cornerEnv * (3.0 - 2.0 * cornerEnv))
 
-                    let surrR = 0.5 * (topR + botR) * 0.99
-                    let surrG = 0.5 * (topG + botG) * 0.99
-                    let surrB = 0.5 * (topB + botB) * 0.99
-                    let targetR = min(1.0, surrR)
-                    let targetG = min(1.0, surrG)
-                    let targetB = min(1.0, surrB)
+                    // Lift dark crease to 0.90x surrounding lip brightness (removes black video line while preserving crisp 3D lip contour!)
+                    let targetR = min(1.0, 0.5 * (topR + botR) * 0.91)
+                    let targetG = min(1.0, 0.5 * (topG + botG) * 0.90)
+                    let targetB = min(1.0, 0.5 * (topB + botB) * 0.90)
 
-                    let w = min(0.95, valleyS * spatial * zoneGate)
+                    let w = min(0.88, valleyS * spatial * zoneGate)
                     let invW = 1.0 - w
                     img[idx]             = r * invW + targetR * w
                     img[plane + idx]     = g * invW + targetG * w
@@ -1228,38 +1223,43 @@ enum ImageOps {
                     continue
                 }
 
-                // 1) [v24.11] Zero-blur warm lift on any residual faint video-lip overlap shadow (protects white teeth 100%!)
-                if !wideOpen && distSeam <= seamBand * 1.15 && gL < pureLipL * 0.78 {
-                    let darkAmt = min(1.0, (pureLipL * 0.78 - gL) / max(0.10, pureLipL * 0.44))
-                    let dT = 1.0 - min(max(distSeam / (seamBand * 1.15), 0.0), 1.0)
-                    let dSmooth = dT * dT * (3.0 - 2.0 * dT)
-                    let liftedL = gL + (pureLipL * 0.78 - gL) * (0.72 * dSmooth)
-                    let lScale = min(max(liftedL / max(pureLipL, 0.08), 0.60), 0.98)
-                    let warmR = min(1.0, pureLipR * lScale * 1.03)
-                    let warmG = min(1.0, pureLipG * lScale * 0.91)
-                    let warmB = min(1.0, pureLipB * lScale * 0.91)
-                    let w = min(0.78, darkAmt * dSmooth * 0.80)
-                    let invW = 1.0 - w
-                    gen[idx]             = gr * invW + warmR * w
-                    gen[plane + idx]     = gg * invW + warmG * w
-                    gen[2 * plane + idx] = gb * invW + warmB * w
-                } else if gL > 0.25 {
-                    // 2) [v24.11] Crisp 512px positive-only source-lip body & gloss micro-clarity (zero dark ringing, zero blur!)
+                // [v24.14] Zero-Blur Source-Lip Micro-Clarity & Residual Orig-Crease Ghost Removal:
+                // 1) NEVER paint flat pureLip color over the center of the two lips (which caused center-lip blur!).
+                //    Only if `orig` has a dark horizontal crease RIGHT ON TOP of pink source upper-lip tissue (py < cy),
+                //    gently lift that 1-2px shadow using `gen`'s own vertical lip neighbors!
+                let oR = orig[idx], oG = orig[plane + idx], oB = orig[2 * plane + idx]
+                let oL = 0.299 * oR + 0.587 * oG + 0.114 * oB
+                let gRedness = gr - (gg * 0.55 + gb * 0.45)
+                if !wideOpen && py < cy + 1.5 * scale && distSeam <= max(2.0, 2.6 * scale) && gRedness > 0.07 && oL < 0.34 && gL < pureLipL * 0.86 {
+                    let yUp = max(0, y - max(2, Int(3.0 * scale)))
+                    let yDn = min(size - 1, y + max(2, Int(3.0 * scale)))
+                    let iU = yUp * size + x, iD = yDn * size + x
+                    let uL = 0.299 * srcCopy[iU] + 0.587 * srcCopy[plane + iU] + 0.114 * srcCopy[2 * plane + iU]
+                    let dL = 0.299 * srcCopy[iD] + 0.587 * srcCopy[plane + iD] + 0.114 * srcCopy[2 * plane + iD]
+                    let refL = max(uL, dL)
+                    if refL > gL + 0.025 {
+                        let liftScale = min(1.22, (gL + (refL - gL) * 0.52) / max(gL, 0.08))
+                        gen[idx]             = min(1.0, gr * liftScale)
+                        gen[plane + idx]     = min(1.0, gg * liftScale)
+                        gen[2 * plane + idx] = min(1.0, gb * liftScale)
+                        continue
+                    }
+                }
+                // 2) Crisp 512px source-lip body, gloss & inner-edge clarity (keeps both lips sharp right to their parting line!)
+                if gL > 0.22 {
                     let dOut = minDistToPoly(px, py, outerLipPolygon)
-                    if dOut > max(1.3, 1.6 * scale) {
+                    if dOut > max(1.2, 1.5 * scale) {
                         let lAvg = 0.25 * (
                             (0.299 * srcCopy[idx - 1] + 0.587 * srcCopy[plane + idx - 1] + 0.114 * srcCopy[2 * plane + idx - 1]) +
                             (0.299 * srcCopy[idx + 1] + 0.587 * srcCopy[plane + idx + 1] + 0.114 * srcCopy[2 * plane + idx + 1]) +
                             (0.299 * srcCopy[idx - size] + 0.587 * srcCopy[plane + idx - size] + 0.114 * srcCopy[2 * plane + idx - size]) +
                             (0.299 * srcCopy[idx + size] + 0.587 * srcCopy[plane + idx + size] + 0.114 * srcCopy[2 * plane + idx + size])
                         )
-                        let hi = max(0.0, gL - lAvg - 0.0025)
-                        if hi > 0.0 {
-                            let boost = min(0.056, hi * 0.58)
-                            gen[idx]             = min(1.0, gr + boost)
-                            gen[plane + idx]     = min(1.0, gg + boost)
-                            gen[2 * plane + idx] = min(1.0, gb + boost)
-                        }
+                        let detail = gL - lAvg
+                        let boost: Float = detail > 0.002 ? min(0.062, detail * 0.65) : max(-0.024, detail * 0.30)
+                        gen[idx]             = min(max(gr + boost, 0.0), 1.0)
+                        gen[plane + idx]     = min(max(gg + boost, 0.0), 1.0)
+                        gen[2 * plane + idx] = min(max(gb + boost, 0.0), 1.0)
                     }
                 }
             }
@@ -1271,6 +1271,7 @@ enum ImageOps {
     /// the raw 1080p original video teeth & inner wet-lip edges pass through untouched (ZERO 512px resampling blur,
     /// ZERO temporal optical-flow blur!), while keeping both mouth corners at `mask = 1.0` so the corner-dot eraser holds 100%!
     static func carveNativeInnerMouthMask(orig: [Float],
+                                          gen: [Float]? = nil,
                                           mask: inout [Float],
                                           size: Int,
                                           outerLipPolygon: [CGPoint],
@@ -1371,26 +1372,41 @@ enum ImageOps {
                         rawCarve[ly * bw + lx] = s * cornerGuard
                     }
                 } else {
-                    // [v24.13] OFF mode: NEVER carve closed/slightly-parted dark lip crease as inner cavity!
-                    // 1) Genuine white/ivory/shaded teeth: requires innerH > 1.4% (lips genuinely parted) + non-lip color (oLum > 0.34, redness < 0.055)
-                    // 2) Dark mouth cavity: ONLY when genuinely wide open (innerH > 4.8%) & well inside opening (dEdge >= 2.2*scale)
+                    // [v24.14] OFF mode: Protect fuller source upper lip 100% + Unified Contiguous 1080p Teeth Window!
+                    // 1) Only carve when mouth is genuinely parted (innerH > 1.6% -> never touches closed lips!).
+                    // 2) Source upper-lip shield: inset top edge by min(innerH*0.22, 3.2*scale) AND yield smoothly where `gen`
+                    //    has plump pink source upper-lip tissue (gRedness > 0.105 && gLum > 0.32) -> ZERO upper-lip clipping!
+                    // 3) Inside the safe parted opening, carve ALL non-lip pixels (white teeth, shaded teeth, AND narrow dark
+                    //    inter-tooth shadows: oRedness < 0.075) as ONE contiguous 1080p block -> ZERO mottled/blurry teeth!
                     if !insideIn { continue }
-                    guard innerH > Float(size) * 0.014 else { continue }
+                    guard innerH > Float(size) * 0.016 else { continue }
+                    let topProtect = min(innerH * 0.22, 3.2 * scale)
+                    let topFade = max(1.2, 1.8 * scale)
+                    let topGate = min(max((py - (inMinY + topProtect - topFade * 0.5)) / topFade, 0.0), 1.0)
+                    let topSmooth = topGate * topGate * (3.0 - 2.0 * topGate)
+                    if topSmooth <= 0.01 { continue }
+
                     let idx = row + x
                     let oR = orig[idx], oG = orig[plane + idx], oB = orig[2 * plane + idx]
-                    let oLum = 0.299 * oR + 0.587 * oG + 0.114 * oB
-                    let maxC = max(oR, max(oG, oB)), minC = min(oR, min(oG, oB))
-                    let sat = maxC > 1e-4 ? (maxC - minC) / maxC : 0.0
-                    let redness = oR - (oG * 0.55 + oB * 0.45)
+                    let oRedness = oR - (oG * 0.55 + oB * 0.45)
+                    // Exclude pink/red original lip tissue; include all teeth (bright or shaded) + narrow dark inter-tooth gaps!
+                    let nonLipW = 1.0 - min(max((oRedness - 0.048) / 0.038, 0.0), 1.0)
+                    if nonLipW <= 0.01 { continue }
 
-                    let isTeeth = (oLum > 0.34 && sat < 0.24 && redness < 0.055)
-                    let trulyWideOpen = (innerH > Float(size) * 0.048)
-                    let isDeepCavity = (trulyWideOpen && dEdge >= 2.2 * scale && oLum < 0.25 && redness < 0.05)
-                    if isTeeth || isDeepCavity {
-                        let edgeRamp = min(1.0, dEdge / max(0.8, 1.3 * scale))
-                        let toothBoost: Float = isTeeth ? 1.0 : edgeRamp
-                        rawCarve[ly * bw + lx] = toothBoost * cornerGuard
+                    // Secondary source upper-lip protection from `gen`: never slice through plump pink source upper lip!
+                    var srcLipShield: Float = 1.0
+                    if let gBuf = gen, gBuf.count == plane * 3, py < (inMinY + inMaxY) * 0.52 {
+                        let gR = gBuf[idx], gG = gBuf[plane + idx], gB = gBuf[2 * plane + idx]
+                        let gLum = 0.299 * gR + 0.587 * gG + 0.114 * gB
+                        let gRed = gR - (gG * 0.55 + gB * 0.45)
+                        if gLum > 0.34 && gRed > 0.105 {
+                            let sT = min(max((gRed - 0.105) / 0.065, 0.0), 1.0)
+                            srcLipShield = 1.0 - sT * sT * (3.0 - 2.0 * sT) * 0.85
+                        }
                     }
+
+                    let edgeRamp = min(1.0, dEdge / max(0.8, 1.3 * scale))
+                    rawCarve[ly * bw + lx] = nonLipW * topSmooth * srcLipShield * edgeRamp * cornerGuard
                 }
             }
         }

@@ -1816,7 +1816,7 @@ final class VideoPipeline {
                                                 let outLipPoly = lm.outerLips.map { CGPoint(x: $0.x * meshScale, y: $0.y * meshScale) }
                                                 let inLipPoly = lm.innerLips.map { CGPoint(x: $0.x * meshScale, y: $0.y * meshScale) }
                                                 ImageOps.carveNativeInnerMouthMask(
-                                                    orig: activeOrig, mask: &activeMask, size: outSize,
+                                                    orig: activeOrig, gen: face, mask: &activeMask, size: outSize,
                                                     outerLipPolygon: outLipPoly, innerLipPolygon: inLipPoly,
                                                     useVideoMouth: options.useVideoMouth
                                                 )
