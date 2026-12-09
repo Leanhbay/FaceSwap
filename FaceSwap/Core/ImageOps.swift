@@ -811,9 +811,9 @@ enum ImageOps {
         }
         let innerH = hasInner ? max(0.0, inMaxY - inMinY) : 0.0
         let openRatio = innerH / tWidth
-        // [v24.8] Keep full seam neutralization through closed AND slightly-parted lips (openRatio <= 0.22)
-        // so the higher original video slit NEVER cuts across the fuller source upper lip!
-        let centerGate = 1.0 - min(max((openRatio - 0.22) / 0.16, 0.0), 1.0)
+        // [v24.9] Neutralize dark lip crease smoothly on closed & slightly parted lips (openRatio <= 0.18)
+        // while keeping real white teeth & inner lip contours 100% razor-sharp!
+        let centerGate = 1.0 - min(max((openRatio - 0.18) / 0.14, 0.0), 1.0)
 
         func pointInPoly(_ px: Float, _ py: Float, _ poly: [CGPoint]) -> Bool {
             var inside = false
@@ -877,12 +877,10 @@ enum ImageOps {
                 let r = src[idx], g = src[plane + idx], b = src[2 * plane + idx]
                 let lum = 0.299 * r + 0.587 * g + 0.114 * b
 
-                // [v24.8] Protect bright lip gloss always; protect white/ivory teeth ONLY when mouth is genuinely open (openRatio >= 0.22)
-                // so a thin slightly-parted teeth slit NEVER slices through the source person's fuller upper lip!
+                // [v24.9] Always protect crisp white/ivory teeth & bright lip gloss 100% (never paint pink over teeth!)
                 let maxC = max(r, max(g, b)), minC = min(r, min(g, b))
                 let sat = maxC > 1e-4 ? (maxC - minC) / maxC : 0.0
-                if lum > 0.72 && sat < 0.24 { continue }
-                if openRatio >= 0.22 && lum > 0.42 && sat < 0.22 { continue }
+                if lum > 0.40 && sat < 0.24 { continue }
 
                 let insideOut = pointInPoly(px, py, outerLipPolygon)
                 let dLC = hypot(px - lcX, py - lcY)
@@ -906,31 +904,27 @@ enum ImageOps {
                     let botR = 0.5 * (b1.0 + b2.0), botG = 0.5 * (b1.1 + b2.1), botB = 0.5 * (b1.2 + b2.2)
                     let topL = 0.299 * topR + 0.587 * topG + 0.114 * topB
                     let botL = 0.299 * botR + 0.587 * botG + 0.114 * botB
-                    // [v24.8] Wide-cavity guard only when genuinely open (openRatio >= 0.22);
-                    // when closed or slightly parted, flatten BOTH dark crease center, dark penumbra (valleyDrop > 0.012),
-                    // AND any thin slightly-parted slit inside innerLipPolygon with 100% seamless lip-tissue match (shade = 1.00)!
-                    if openRatio >= 0.22 && min(topL, botL) < 0.20 { continue }
-                    if openRatio < 0.22 && min(topL, botL) < 0.12 { continue }
+                    // [v24.9] Valley-only dark-crease neutralizer (ZERO blind slit overwrite -> keeps inner lip border & teeth razor-sharp!):
+                    // Softens dark horizontal lip-parting line & dark penumbra (valleyDrop > 0.015) without ever blurring lip edges or teeth.
+                    if min(topL, botL) < 0.16 { continue }
                     let surrL = 0.5 * (topL + botL)
                     let valleyDrop = surrL - lum
-                    let inSlightSlit = (openRatio < 0.22 && hasInner && pointInPoly(px, py, innerLipPolygon))
-                    if !inSlightSlit && valleyDrop <= 0.012 { continue }
+                    if valleyDrop <= 0.015 { continue }
 
-                    let vt = inSlightSlit ? Float(1.0) : min(max((valleyDrop - 0.012) / 0.062, 0.0), 1.0)
+                    let vt = min(max((valleyDrop - 0.015) / 0.070, 0.0), 1.0)
                     let valleyS = vt * vt * (3.0 - 2.0 * vt)
                     let seamEnv = 1.0 - min(max(distSeam / seamRad, 0.0), 1.0)
                     let cornerEnv = 1.0 - min(max(dCorner / cornerRad, 0.0), 1.0)
-                    let spatial = inSlightSlit ? max(Float(0.92), seamEnv) : max(seamEnv * seamEnv * (3.0 - 2.0 * seamEnv), cornerEnv * cornerEnv * (3.0 - 2.0 * cornerEnv))
+                    let spatial = max(seamEnv * seamEnv * (3.0 - 2.0 * seamEnv), cornerEnv * cornerEnv * (3.0 - 2.0 * cornerEnv))
 
-                    // 100% seamless lip flattening -> zero leftover faint crease & zero lip-slit cut on source upper lip!
-                    let surrR = 0.5 * (topR + botR)
-                    let surrG = 0.5 * (topG + botG)
-                    let surrB = 0.5 * (topB + botB)
+                    let surrR = 0.5 * (topR + botR) * 0.99
+                    let surrG = 0.5 * (topG + botG) * 0.99
+                    let surrB = 0.5 * (topB + botB) * 0.99
                     let targetR = min(1.0, surrR)
                     let targetG = min(1.0, surrG)
                     let targetB = min(1.0, surrB)
 
-                    let w = min(0.98, valleyS * spatial * zoneGate)
+                    let w = min(0.95, valleyS * spatial * zoneGate)
                     let invW = 1.0 - w
                     img[idx]             = r * invW + targetR * w
                     img[plane + idx]     = g * invW + targetG * w
@@ -1283,16 +1277,16 @@ enum ImageOps {
             // [v24.0 Option 2] Inward-Inset Teeth-Only Restoration (lipH > 2.2%):
             // Pulls innerLipPolygon strictly inward by ~2px vertically (vInset) AND 22%..36% horizontally at lip corners
             // so original crisp white teeth show cleanly inside the mouth gap while NEVER touching or double-layering the lip border!
-            // [v24.8] In source-lip mode (useVideoMouth == false), only restore original teeth/tongue when mouth is
-            // genuinely open (lipH > 4.8%), with deeper top inset so slightly-parted video slits NEVER cut the source upper lip!
-            let minPartFrac: Float = sourceLipMode ? 0.048 : 0.022
-            let mouthParted = useLipPoly && (lipH > Float(size) * minPartFrac)
-            let cornerTrim = useLipPoly ? (lipW * (sourceLipMode ? 0.26 : 0.22)) : 0.0
+            // [v24.9] Crisp White-Teeth Restoration even on slight parting (lipH > 2.2%):
+            // Restores ONLY bright white/ivory teeth cleanly inside innerLipPolygon (zero dark cavity/lip-border bleed!)
+            // so teeth stay razor-sharp when slightly parted without ever cutting into the source upper lip!
+            let mouthParted = useLipPoly && (lipH > Float(size) * 0.022)
+            let cornerTrim = useLipPoly ? (lipW * (sourceLipMode ? 0.24 : 0.22)) : 0.0
             let safeMinX = lipMinX + cornerTrim
             let safeMaxX = lipMaxX - cornerTrim
             let taperSpan = max(4.0, lipW * 0.14)
-            let vInsetTop = sourceLipMode ? min(lipH * 0.34, max(2.5, Float(size) * 0.0075)) : min(lipH * 0.24, max(1.5, Float(size) * 0.0042))
-            let vInsetBot = min(lipH * 0.24, max(1.5, Float(size) * 0.0042))
+            let vInsetTop = min(lipH * (sourceLipMode ? 0.22 : 0.24), max(1.4, Float(size) * 0.0040))
+            let vInsetBot = min(lipH * 0.22, max(1.4, Float(size) * 0.0040))
             let safeMinY = lipMinY + vInsetTop
             let safeMaxY = lipMaxY - vInsetBot
             let vTaper = max(1.5, lipH * 0.18)

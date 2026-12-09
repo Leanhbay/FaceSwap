@@ -1279,7 +1279,8 @@ extension CinemaVFXEngine {
         let dynCX: Float = mSumW > 4.0 ? min(max(mSumX / mSumW, 0.38), 0.62) : 0.50
         let dynRX: Float = (mMaxX > mMinX + 0.25) ? min(max((mMaxX - mMinX) * 0.46, 0.24), 0.36) : 0.34
 
-        let lfRad = max(8, size / 16)
+        // [v24.9] Wider 42px low-frequency Poisson skin-delta field for invisible jaw/chin tone melting
+        let lfRad = max(12, size / 12)
         var rawDR = [Float](repeating: 0, count: plane)
         var rawDG = [Float](repeating: 0, count: plane)
         var rawDB = [Float](repeating: 0, count: plane)
@@ -1384,10 +1385,10 @@ extension CinemaVFXEngine {
                             let fy = min(min((yn - 0.345) / 0.03, (0.49 - yn) / 0.03), 1.0)
                             coreProt = max(coreProt, min(fx, fy))
                         }
-                        // Nose & lips protection
-                        if xn >= 0.31 && xn <= 0.69 && yn >= 0.47 && yn <= 0.83 {
-                            let fx = min(min((xn - 0.31) / 0.04, (0.69 - xn) / 0.04), 1.0)
-                            let fy = min(min((yn - 0.47) / 0.04, (0.83 - yn) / 0.04), 1.0)
+                        // [v24.9] Nose & lips protection (ends cleanly at yn <= 0.81 with 6% soft fade so lower chin & both jaw sides harmonize seamlessly!)
+                        if xn >= 0.31 && xn <= 0.69 && yn >= 0.47 && yn <= 0.81 {
+                            let fx = min(min((xn - 0.31) / 0.055, (0.69 - xn) / 0.055), 1.0)
+                            let fy = min(min((yn - 0.47) / 0.045, (0.81 - yn) / 0.055), 1.0)
                             coreProt = max(coreProt, min(fx, fy))
                         }
                         let rimAllowed = 1.0 - min(max(coreProt, 0.0), 1.0)
@@ -1397,26 +1398,27 @@ extension CinemaVFXEngine {
                             let oLum = 0.299 * oR + 0.587 * oG + 0.114 * oB
                             let gLum = 0.299 * nr + 0.587 * ng + 0.114 * nb
 
-                            // Continuous rim weight: covers outer feather (m < 0.96) + outer cheek/jaw/chin/temple ring
-                            let mt = min(max((0.96 - m) / 0.86, 0.0), 1.0)
+                            // [v24.9] Wide Continuous Jaw/Chin & Cheek Airbrush Ring:
+                            // Starts earlier on lower cheeks & both sides of the chin (radR 0.62..0.94) and reaches 1.00 on outer rim
+                            // so warm-to-cool skin tone transitions around both sides of the chin melt 100% invisibly!
+                            let mt = min(max((0.98 - m) / 0.90, 0.0), 1.0)
                             let rimBand = mt * mt * (3.0 - 2.0 * mt)
                             let dxR = (xn - dynCX) / dynRX
                             let dyR = (yn - 0.50) / 0.38
                             let radR = sqrt(dxR * dxR + dyR * dyR)
-                            let pt = min(max((radR - 0.76) / 0.24, 0.0), 1.0)
+                            let jawStart: Float = (yn > 0.54) ? 0.62 : 0.74
+                            let pt = min(max((radR - jawStart) / 0.32, 0.0), 1.0)
                             let perimRing = pt * pt * (3.0 - 2.0 * pt)
-                            let effRim = max(rimBand, perimRing * 0.92) * rimAllowed
+                            let effRim = max(rimBand, perimRing * 0.98) * rimAllowed
 
-                            // [v23.2] Silky Airbrush Low-Frequency Skin Harmonization (ZERO per-pixel mask punching / ZERO cheek blotch!):
-                            // 1) Apply the 26px spatially-smoothed skin delta (matches outer cheek blush & brightness smoothly without muddying texture!).
+                            // 1) Apply the 42px spatially-smoothed skin delta (matches outer cheek, jaw & chin skin tone seamlessly!)
                             let wDen = smSW[i]
-                            if wDen > 0.08 && effRim > 0.01 {
+                            if wDen > 0.06 && effRim > 0.01 {
                                 let invDen = 1.0 / wDen
-                                let lfR = min(max(smDR[i] * invDen, -0.14), 0.20)
-                                let lfG = min(max(smDG[i] * invDen, -0.14), 0.20)
-                                let lfB = min(max(smDB[i] * invDen, -0.14), 0.20)
-                                // Smooth airbrush curve across outer cheek/jaw/temple (never drops below orig luma!)
-                                let airW = effRim * 0.88
+                                let lfR = min(max(smDR[i] * invDen, -0.18), 0.22)
+                                let lfG = min(max(smDG[i] * invDen, -0.18), 0.22)
+                                let lfB = min(max(smDB[i] * invDen, -0.18), 0.22)
+                                let airW = min(1.0, effRim * (yn > 0.54 ? 1.00 : 0.92))
                                 nr = min(max(nr + lfR * airW, 0.0), 1.0)
                                 ng = min(max(ng + lfG * airW, 0.0), 1.0)
                                 nb = min(max(nb + lfB * airW, 0.0), 1.0)

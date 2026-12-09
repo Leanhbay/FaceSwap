@@ -1527,10 +1527,12 @@ final class VideoPipeline {
                                         //   stays 1px crisp and NEVER smears or erases the outer eyebrow tail at any head angle!
                                         // [v24.3] Silky Seamless Cheek-to-Chin Feather (9px+5px outer, 4px+2px occSoft):
                                         // Smoothly melts cheek-to-chin skin link with zero faint transition line!
-                                        let fOut1 = outSize >= 512 ? 9 : 5
-                                        let fOut2 = outSize >= 512 ? 5 : 3
-                                        let fOcc1 = outSize >= 512 ? 4 : 2
-                                        let fOcc2 = outSize >= 512 ? 2 : 1
+                                        // [v24.9] Wide Silky Cheek-Jaw-Chin Feather (15px+9px outer, 7px+4px occSoft at 512px):
+                                        // Melts both sides of the chin & jawline seamlessly with zero visible skin-tone transition line!
+                                        let fOut1 = outSize >= 512 ? 15 : 8
+                                        let fOut2 = outSize >= 512 ? 9 : 5
+                                        let fOcc1 = outSize >= 512 ? 7 : 4
+                                        let fOcc2 = outSize >= 512 ? 4 : 2
                                         let outerSilky = FaceFusionMasker.boxBlurMask(
                                             FaceFusionMasker.boxBlurMask(activeOuterMask, size: outSize, radius: fOut1),
                                             size: outSize, radius: fOut2
@@ -1620,11 +1622,13 @@ final class VideoPipeline {
                                                 let inBrowX = (xnD >= 0.16 && xnD <= 0.84) ? 1.0 : 0.0
                                                 let outerW = baseOuterW * (1.0 - browBandProtect * Float(inBrowX))
 
-                                                // [v24.3] Gentle C2 curved-arc inward tuck (0.06..0.94): eliminates any faint cheek-to-chin transition seam!
-                                                let osT = min(max((outerSilky[i] - 0.06) / 0.88, 0.0), 1.0)
-                                                let outerInward = osT * osT * osT * (osT * (osT * 6.0 - 15.0) + 10.0)
-                                                let ocT = min(max((occSoft[i] - 0.12) / 0.80, 0.0), 1.0)
-                                                let softInward = ocT * ocT * ocT * (ocT * (ocT * 6.0 - 15.0) + 10.0)
+                                                // [v24.9] Ultra-Gentle Linear+Smoothstep Roll-Off (0.04..0.96) — eliminates steep quintic color-step line on both sides of the chin!
+                                                let osT = min(max((outerSilky[i] - 0.04) / 0.92, 0.0), 1.0)
+                                                let osSmooth = osT * osT * (3.0 - 2.0 * osT)
+                                                let outerInward = osT * 0.50 + osSmooth * 0.50
+                                                let ocT = min(max((occSoft[i] - 0.08) / 0.86, 0.0), 1.0)
+                                                let ocSmooth = ocT * ocT * (3.0 - 2.0 * ocT)
+                                                let softInward = ocT * 0.45 + ocSmooth * 0.55
 
                                                 let sharpVal = (occSharp[i] < 0.48) ? min(occSharp[i], occAA[i]) : occAA[i]
                                                 let occVal = sharpVal * (1.0 - outerW) + softInward * outerW
