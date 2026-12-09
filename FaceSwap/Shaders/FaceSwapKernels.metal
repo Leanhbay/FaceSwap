@@ -106,9 +106,14 @@ kernel void liveFacePostProcessKernel(
         float3 mn = min(gen, min(min(cL, cR), min(cU, cD)));
         float3 mx = max(gen, max(max(cL, cR), max(cU, cD)));
         float3 amp = sqrt(clamp(min(mn, 1.0f - mx) / max(mx, float3(1e-4f)), 0.0f, 1.0f));
-        float3 w = -amp * (min(p.sharpenAmount, 1.0f) * 0.16f);
+        // [v24.5] Positive-only gentle CAS on lips so sharpening NEVER carves a dark crinkled line between upper & lower lips
+        float xnC = float(gid.x) / float(p.size);
+        float ynC = float(gid.y) / float(p.size);
+        float lipCasFade = (xnC >= 0.28f && xnC <= 0.72f && ynC >= 0.63f && ynC <= 0.83f) ? 0.35f : 1.0f;
+        float3 w = -amp * (min(p.sharpenAmount, 1.0f) * 0.16f * lipCasFade);
         float3 denom = max(1.0f + 4.0f * w, float3(0.25f));
-        gen = clamp((gen + (cL + cR + cU + cD) * w) / denom, 0.0f, 1.0f);
+        float3 casRes = clamp((gen + (cL + cR + cU + cD) * w) / denom, 0.0f, 1.0f);
+        gen = (lipCasFade < 0.5f) ? max(gen, casRes) : casRes;
     }
 
     // 2. Optional Bilateral Skin Smoothing (keeps eyes, brows, lips razor sharp)
