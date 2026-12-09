@@ -745,18 +745,48 @@ final class SwapViewModel: ObservableObject {
 
     // MARK: - Vault (Saved Faces & Saved Videos)
 
+    /// [v25.1] Reconstructs a 256x256 LivePortrait-ready planar RGB crop from a saved Vault thumbnail
+    /// so LivePortrait 2.3x source-mouth retargeting activates 100% even when loading saved Vault faces!
+    private static func makeWide256FromThumb(_ thumb: UIImage?) -> [Float] {
+        guard let img = thumb, let cg = normalizedUpCGImage(from: img) else { return [] }
+        let side = 256
+        var bgra = [UInt8](repeating: 0, count: side * side * 4)
+        let cs = CGColorSpaceCreateDeviceRGB()
+        let info = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+        guard let ctx = CGContext(data: &bgra, width: side, height: side, bitsPerComponent: 8, bytesPerRow: side * 4, space: cs, bitmapInfo: info) else {
+            return []
+        }
+        ctx.interpolationQuality = .high
+        // Vault thumbnails are ~1.65x face crops; scale gently to ~0.76 of canvas with edge-padded backdrop to match 2.3x LivePortrait domain
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: side, height: side))
+        let inset = CGFloat(side) * 0.12
+        ctx.draw(cg, in: CGRect(x: inset, y: inset, width: CGFloat(side) - inset * 2, height: CGFloat(side) - inset * 2))
+        let plane = side * side
+        var out = [Float](repeating: 0, count: plane * 3)
+        let inv255: Float = 1.0 / 255.0
+        for i in 0..<plane {
+            let off = i * 4
+            out[i]             = Float(bgra[off + 2]) * inv255
+            out[plane + i]     = Float(bgra[off + 1]) * inv255
+            out[2 * plane + i] = Float(bgra[off])     * inv255
+        }
+        return out
+    }
+
     func applySavedFace(_ profile: SavedFaceProfile) {
         var loaded: [SourceAngleSlot: SourceSlotState] = [:]
         for angle in profile.angles {
             if let slot = SourceAngleSlot(rawValue: angle.slotRaw) {
+                let thumbImg = LocalVaultStore.shared.faceThumb(fileName: angle.thumbFileName)
                 loaded[slot] = SourceSlotState(
-                    thumb: LocalVaultStore.shared.faceThumb(fileName: angle.thumbFileName),
+                    thumb: thumbImg,
                     embedding: angle.embedding,
                     detectedYaw: angle.yawDeg,
                     detectedPitch: angle.pitchDeg,
                     geometry: FaceGeometryMetrics(jawWidthRatio: angle.jawWidthRatio ?? 2.25, faceLengthRatio: angle.faceLengthRatio ?? 1.85),
                     statusText: "Đã lưu",
-                    isValid: true
+                    isValid: true,
+                    wideSource256: Self.makeWide256FromThumb(thumbImg)
                 )
             }
         }
@@ -768,14 +798,16 @@ final class SwapViewModel: ObservableObject {
 
     func assignSavedFace(_ profile: SavedFaceProfile, to targetID: UUID) {
         guard let primary = profile.angles.first(where: { $0.slotRaw == SourceAngleSlot.front.rawValue }) ?? profile.angles.first else { return }
+        let thumbImg = LocalVaultStore.shared.faceThumb(fileName: primary.thumbFileName)
         customSources[targetID] = SourceSlotState(
-            thumb: LocalVaultStore.shared.faceThumb(fileName: primary.thumbFileName),
+            thumb: thumbImg,
             embedding: primary.embedding,
             detectedYaw: primary.yawDeg,
             detectedPitch: primary.pitchDeg,
             geometry: FaceGeometryMetrics(jawWidthRatio: primary.jawWidthRatio ?? 2.25, faceLengthRatio: primary.faceLengthRatio ?? 1.85),
             statusText: profile.name,
-            isValid: true
+            isValid: true,
+            wideSource256: Self.makeWide256FromThumb(thumbImg)
         )
         selectedIDs.insert(targetID)
         hint = "Đã ghép \(profile.name) vào người được chọn"
