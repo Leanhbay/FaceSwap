@@ -96,6 +96,104 @@ def trilinear_grid_sample_coreml(
     return out
 
 
+def upsample_nearest3d_coreml(x: torch.Tensor, Do: int, Ho: int, Wo: int) -> torch.Tensor:
+    """
+    Core ML-native 5D nearest-neighbor 3D upsample staying strictly <= 4D intermediates
+    (avoids unsupported aten::upsample_nearest3d in coremltools).
+    """
+    N, C, D, H, W = x.shape
+    t = x
+
+    if Wo != W:
+        if Wo % W == 0:
+            sw = Wo // W
+            t = t.reshape(N * C * D * H, W, 1).expand(N * C * D * H, W, sw).reshape(N, C, D, H, Wo)
+        else:
+            idx_w = torch.floor(torch.arange(Wo, device=x.device, dtype=torch.float32) * (float(W) / float(Wo))).clamp(0, W - 1).to(torch.int64)
+            t = torch.index_select(t, 4, idx_w)
+
+    if Ho != H:
+        if Ho % H == 0:
+            sh = Ho // H
+            t = t.reshape(N * C * D, H, 1, Wo).expand(N * C * D, H, sh, Wo).reshape(N, C, D, Ho, Wo)
+        else:
+            idx_h = torch.floor(torch.arange(Ho, device=x.device, dtype=torch.float32) * (float(H) / float(Ho))).clamp(0, H - 1).to(torch.int64)
+            t = torch.index_select(t, 3, idx_h)
+
+    if Do != D:
+        if Do % D == 0:
+            sd = Do // D
+            t = t.reshape(N * C, D, 1, Ho * Wo).expand(N * C, D, sd, Ho * Wo).reshape(N, C, Do, Ho, Wo)
+        else:
+            idx_d = torch.floor(torch.arange(Do, device=x.device, dtype=torch.float32) * (float(D) / float(Do))).clamp(0, D - 1).to(torch.int64)
+            t = torch.index_select(t, 2, idx_d)
+
+    return t
+
+
+def patch_5d_interpolate():
+    """Replace 5D F.interpolate (upsample_nearest3d / trilinear) with Core ML-native ops before tracing."""
+    orig_interpolate = F.interpolate
+
+    def wrapped_interpolate(
+        input,
+        size=None,
+        scale_factor=None,
+        mode="nearest",
+        align_corners=None,
+        recompute_scale_factor=None,
+        antialias=False,
+    ):
+        if input.ndim == 5:
+            _, _, D, H, W = input.shape
+            if size is not None:
+                if isinstance(size, int):
+                    Do, Ho, Wo = size, size, size
+                else:
+                    Do, Ho, Wo = int(size[0]), int(size[1]), int(size[2])
+            elif scale_factor is not None:
+                if isinstance(scale_factor, (int, float)):
+                    sf = (float(scale_factor), float(scale_factor), float(scale_factor))
+                else:
+                    sf = (float(scale_factor[0]), float(scale_factor[1]), float(scale_factor[2]))
+                Do = int(D * sf[0])
+                Ho = int(H * sf[1])
+                Wo = int(W * sf[2])
+            else:
+                Do, Ho, Wo = D, H, W
+
+            if mode in ("nearest", "nearest-exact"):
+                return upsample_nearest3d_coreml(input, Do, Ho, Wo)
+            if mode == "trilinear":
+                # Build normalized [-1, 1] grid and reuse our Core ML-native trilinear sampler
+                ac = bool(align_corners) if align_corners is not None else False
+                if ac:
+                    zs = torch.linspace(-1.0, 1.0, Do, device=input.device, dtype=input.dtype)
+                    ys = torch.linspace(-1.0, 1.0, Ho, device=input.device, dtype=input.dtype)
+                    xs = torch.linspace(-1.0, 1.0, Wo, device=input.device, dtype=input.dtype)
+                else:
+                    zs = (torch.arange(Do, device=input.device, dtype=input.dtype) + 0.5) * (2.0 / Do) - 1.0
+                    ys = (torch.arange(Ho, device=input.device, dtype=input.dtype) + 0.5) * (2.0 / Ho) - 1.0
+                    xs = (torch.arange(Wo, device=input.device, dtype=input.dtype) + 0.5) * (2.0 / Wo) - 1.0
+                gz = zs.view(1, Do, 1, 1).expand(input.shape[0], Do, Ho, Wo)
+                gy = ys.view(1, 1, Ho, 1).expand(input.shape[0], Do, Ho, Wo)
+                gx = xs.view(1, 1, 1, Wo).expand(input.shape[0], Do, Ho, Wo)
+                grid = torch.stack([gx, gy, gz], dim=-1)
+                return trilinear_grid_sample_coreml(input, grid, align_corners=ac, padding_mode="border")
+
+        return orig_interpolate(
+            input,
+            size=size,
+            scale_factor=scale_factor,
+            mode=mode,
+            align_corners=align_corners,
+            recompute_scale_factor=recompute_scale_factor,
+            antialias=antialias,
+        )
+
+    F.interpolate = wrapped_interpolate
+
+
 def register_onnx2torch_gridsample():
     """Register ONNX GridSample (opset 16/20/22) in onnx2torch with 5D Core ML trilinear support."""
     from onnx2torch.node_converters.registry import add_converter
@@ -176,6 +274,7 @@ def main():
     args = parser.parse_args()
 
     os.makedirs(args.out, exist_ok=True)
+    patch_5d_interpolate()
     register_onnx2torch_gridsample()
 
     # Standard ONNX files (use warping_spade.onnx, NOT warping_spade-fix.onnx which needs TensorRT plugin!)
