@@ -168,13 +168,15 @@ kernel void liveFacePostProcessKernel(
             // [v24.1] Full-LAB Silky Outer-Cheek & Rim Tone Feather (0 < m < 0.55):
             // Blends L, a, b smoothly (never L-mismatched a/b-only!) when orig is clean skin (origLab.x >= lab.x - 4.0)
             // so outer cheek blush & brightness melt seamlessly with ZERO grayish blotches!
-            if (m < 0.55f) {
+            // [v24.10] Clean Skin-Only Rim Feather: NEVER bleed dark hair/shadow chroma (origLab.y/z) onto bright cheeks/jaw!
+            if (m < 0.55f && origLab.x > 42.0f && origLab.x >= lab.x - 10.0f) {
                 float rimT = smoothstep(0.55f, 0.05f, m);
+                float skinSafe = smoothstep(42.0f, 56.0f, origLab.x);
                 if (origLab.x >= lab.x - 4.0f) {
-                    lab.x = mix(lab.x, origLab.x, rimT * 0.50f);
+                    lab.x = mix(lab.x, origLab.x, rimT * 0.55f * skinSafe);
                 }
-                lab.y = mix(lab.y, origLab.y, rimT * 0.65f);
-                lab.z = mix(lab.z, origLab.z, rimT * 0.65f);
+                lab.y = mix(lab.y, origLab.y, rimT * 0.65f * skinSafe);
+                lab.z = mix(lab.z, origLab.z, rimT * 0.65f * skinSafe);
             }
         }
         lab.x = clamp(lab.x + p.brightnessOffset * 18.0f * m, 2.0f, 98.0f);
