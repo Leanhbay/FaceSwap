@@ -673,21 +673,8 @@ final class VideoPipeline {
         let landmarker68: DenseFaceLandmarker? = options.dense68Landmarks ? DenseFaceLandmarker() : nil
         // [v22.5] Lazy-load LivePortrait ONLY when manual Face Editor is active (saves ~300MB RAM & prevents 4GB iPhone startup stall!)
         let expressionRestorer: ExpressionRestorer? = (options.expressionRestorer && options.faceEditor.isActive) ? ExpressionRestorer() : nil
-        // [v25.0] LivePortrait 2.3x Wide-Crop Source-Mouth Engine (active ONLY when useVideoMouth == false & models are installed)
+        // [v25.2] Defer LivePortrait 2.3x load until AFTER Pass 1 & ONLY on >=6GB RAM iPhones (protects 4GB iPhone 13 mini from 3% GPU freeze/overheat!)
         var livePortraitMouth: LivePortraitMouthEngine? = nil
-        if !options.useVideoMouth {
-            var wideByTarget: [Int: [Float]] = [:]
-            for (idx, src) in targetSources.enumerated() where src.wideSource256.count == 256 * 256 * 3 {
-                wideByTarget[idx] = src.wideSource256
-            }
-            if !wideByTarget.isEmpty {
-                let engine = LivePortraitMouthEngine()
-                if engine.isAvailable && engine.prepareSources(targetWideCrops: wideByTarget) > 0 {
-                    livePortraitMouth = engine
-                    progress(PipelineProgress(fraction: 0.03, currentFrame: 0, totalFrames: 1, etaSeconds: nil, thermalWarning: false, stageLabel: "LivePortrait Môi 2.3× đã kích hoạt…"))
-                }
-            }
-        }
         defer { livePortraitMouth?.releaseAll() }
         let frameEnhancer: FrameEnhancer? = (options.frameEnhancer && options.frameEnhancerBlend > 0.01) ? FrameEnhancer() : nil
         let ellipse256 = FaceFusionMasker.createBoxMask(size: 256, blur: options.maskBlur, paddingPct: 2)
@@ -763,6 +750,22 @@ final class VideoPipeline {
                 targets: targets, recognizer: recognizer, options: options,
                 progress: progress
             )
+        }
+
+        // [v25.2] RAM-Safe LivePortrait Mouth Activation: requires >= 5.5 GB physical RAM (iPhone 14 Pro / 15 Pro / 16+).
+        // On 4 GB RAM iPhones (e.g. iPhone 13 mini), HyperSwap + v25.2 Zero-Split 100%-Shielded Mouth runs cool, fast & sharper!
+        let hasHighRAMForLP = ProcessInfo.processInfo.physicalMemory >= 5_500_000_000
+        if !options.useVideoMouth && hasHighRAMForLP {
+            var wideByTarget: [Int: [Float]] = [:]
+            for (idx, src) in targetSources.enumerated() where src.wideSource256.count == 256 * 256 * 3 {
+                wideByTarget[idx] = src.wideSource256
+            }
+            if !wideByTarget.isEmpty {
+                let engine = LivePortraitMouthEngine()
+                if engine.isAvailable && engine.prepareSources(targetWideCrops: wideByTarget) > 0 {
+                    livePortraitMouth = engine
+                }
+            }
         }
 
         guard writer.startWriting() else { throw PipelineError.writerFailed(writer.error?.localizedDescription ?? "startWriting") }

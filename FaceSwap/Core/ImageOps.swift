@@ -924,7 +924,7 @@ enum ImageOps {
                 // (never skip outside lower-lip gloss or closed-lip dark crease!)
                 let maxC = max(r, max(g, b)), minC = min(r, min(g, b))
                 let sat = maxC > 1e-4 ? (maxC - minC) / maxC : 0.0
-                let insideInnerTeeth = hasInner && innerH > Float(size) * 0.015 && pointInPoly(px, py, innerLipPolygon)
+                let insideInnerTeeth = hasInner && innerH > Float(size) * 0.024 && pointInPoly(px, py, innerLipPolygon)
                 if insideInnerTeeth && lum > 0.36 && sat < 0.26 { continue }
 
                 let insideOut = pointInPoly(px, py, outerLipPolygon)
