@@ -1438,7 +1438,7 @@ final class VideoPipeline {
                                             if options.useVideoMouth {
                                                 ImageOps.alignLipContourAndCorners(orig: activeOrig, gen: &face, size: outSize, outerLipPolygon: outLipPoly, innerLipPolygon: inLipPoly)
                                             } else {
-                                                ImageOps.warpSourceLipsToVideoContour(orig: activeOrig, gen: &face, size: outSize, outerLipPolygon: outLipPoly)
+                                                ImageOps.warpSourceLipsToVideoContour(orig: activeOrig, gen: &face, size: outSize, outerLipPolygon: outLipPoly, innerLipPolygon: inLipPoly)
                                             }
                                         }
                                         // [v22.9] Route occluder/accessory masks to Tier-2 (activeOccMask) & jaw/cheek envelope to Tier-1 (activeOuterMask):

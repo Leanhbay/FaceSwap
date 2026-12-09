@@ -770,14 +770,15 @@ enum ImageOps {
         }
     }
 
-    /// [v24.3] Micro Lip-Corner & Border Geometric Warp (keeps 100% source photo lips from HyperSwap!):
-    /// Measures HyperSwap's generated lip width/corners vs the video's exact `outerLipPolygon` corners
-    /// and applies a bounded smooth local warp (+-3.5px) strictly to `gen`'s lip pixels so the source lips
-    /// align cleanly with the video's smile/pout corners with ZERO double-layering and ZERO stray dark dots!
+    /// [v24.4] Clean Single-Layer Source-Lip De-Ghosting & Contour Lock (useVideoMouth == false):
+    /// Keeps 100% source-photo lips (color, fullness, texture & 3D lighting) driven by the video's exact expression,
+    /// while mathematically erasing HyperSwap's leaked dark old-lip corner creases & faint double-lip rim outside
+    /// `outerLipPolygon`, cleaning muddy shadow ghosting on the outer vermilion border, and preserving crisp 512px sharpness!
     static func warpSourceLipsToVideoContour(orig: [Float],
                                              gen: inout [Float],
                                              size: Int,
-                                             outerLipPolygon: [CGPoint]) {
+                                             outerLipPolygon: [CGPoint],
+                                             innerLipPolygon: [CGPoint] = []) {
         let plane = size * size
         guard orig.count == plane * 3, gen.count == plane * 3, outerLipPolygon.count >= 8 else { return }
 
@@ -791,90 +792,238 @@ enum ImageOps {
             if py < tMinY { tMinY = py }
             if py > tMaxY { tMaxY = py }
         }
+        let lcX = tMinX, rcX = tMaxX
         let tWidth = max(16.0, tMaxX - tMinX)
         let tHeight = max(8.0, tMaxY - tMinY)
         let cx = (tMinX + tMaxX) * 0.5
         let cy = (tMinY + tMaxY) * 0.5
 
-        // Estimate HyperSwap's generated lip horizontal span via warm-pink lip chromaticity inside mouth box
-        let sx0 = max(2, Int(tMinX - tWidth * 0.14))
-        let sx1 = min(size - 3, Int(tMaxX + tWidth * 0.14))
-        let sy0 = max(2, Int(tMinY - tHeight * 0.25))
-        let sy1 = min(size - 3, Int(tMaxY + tHeight * 0.25))
+        let hasInner = innerLipPolygon.count >= 6
+        var inMinY = Float.greatestFiniteMagnitude, inMaxY = -Float.greatestFiniteMagnitude
+        if hasInner {
+            for p in innerLipPolygon {
+                let py = Float(p.y)
+                if py < inMinY { inMinY = py }
+                if py > inMaxY { inMaxY = py }
+            }
+        }
+        let mouthParted = hasInner && ((inMaxY - inMinY) > Float(size) * 0.018)
 
-        var gMinX = Float.greatestFiniteMagnitude, gMaxX = -Float.greatestFiniteMagnitude
-        var gLipCount = 0
-        for y in sy0...sy1 {
+        func pointInPoly(_ px: Float, _ py: Float, _ poly: [CGPoint]) -> Bool {
+            var inside = false
+            var j = poly.count - 1
+            for i in 0..<poly.count {
+                let xi = Float(poly[i].x), yi = Float(poly[i].y)
+                let xj = Float(poly[j].x), yj = Float(poly[j].y)
+                if ((yi > py) != (yj > py)) && (px < (xj - xi) * (py - yi) / ((yj - yi) + 1e-6) + xi) {
+                    inside.toggle()
+                }
+                j = i
+            }
+            return inside
+        }
+
+        func minDistToPoly(_ px: Float, _ py: Float, _ poly: [CGPoint]) -> Float {
+            var best2: Float = Float.greatestFiniteMagnitude
+            let n = poly.count
+            for k in 0..<n {
+                let a = poly[k], b = poly[(k + 1) % n]
+                let ax = Float(a.x), ay = Float(a.y)
+                let bx = Float(b.x), by = Float(b.y)
+                let vx = bx - ax, vy = by - ay
+                let len2 = vx * vx + vy * vy
+                let t = len2 > 1e-4 ? min(max(((px - ax) * vx + (py - ay) * vy) / len2, 0.0), 1.0) : 0.0
+                let dx = px - (ax + t * vx), dy = py - (ay + t * vy)
+                let d2 = dx * dx + dy * dy
+                if d2 < best2 { best2 = d2 }
+            }
+            return sqrt(best2)
+        }
+
+        let scale = Float(size) / 512.0
+        let skinRingInner = max(4.0, 7.5 * scale)
+        let skinRingOuter = max(8.0, 15.0 * scale)
+        let pad = Int(ceil(skinRingOuter + 3.0))
+        let bx0 = max(2, Int(tMinX) - pad)
+        let bx1 = min(size - 3, Int(tMaxX) + pad)
+        let by0 = max(2, Int(tMinY) - pad)
+        let by1 = min(size - 3, Int(tMaxY) + pad)
+        guard bx1 > bx0 && by1 > by0 else { return }
+
+        // 1. Sample 4-quadrant clean perioral skin (Top/Bottom/Left/Right) AND pure source-lip body
+        var qR: [Float] = [0, 0, 0, 0], qG: [Float] = [0, 0, 0, 0], qB: [Float] = [0, 0, 0, 0], qC: [Float] = [0, 0, 0, 0]
+        var sR: Float = 0, sG: Float = 0, sB: Float = 0, sC: Float = 0
+        var lipR: Float = 0, lipG: Float = 0, lipB: Float = 0, lipC: Float = 0
+
+        for y in stride(from: by0, through: by1, by: 2) {
+            let py = Float(y) + 0.5
             let row = y * size
-            for x in sx0...sx1 {
+            for x in stride(from: bx0, through: bx1, by: 2) {
+                let px = Float(x) + 0.5
                 let i = row + x
                 let r = gen[i], g = gen[plane + i], b = gen[2 * plane + i]
-                let luma = 0.299 * r + 0.587 * g + 0.114 * b
-                // Lip redness/saturation detector (distinguishes lips from cheek skin)
-                let redness = r - (g * 0.58 + b * 0.42)
-                if redness > 0.115 && luma > 0.16 && luma < 0.78 {
-                    let fx = Float(x)
-                    if fx < gMinX { gMinX = fx }
-                    if fx > gMaxX { gMaxX = fx }
-                    gLipCount += 1
+                let lum = 0.299 * r + 0.587 * g + 0.114 * b
+                let insideOut = pointInPoly(px, py, outerLipPolygon)
+                if insideOut {
+                    if mouthParted && pointInPoly(px, py, innerLipPolygon) { continue }
+                    let dIn = minDistToPoly(px, py, outerLipPolygon)
+                    let redness = r - (g * 0.58 + b * 0.42)
+                    if dIn >= max(1.5, 2.2 * scale) && lum > 0.28 && lum < 0.84 && redness > 0.075 {
+                        lipR += r; lipG += g; lipB += b; lipC += 1
+                    }
+                } else {
+                    let dOut = minDistToPoly(px, py, outerLipPolygon)
+                    if dOut >= skinRingInner && dOut <= skinRingOuter && lum > 0.22 && lum < 0.94 {
+                        sR += r; sG += g; sB += b; sC += 1
+                        let dx = (px - cx) / max(1.0, tWidth * 0.5)
+                        let dy = (py - cy) / max(1.0, tHeight * 0.5)
+                        let qi: Int
+                        if abs(dx) >= abs(dy) {
+                            qi = (dx < 0) ? 2 : 3 // Left / Right cheek skin
+                        } else {
+                            qi = (dy < 0) ? 0 : 1 // Philtrum / Chin skin
+                        }
+                        qR[qi] += r; qG[qi] += g; qB[qi] += b; qC[qi] += 1
+                    }
                 }
             }
         }
-        guard gLipCount >= 24, gMaxX > gMinX + 10.0 else { return }
-
-        // Bounded horizontal corner shift (clamped to +-3.5px at 512px so lips stay 100% natural, never stretched!)
-        let maxShift = max(2.0, Float(size) * 0.0070)
-        let dLeft  = min(max(tMinX - gMinX, -maxShift), maxShift)
-        let dRight = min(max(tMaxX - gMaxX, -maxShift), maxShift)
-        if abs(dLeft) < 0.45 && abs(dRight) < 0.45 { return }
-
-        let rx = tWidth * 0.68
-        let ry = max(tHeight * 0.95, tWidth * 0.34)
-        let wx0 = max(2, Int(cx - rx - 4))
-        let wx1 = min(size - 3, Int(cx + rx + 4))
-        let wy0 = max(2, Int(cy - ry - 4))
-        let wy1 = min(size - 3, Int(cy + ry + 4))
+        guard sC >= 8 else { return }
+        let avgSR = sR / sC, avgSG = sG / sC, avgSB = sB / sC
+        for q in 0..<4 {
+            if qC[q] >= 3 {
+                qR[q] /= qC[q]; qG[q] /= qC[q]; qB[q] /= qC[q]
+            } else {
+                qR[q] = avgSR; qG[q] = avgSG; qB[q] = avgSB
+            }
+        }
+        let hasLipTone = (lipC >= 8)
+        let pureLipR = hasLipTone ? (lipR / lipC) : avgSR
+        let pureLipG = hasLipTone ? (lipG / lipC) : avgSG
+        let pureLipB = hasLipTone ? (lipB / lipC) : avgSB
+        let pureLipL = 0.299 * pureLipR + 0.587 * pureLipG + 0.114 * pureLipB
+        let pureLipRed = pureLipR - (pureLipG * 0.58 + pureLipB * 0.42)
 
         let srcCopy = gen
-        for y in wy0...wy1 {
-            let py = Float(y)
-            let ny = (py - cy) / ry
-            let ny2 = ny * ny
-            if ny2 >= 1.0 { continue }
+        let baseHealMax = max(3.5, 6.5 * scale)
+        let cornerRad = max(5.5, tWidth * 0.155)
+        let cornerBoost = max(2.0, 3.2 * scale)
+        let innerRimMax = max(2.2, 4.2 * scale)
+
+        // 2. Single-pass contour-exact cleanup:
+        //    - Outside outerLipPolygon: erase leaked dark corner creases & faint old-lip shadow/outline into local textured skin.
+        //    - Inside outerLipPolygon (outer rim): lift muddy grayish-brown old-lip double-shadow back to clean source lip tone.
+        //    - Inside lip body: subtle positive-only crispness so 512px source lips stay sharp with ZERO bilinear blur!
+        for y in by0...by1 {
+            let py = Float(y) + 0.5
             let row = y * size
-            for x in wx0...wx1 {
-                let px = Float(x)
-                let nx = (px - cx) / rx
-                let r2 = nx * nx + ny2
-                if r2 >= 1.0 { continue }
-
-                // Smooth C2 Gaussian-like envelope anchored to 0 at boundary of mouth box
-                let env = (1.0 - r2) * (1.0 - r2)
-                // Interpolate smoothly from left corner shift (nx < 0) to right corner shift (nx > 0)
-                let u = min(max((px - tMinX) / tWidth, 0.0), 1.0)
-                let shiftX = (dLeft * (1.0 - u) + dRight * u) * env
-                // Subtle corner lift alignment
-                let cornerY = (lcY * (1.0 - u) + rcY * u) - cy
-                let shiftY = min(max(cornerY * 0.18, -1.5), 1.5) * env
-
-                // Inverse bilinear sample from srcCopy
-                let srcX = min(max(px - shiftX, 0.0), Float(size - 2))
-                let srcY = min(max(py - shiftY, 0.0), Float(size - 2))
-                let x0 = Int(floor(srcX)), y0 = Int(floor(srcY))
-                let ax = srcX - Float(x0), ay = srcY - Float(y0)
-                let i00 = y0 * size + x0
-                let i10 = i00 + 1
-                let i01 = i00 + size
-                let i11 = i01 + 1
-                let w00 = (1.0 - ax) * (1.0 - ay)
-                let w10 = ax * (1.0 - ay)
-                let w01 = (1.0 - ax) * ay
-                let w11 = ax * ay
-
+            for x in bx0...bx1 {
+                let px = Float(x) + 0.5
                 let idx = row + x
-                for c in 0..<3 {
-                    let off = c * plane
-                    gen[off + idx] = srcCopy[off + i00] * w00 + srcCopy[off + i10] * w10 + srcCopy[off + i01] * w01 + srcCopy[off + i11] * w11
+                let gr = srcCopy[idx], gg = srcCopy[plane + idx], gb = srcCopy[2 * plane + idx]
+                let gL = 0.299 * gr + 0.587 * gg + 0.114 * gb
+                let gRed = gr - (gg * 0.58 + gb * 0.42)
+
+                let insideOut = pointInPoly(px, py, outerLipPolygon)
+                if !insideOut {
+                    let dOut = minDistToPoly(px, py, outerLipPolygon)
+                    let dLC = hypot((px - lcX) / cornerRad, (py - lcY) / (cornerRad * 0.68))
+                    let dRC = hypot((px - rcX) / cornerRad, (py - rcY) / (cornerRad * 0.68))
+                    let dCorner = min(dLC, dRC)
+                    let effHealMax = baseHealMax + (dCorner < 1.0 ? (1.0 - dCorner) * cornerBoost : 0.0)
+                    if dOut >= effHealMax { continue }
+
+                    // Smooth directional interpolation of local clean perioral skin
+                    let nx = (px - cx) / max(1.0, tWidth * 0.5)
+                    let ny = (py - cy) / max(1.0, tHeight * 0.5)
+                    let wTop = max(0.0, -ny), wBot = max(0.0, ny)
+                    let wLeft = max(0.0, -nx), wRight = max(0.0, nx)
+                    let wSum = max(1e-4, wTop + wBot + wLeft + wRight)
+                    let lsR = (qR[0] * wTop + qR[1] * wBot + qR[2] * wLeft + qR[3] * wRight) / wSum
+                    let lsG = (qG[0] * wTop + qG[1] * wBot + qG[2] * wLeft + qG[3] * wRight) / wSum
+                    let lsB = (qB[0] * wTop + qB[1] * wBot + qB[2] * wLeft + qB[3] * wRight) / wSum
+                    let lsL = 0.299 * lsR + 0.587 * lsG + 0.114 * lsB
+                    let lsRed = lsR - (lsG * 0.58 + lsB * 0.42)
+
+                    // Detect leaked dark old-lip corner crease OR ghosted old-lip tint outside outerLipPolygon
+                    let darkDrop = lsL - gL
+                    let darkT = min(max((darkDrop - 0.030) / 0.105, 0.0), 1.0)
+                    let darkScore = darkT * darkT * (3.0 - 2.0 * darkT)
+
+                    let redExcess = gRed - lsRed
+                    let redT = min(max((redExcess - 0.026) / 0.085, 0.0), 1.0)
+                    let redScore = redT * redT * (3.0 - 2.0 * redT)
+
+                    let anomaly = max(darkScore, redScore * 0.88)
+                    if anomaly <= 0.01 { continue }
+
+                    // Smooth C2 spatial envelope: crisp 0.7px border transition -> full heal -> silky outer fade
+                    let innerRamp = min(max(dOut / max(0.7, 0.9 * scale), 0.0), 1.0)
+                    let outerFade = 1.0 - min(max((dOut - effHealMax * 0.42) / max(1.0, effHealMax * 0.58), 0.0), 1.0)
+                    let outerC2 = outerFade * outerFade * outerFade * (outerFade * (outerFade * 6.0 - 15.0) + 10.0)
+                    let healW = min(0.93, anomaly * innerRamp * outerC2)
+
+                    // Preserve subtle local skin micro-texture so healed area never looks flat/plastic
+                    let lN = 0.25 * (
+                        (0.299 * srcCopy[idx - 1] + 0.587 * srcCopy[plane + idx - 1] + 0.114 * srcCopy[2 * plane + idx - 1]) +
+                        (0.299 * srcCopy[idx + 1] + 0.587 * srcCopy[plane + idx + 1] + 0.114 * srcCopy[2 * plane + idx + 1]) +
+                        (0.299 * srcCopy[idx - size] + 0.587 * srcCopy[plane + idx - size] + 0.114 * srcCopy[2 * plane + idx - size]) +
+                        (0.299 * srcCopy[idx + size] + 0.587 * srcCopy[plane + idx + size] + 0.114 * srcCopy[2 * plane + idx + size])
+                    )
+                    let microHF = min(max((gL - lN) * 0.45, -0.012), 0.012)
+                    let tr = min(max(lsR + microHF, 0.0), 1.0)
+                    let tg = min(max(lsG + microHF, 0.0), 1.0)
+                    let tb = min(max(lsB + microHF, 0.0), 1.0)
+
+                    let invW = 1.0 - healW
+                    gen[idx]             = gr * invW + tr * healW
+                    gen[plane + idx]     = gg * invW + tg * healW
+                    gen[2 * plane + idx] = gb * invW + tb * healW
+                } else if hasLipTone {
+                    // Strictly skip open mouth interior (teeth / cavity)
+                    if mouthParted {
+                        if pointInPoly(px, py, innerLipPolygon) { continue }
+                        let dInner = minDistToPoly(px, py, innerLipPolygon)
+                        if dInner < max(1.2, 1.8 * scale) { continue }
+                    }
+                    let dIn = minDistToPoly(px, py, outerLipPolygon)
+                    // Clean muddy grayish-brown old-lip double-shadow along outer vermilion rim & corners
+                    if dIn <= innerRimMax && gL < pureLipL * 0.84 {
+                        let dLC = hypot((px - lcX) / cornerRad, (py - lcY) / (cornerRad * 0.72))
+                        let dRC = hypot((px - rcX) / cornerRad, (py - rcY) / (cornerRad * 0.72))
+                        let nearCorner = (min(dLC, dRC) < 1.15)
+                        let muddyShadow = (pureLipL * 0.84 - gL) / max(0.08, pureLipL * 0.45)
+                        let desatMud = max(0.0, (pureLipRed * 0.75 - gRed) / max(0.05, pureLipRed))
+                        let mudScore = min(1.0, max(muddyShadow * (nearCorner ? 0.95 : 0.72), desatMud * 0.75))
+                        if mudScore > 0.04 {
+                            let rimEnv = 1.0 - min(max(dIn / innerRimMax, 0.0), 1.0)
+                            let rimSmooth = rimEnv * rimEnv * (3.0 - 2.0 * rimEnv)
+                            let cleanW = min(0.76, mudScore * rimSmooth * (nearCorner ? 0.88 : 0.68))
+                            let lumRatio = min(max(max(gL, pureLipL * 0.82) / max(pureLipL, 0.08), 0.78), 1.05)
+                            let cr = min(max(pureLipR * lumRatio, 0.0), 1.0)
+                            let cg = min(max(pureLipG * lumRatio, 0.0), 1.0)
+                            let cb = min(max(pureLipB * lumRatio, 0.0), 1.0)
+                            let invC = 1.0 - cleanW
+                            gen[idx]             = gr * invC + cr * cleanW
+                            gen[plane + idx]     = gg * invC + cg * cleanW
+                            gen[2 * plane + idx] = gb * invC + cb * cleanW
+                        }
+                    } else if dIn > max(1.5, 2.0 * scale) && gL > 0.24 {
+                        // Subtle positive-only micro-clarity strictly inside pure source lip body (zero dark ringing!)
+                        let lAvg = 0.25 * (
+                            (0.299 * srcCopy[idx - 1] + 0.587 * srcCopy[plane + idx - 1] + 0.114 * srcCopy[2 * plane + idx - 1]) +
+                            (0.299 * srcCopy[idx + 1] + 0.587 * srcCopy[plane + idx + 1] + 0.114 * srcCopy[2 * plane + idx + 1]) +
+                            (0.299 * srcCopy[idx - size] + 0.587 * srcCopy[plane + idx - size] + 0.114 * srcCopy[2 * plane + idx - size]) +
+                            (0.299 * srcCopy[idx + size] + 0.587 * srcCopy[plane + idx + size] + 0.114 * srcCopy[2 * plane + idx + size])
+                        )
+                        let hi = max(0.0, gL - lAvg - 0.004)
+                        if hi > 0.0 {
+                            let boost = min(0.032, hi * 0.35)
+                            gen[idx]             = min(1.0, gr + boost)
+                            gen[plane + idx]     = min(1.0, gg + boost)
+                            gen[2 * plane + idx] = min(1.0, gb + boost)
+                        }
+                    }
                 }
             }
         }
@@ -1003,13 +1152,15 @@ enum ImageOps {
                 closed[i] = m
             }
         }
-        let blurRad = max(1, size / 128)
-        let smoothMask = FaceFusionMasker.boxBlurMask(closed, size: size, radius: blurRad)
+        // [v24.4] 1px AA-only feather + strict innerLipPolygon clip (stops 4px dark mouth-cavity bleed onto inner lip rim!)
+        let smoothMask = FaceFusionMasker.boxBlurMask(closed, size: size, radius: 1)
 
         for y in yStart..<yEnd {
+            let py = Float(y) + 0.5
             let row = y * size
             for x in xStart..<xEnd {
                 let i = row + x
+                if useLipPoly && !pointInLipPoly(Float(x) + 0.5, py) { continue }
                 let rawW = min(max(smoothMask[i], 0.0), 1.0)
                 if rawW > 0.015 {
                     let w = rawW * rawW * (3.0 - 2.0 * rawW)
