@@ -1214,9 +1214,9 @@ final class VideoPipeline {
                                             ImageOps.neutralizePreSwapLipCrease(&swapInput256, size: 256, outerLipPolygon: vIn, innerLipPolygon: vIn)
                                         }
                                     }
-                                    if m.face.expression.eyeOpenRatio > 0.45, let lm = parLM68, !lm.leftEye.isEmpty, !lm.rightEye.isEmpty {
-                                        ImageOps.neutralizeFloatingFakeLashes(&swapInput256, size: 256, leftEye: lm.leftEye, rightEye: lm.rightEye, eyeOpenRatio: m.face.expression.eyeOpenRatio)
-                                    }
+                                    // [v24.8] Do NOT erase pre-swap lashes with pale eyelid skin (v24.7's 1.6..5.8px pale-skin paint faded
+                                    // the source lash body and left a pale gap below tall lash tips!). Instead, preserve 100% full lash density
+                                    // into HyperSwap 1A and seal XSeg/Selfie lash-tip holes cleanly in the upper-eyelid mask lock below.
 
                                     let swapRes256: ([Float], [Float]?)? = {
                                         if let ok = try? hSwap.swap(targetPlanarRGB: swapInput256) { return ok }
@@ -1436,7 +1436,7 @@ final class VideoPipeline {
                                             let lipPoly: [CGPoint] = (lm68 != nil && !lm68!.innerLips.isEmpty)
                                                 ? lm68!.innerLips.map { CGPoint(x: $0.x * meshScale, y: $0.y * meshScale) }
                                                 : m.face.innerMouthPoints.map { activeToFace.apply($0) }
-                                            ImageOps.restoreNaturalMouthInterior(orig: activeOrig, gen: &face, innerMouthMask: mouthMask, size: outSize, innerLipPolygon: lipPoly)
+                                            ImageOps.restoreNaturalMouthInterior(orig: activeOrig, gen: &face, innerMouthMask: mouthMask, size: outSize, innerLipPolygon: lipPoly, sourceLipMode: !options.useVideoMouth)
                                         }
                                         // [v24.3] User-Selectable Lip Mode:
                                         // ON  (useVideoMouth=true):  100% solid video lips/corners/gloss + 35% source lip tint + corner-dot eraser (v24.2).
@@ -1680,7 +1680,7 @@ final class VideoPipeline {
                                         for y in sy0..<sy1 {
                                             let yn = Float(y) * invSolidS
                                             let dy = (yn - 0.520) / 0.280
-                                            let inEyeY = (yn >= 0.305 && yn <= 0.495)
+                                            let inEyeY = (yn >= 0.295 && yn <= 0.495)
                                             let inBrowY = (yn >= 0.24 && yn <= 0.34)
                                             let row = y * outSize
                                             for x in sx0..<sx1 {
@@ -1695,17 +1695,20 @@ final class VideoPipeline {
                                                 // Covers the upper eyelid (yn 0.305..0.495) using occSoft so XSeg/Selfie false-eyelash pinholes
                                                 // NEVER let tall original fake lashes float detached above the swapped upper lashline,
                                                 // while real thick bangs/hands/glasses (occSoft <= 0.52) still cut cleanly!
-                                                let eyeOccRef = max(occFree, occSoft[idx] * 0.92)
-                                                if inEyeY && eyeOccRef > 0.50 && cur < 0.995 {
-                                                    let dlx = (xn - 0.345) / 0.152
-                                                    let dly = (yn - 0.398) / 0.092
-                                                    let drx = (xn - 0.655) / 0.152
-                                                    let dry = (yn - 0.398) / 0.092
+                                                // [v24.8] Expanded Upper-Eyelid & Full-Lash Solidity Lock (yn 0.295..0.495):
+                                                // Seals XSeg/Selfie false-eyelash cutouts across the entire lash arc so tall original fake lashes
+                                                // NEVER bleed through or float detached above the swapped eyelid, while real thick bangs/hands still cut cleanly!
+                                                let eyeOccRef = max(occFree, occSoft[idx] * 0.95)
+                                                if inEyeY && eyeOccRef > 0.42 && cur < 0.995 {
+                                                    let dlx = (xn - 0.345) / 0.156
+                                                    let dly = (yn - 0.394) / 0.098
+                                                    let drx = (xn - 0.655) / 0.156
+                                                    let dry = (yn - 0.394) / 0.098
                                                     let er2 = min(dlx * dlx + dly * dly, drx * drx + dry * dry)
                                                     if er2 < 1.0 {
-                                                        let et = min(max((eyeOccRef - 0.50) / 0.28, 0.0), 1.0)
+                                                        let et = min(max((eyeOccRef - 0.42) / 0.26, 0.0), 1.0)
                                                         let eGate = et * et * (3.0 - 2.0 * et)
-                                                        let eBoost = (1.0 - er2 * 0.72) * 0.95 * eGate
+                                                        let eBoost = (1.0 - er2 * 0.65) * 0.98 * eGate
                                                         cur = min(1.0, cur + (1.0 - cur) * eBoost)
                                                         activeMask[idx] = cur
                                                     }
