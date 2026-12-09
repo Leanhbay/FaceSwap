@@ -1201,7 +1201,19 @@ final class VideoPipeline {
                                         parBiRegion = prevBiRegionCache[m.targetIndex]
                                         parBiMouth = prevBiMouthCache[m.targetIndex]
                                     }
-                                    if runMesh478, let lmDet = landmarker68 {
+                                    // [v24.6] When using Source-Photo Lips (useVideoMouth == false), run face_mesh_478 first (~1.2ms while XSeg/BiSeNet run in parallel)
+                                    // and neutralize ONLY narrow dark lip-parting creases & corner-liner wings in swapInput256 BEFORE HyperSwap 1A sees them!
+                                    if !options.useVideoMouth {
+                                        if runMesh478, let lmDet = landmarker68 {
+                                            parLM68 = lmDet.detect(planarRGB: origSnap256, size: 256)
+                                        }
+                                        if let lm = parLM68, !lm.outerLips.isEmpty {
+                                            ImageOps.neutralizePreSwapLipCrease(&swapInput256, size: 256, outerLipPolygon: lm.outerLips, innerLipPolygon: lm.innerLips)
+                                        } else if !m.face.innerMouthPoints.isEmpty {
+                                            let vIn = m.face.innerMouthPoints.map { to256.apply($0) }
+                                            ImageOps.neutralizePreSwapLipCrease(&swapInput256, size: 256, outerLipPolygon: vIn, innerLipPolygon: vIn)
+                                        }
+                                    } else if runMesh478, let lmDet = landmarker68 {
                                         aneGroup.enter()
                                         aneQueue.async {
                                             parLM68 = lmDet.detect(planarRGB: origSnap256, size: 256)

@@ -770,6 +770,200 @@ enum ImageOps {
         }
     }
 
+    /// [v24.6] Pre-Swap Pose & Expression-Invariant Dark-Valley Lip-Crease & Corner-Liner Neutralizer:
+    /// Runs ONLY on the `swapInput256` copy BEFORE `HyperSwap 1A` (never modifies `orig256`).
+    /// Uses the current frame's 3D lip polygons (`outerLipPolygon`, `innerLipPolygon`) oriented along the true mouth tilt angle
+    /// to detect narrow 1-3px dark valleys (Douyin black lip-parting liner & horizontal black corner wings) and softly lift them
+    /// toward natural surrounding lip/cheek tone while 100% preserving teeth, wide-open mouth depth, lip gloss, and all facial expressions!
+    static func neutralizePreSwapLipCrease(_ img: inout [Float],
+                                           size: Int,
+                                           outerLipPolygon: [CGPoint],
+                                           innerLipPolygon: [CGPoint]) {
+        let plane = size * size
+        guard img.count == plane * 3, outerLipPolygon.count >= 6 else { return }
+
+        var tMinX = Float.greatestFiniteMagnitude, tMaxX = -Float.greatestFiniteMagnitude
+        var tMinY = Float.greatestFiniteMagnitude, tMaxY = -Float.greatestFiniteMagnitude
+        var lcX: Float = 0, lcY: Float = 0, rcX: Float = 0, rcY: Float = 0
+        for p in outerLipPolygon {
+            let px = Float(p.x), py = Float(p.y)
+            if px < tMinX { tMinX = px; lcX = px; lcY = py }
+            if px > tMaxX { tMaxX = px; rcX = px; rcY = py }
+            if py < tMinY { tMinY = py }
+            if py > tMaxY { tMaxY = py }
+        }
+        let tWidth = max(12.0, tMaxX - tMinX)
+        let cy = (tMinY + tMaxY) * 0.5
+
+        // Mouth roll-invariant perpendicular unit vector (nx, ny) pointing "downward" across the lip seam
+        let mdx = rcX - lcX, mdy = rcY - lcY
+        let mLen = max(1.0, hypot(mdx, mdy))
+        let perpX = -mdy / mLen
+        let perpY =  mdx / mLen
+
+        let hasInner = innerLipPolygon.count >= 6
+        var inMinY = Float.greatestFiniteMagnitude, inMaxY = -Float.greatestFiniteMagnitude
+        if hasInner {
+            for p in innerLipPolygon {
+                let py = Float(p.y)
+                if py < inMinY { inMinY = py }
+                if py > inMaxY { inMaxY = py }
+            }
+        }
+        let innerH = hasInner ? max(0.0, inMaxY - inMinY) : 0.0
+        let openRatio = innerH / tWidth
+        // Center seam gate: 1.0 when closed/pursed/gentle-smile, tapers smoothly to 0.0 when laughing/talking wide open!
+        let centerGate = 1.0 - min(max((openRatio - 0.13) / 0.15, 0.0), 1.0)
+
+        func pointInPoly(_ px: Float, _ py: Float, _ poly: [CGPoint]) -> Bool {
+            var inside = false
+            var j = poly.count - 1
+            for i in 0..<poly.count {
+                let xi = Float(poly[i].x), yi = Float(poly[i].y)
+                let xj = Float(poly[j].x), yj = Float(poly[j].y)
+                if ((yi > py) != (yj > py)) && (px < (xj - xi) * (py - yi) / ((yj - yi) + 1e-6) + xi) {
+                    inside.toggle()
+                }
+                j = i
+            }
+            return inside
+        }
+
+        func minDistToPoly(_ px: Float, _ py: Float, _ poly: [CGPoint]) -> Float {
+            var best2: Float = Float.greatestFiniteMagnitude
+            let n = poly.count
+            for k in 0..<n {
+                let a = poly[k], b = poly[(k + 1) % n]
+                let ax = Float(a.x), ay = Float(a.y)
+                let bx = Float(b.x), by = Float(b.y)
+                let vx = bx - ax, vy = by - ay
+                let len2 = vx * vx + vy * vy
+                let t = len2 > 1e-4 ? min(max(((px - ax) * vx + (py - ay) * vy) / len2, 0.0), 1.0) : 0.0
+                let dx = px - (ax + t * vx), dy = py - (ay + t * vy)
+                let d2 = dx * dx + dy * dy
+                if d2 < best2 { best2 = d2 }
+            }
+            return sqrt(best2)
+        }
+
+        let scale = Float(size) / 256.0
+        let seamRad = max(2.2, 3.2 * scale)
+        let cornerRad = max(3.5, 4.8 * scale)
+        let pad = Int(ceil(cornerRad + 4.0))
+        let bx0 = max(4, Int(tMinX) - pad)
+        let bx1 = min(size - 5, Int(tMaxX) + pad)
+        let by0 = max(4, Int(tMinY) - pad)
+        let by1 = min(size - 5, Int(tMaxY) + pad)
+        guard bx1 > bx0 && by1 > by0 else { return }
+
+        let src = img
+        @inline(__always)
+        func sampleRGB(_ fx: Float, _ fy: Float) -> (Float, Float, Float) {
+            let sx = min(max(Int(fx.rounded()), 0), size - 1)
+            let sy = min(max(Int(fy.rounded()), 0), size - 1)
+            let idx = sy * size + sx
+            return (src[idx], src[plane + idx], src[2 * plane + idx])
+        }
+
+        let off1 = max(2.0, 2.2 * scale)
+        let off2 = max(3.0, 3.4 * scale)
+
+        for y in by0...by1 {
+            let py = Float(y) + 0.5
+            let row = y * size
+            for x in bx0...bx1 {
+                let px = Float(x) + 0.5
+                let idx = row + x
+                let r = src[idx], g = src[plane + idx], b = src[2 * plane + idx]
+                let lum = 0.299 * r + 0.587 * g + 0.114 * b
+
+                // Never touch bright white/ivory teeth or bright specular lip gloss
+                let maxC = max(r, max(g, b)), minC = min(r, min(g, b))
+                let sat = maxC > 1e-4 ? (maxC - minC) / maxC : 0.0
+                if lum > 0.42 && sat < 0.22 { continue }
+
+                let insideOut = pointInPoly(px, py, outerLipPolygon)
+                let dLC = hypot(px - lcX, py - lcY)
+                let dRC = hypot(px - rcX, py - rcY)
+                let dCorner = min(dLC, dRC)
+
+                if insideOut {
+                    let distSeam = hasInner ? minDistToPoly(px, py, innerLipPolygon) : abs(py - cy)
+                    if distSeam > seamRad && dCorner > cornerRad { continue }
+
+                    // Horizontal zone gate: corners stay 100% active even when smiling/parted; center obeys centerGate
+                    let u = min(max((px - tMinX) / tWidth, 0.0), 1.0)
+                    let cornerProx = max(1.0 - min(u / 0.28, 1.0), 1.0 - min((1.0 - u) / 0.28, 1.0))
+                    let zoneGate = max(centerGate, cornerProx * cornerProx * (3.0 - 2.0 * cornerProx))
+                    if zoneGate <= 0.02 { continue }
+
+                    // Perpendicular vertical dark-valley check (straddling +-2.2px and +-3.4px across the lip seam)
+                    let t1 = sampleRGB(px - perpX * off1, py - perpY * off1)
+                    let t2 = sampleRGB(px - perpX * off2, py - perpY * off2)
+                    let b1 = sampleRGB(px + perpX * off1, py + perpY * off1)
+                    let b2 = sampleRGB(px + perpX * off2, py + perpY * off2)
+                    let topR = 0.5 * (t1.0 + t2.0), topG = 0.5 * (t1.1 + t2.1), topB = 0.5 * (t1.2 + t2.2)
+                    let botR = 0.5 * (b1.0 + b2.0), botG = 0.5 * (b1.1 + b2.1), botB = 0.5 * (b1.2 + b2.2)
+                    let topL = 0.299 * topR + 0.587 * topG + 0.114 * topB
+                    let botL = 0.299 * botR + 0.587 * botG + 0.114 * botB
+                    // Require BOTH above and below to be brighter than this pixel (true narrow 1-3px dark valley, NOT wide cavity!)
+                    let minSideL = min(topL, botL)
+                    let surrL = 0.5 * (topL + botL)
+                    let valleyDrop = minSideL - lum
+                    if valleyDrop <= 0.035 { continue }
+
+                    let vt = min(max((valleyDrop - 0.035) / 0.125, 0.0), 1.0)
+                    let valleyS = vt * vt * (3.0 - 2.0 * vt)
+                    let seamEnv = 1.0 - min(max(distSeam / seamRad, 0.0), 1.0)
+                    let cornerEnv = 1.0 - min(max(dCorner / cornerRad, 0.0), 1.0)
+                    let spatial = max(seamEnv * seamEnv * (3.0 - 2.0 * seamEnv), cornerEnv * cornerEnv * (3.0 - 2.0 * cornerEnv))
+
+                    // Soft warm-rose parting tone (84% of surrounding lip brightness -> keeps natural expression, erases pitch-black ink line!)
+                    let surrR = 0.5 * (topR + botR)
+                    let surrG = 0.5 * (topG + botG)
+                    let surrB = 0.5 * (topB + botB)
+                    let shade: Float = (surrL > 0.35) ? 0.84 : 0.90
+                    let targetR = min(1.0, surrR * shade)
+                    let targetG = min(1.0, surrG * shade)
+                    let targetB = min(1.0, surrB * shade)
+
+                    let w = min(0.88, valleyS * spatial * zoneGate * 0.92)
+                    let invW = 1.0 - w
+                    img[idx]             = r * invW + targetR * w
+                    img[plane + idx]     = g * invW + targetG * w
+                    img[2 * plane + idx] = b * invW + targetB * w
+                } else if dCorner < cornerRad {
+                    // Strictly outside left/right corner tips: erase extended black horizontal Douyin corner wings!
+                    let t1 = sampleRGB(px - perpX * off1, py - perpY * off1)
+                    let t2 = sampleRGB(px - perpX * off2, py - perpY * off2)
+                    let b1 = sampleRGB(px + perpX * off1, py + perpY * off1)
+                    let b2 = sampleRGB(px + perpX * off2, py + perpY * off2)
+                    let topR = 0.5 * (t1.0 + t2.0), topG = 0.5 * (t1.1 + t2.1), topB = 0.5 * (t1.2 + t2.2)
+                    let botR = 0.5 * (b1.0 + b2.0), botG = 0.5 * (b1.1 + b2.1), botB = 0.5 * (b1.2 + b2.2)
+                    let topL = 0.299 * topR + 0.587 * topG + 0.114 * topB
+                    let botL = 0.299 * botR + 0.587 * botG + 0.114 * botB
+                    let minSideL = min(topL, botL)
+                    let valleyDrop = minSideL - lum
+                    if valleyDrop <= 0.032 { continue }
+
+                    let vt = min(max((valleyDrop - 0.032) / 0.110, 0.0), 1.0)
+                    let valleyS = vt * vt * (3.0 - 2.0 * vt)
+                    let cT = 1.0 - min(max(dCorner / cornerRad, 0.0), 1.0)
+                    let cornerEnv = cT * cT * (3.0 - 2.0 * cT)
+
+                    let surrR = 0.5 * (topR + botR) * 0.96
+                    let surrG = 0.5 * (topG + botG) * 0.96
+                    let surrB = 0.5 * (topB + botB) * 0.96
+                    let w = min(0.92, valleyS * cornerEnv * 0.95)
+                    let invW = 1.0 - w
+                    img[idx]             = r * invW + surrR * w
+                    img[plane + idx]     = g * invW + surrG * w
+                    img[2 * plane + idx] = b * invW + surrB * w
+                }
+            }
+        }
+    }
+
     /// [v24.5] Natural Soft-Border Source Lips + Warm Inner-Lip Seam Cleaner (useVideoMouth == false):
     /// 1) Leaves the outer lip vermilion gradient 100% soft & natural (ZERO painted polygon halo/outline!).
     /// 2) Gently softens ONLY genuine dark stray corner extensions strictly outside left/right corner tips.
