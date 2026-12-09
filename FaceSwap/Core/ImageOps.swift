@@ -611,7 +611,7 @@ enum ImageOps {
                                           innerLipPolygon: [CGPoint]) {
         let plane = size * size
         guard orig.count == plane * 3, gen.count == plane * 3, outerLipPolygon.count >= 8 else { return }
-        _ = innerLipPolygon
+        let hasInner = innerLipPolygon.count >= 6
 
         var minX = Float.greatestFiniteMagnitude, maxX = -Float.greatestFiniteMagnitude
         var minY = Float.greatestFiniteMagnitude, maxY = -Float.greatestFiniteMagnitude
@@ -654,9 +654,8 @@ enum ImageOps {
             return sqrt(best2)
         }
 
-        // 1. [v24.10] Sample perioral skin ring (outside lips) AND inner lip body separately;
-        //    wider horizontal corner-clear box (+0.26*mouthW) completely erases wider source mouth corners (zero round corner dots!).
-        let featherRad = max(6.5, min(11.0, Float(size) * 0.0205))
+        // 1. [v24.12] Tight silky feather (4.5px) around lip border — NEVER stamps orig's gray perioral shadow onto gen skin!
+        let featherRad = max(3.8, min(6.2, Float(size) * 0.0105))
         let expandCorner = max(12.0, mouthW * 0.26)
         let bx0 = max(2, Int(minX - expandCorner - featherRad - 2))
         let bx1 = min(size - 3, Int(maxX + expandCorner + featherRad + 2))
@@ -702,10 +701,10 @@ enum ImageOps {
         let skinShiftG: Float = skinCnt > 6 ? min(max((gSkinG - oSkinG) / skinCnt, -0.09), 0.09) : 0.0
         let skinShiftB: Float = skinCnt > 6 ? min(max((gSkinB - oSkinB) / skinCnt, -0.09), 0.09) : 0.0
 
-        // Gentle 35% lip tint harmonization so video lips carry the swapped face's natural lip warmth/tone
-        let lipShiftR: Float = lipCnt > 6 ? min(max(((gLipR - oLipR) / lipCnt) * 0.35, -0.045), 0.045) : 0.0
-        let lipShiftG: Float = lipCnt > 6 ? min(max(((gLipG - oLipG) / lipCnt) * 0.35, -0.045), 0.045) : 0.0
-        let lipShiftB: Float = lipCnt > 6 ? min(max(((gLipB - oLipB) / lipCnt) * 0.35, -0.045), 0.045) : 0.0
+        // [v24.12] Subtle 18% outer-lip tint harmonization (fades to 0 near inner lip edge for zero color-step noise on 1080p teeth!)
+        let lipShiftR: Float = lipCnt > 6 ? min(max(((gLipR - oLipR) / lipCnt) * 0.18, -0.028), 0.028) : 0.0
+        let lipShiftG: Float = lipCnt > 6 ? min(max(((gLipG - oLipG) / lipCnt) * 0.18, -0.028), 0.028) : 0.0
+        let lipShiftB: Float = lipCnt > 6 ? min(max(((gLipB - oLipB) / lipCnt) * 0.18, -0.028), 0.028) : 0.0
 
         let oSkinL: Float = skinCnt > 6 ? (0.299 * oSkinR + 0.587 * oSkinG + 0.114 * oSkinB) / skinCnt : 0.55
 
@@ -721,9 +720,13 @@ enum ImageOps {
         let cornerClearRx = max(14.5, mouthW * 0.28)
         let cornerClearRy = max(9.5, mouthW * 0.18)
 
-        // 2. Composite 100% solid inside outerLipPolygon + wide corner-clear ellipses (erases 100% of wider source mouth-corner dimples!),
-        //    then feather smoothly over skin-matched perioral skin.
-        let solidMargin = max(2.4, Float(size) * 0.0050)
+        // 2. [v24.12] Zero-Gray-Halo Lip Composite + Surgical Dark-Corner-Dot Eraser:
+        //    - Inside lips: crisp video lips with subtle tint that fades to 0 near innerLipPolygon (zero teeth-edge noise!).
+        //    - Outside lips: tight 0.8px border + 4.5px silky feather with anti-dark-halo lift (NEVER darkens gen's clean skin!).
+        //    - Outside corners (dc < 1.0): ONLY replaces genuine dark HyperSwap corner dots (gLum < adaptedLum - 0.012)
+        //      instead of stamping a wide gray orig skin patch around the mouth!
+        let solidMargin = max(0.8, Float(size) * 0.0018)
+        let innerFadeBand = max(3.5, Float(size) * 0.008)
         for y in by0...by1 {
             let py = Float(y) + 0.5
             let row = y * size
@@ -731,45 +734,75 @@ enum ImageOps {
                 let px = Float(x) + 0.5
                 let inside = pointInPoly(px, py, outerLipPolygon)
                 let distOut: Float = inside ? 0.0 : minDistToPoly(px, py, outerLipPolygon)
-                // Smooth horizontal corner-dot eraser ellipses centered slightly outward of left & right video lip corners
                 let dLC = hypot((px - (lcX - cornerClearRx * 0.22)) / cornerClearRx, (py - lcY) / cornerClearRy)
                 let dRC = hypot((px - (rcX + cornerClearRx * 0.22)) / cornerClearRx, (py - rcY) / cornerClearRy)
                 let dc = min(dLC, dRC)
-                let cornerBoost = (dc < 1.0) ? ((1.0 - dc * dc) * max(10.5, mouthW * 0.18)) : 0.0
-                let effMargin = solidMargin + cornerBoost
-                if distOut >= effMargin + featherRad { continue }
-
-                let w: Float
-                if distOut <= effMargin {
-                    w = 1.0 // 100% SOLID single-layer video lip, border, corners, teeth & gloss (zero stray corner dot!)
-                } else {
-                    let t = 1.0 - (distOut - effMargin) / featherRad
-                    w = t * t * t * (t * (t * 6.0 - 15.0) + 10.0) // C2 quintic invisible skin feather!
-                }
+                let inLipFeather = (distOut < solidMargin + featherRad)
+                let inCornerZone = (!inside && dc < 1.0)
+                if !inLipFeather && !inCornerZone { continue }
 
                 let idx = row + x
                 let or = orig[idx], og = orig[plane + idx], ob = orig[2 * plane + idx]
+                let gr = gen[idx],  gg = gen[plane + idx],  gb = gen[2 * plane + idx]
                 let oLum = 0.299 * or + 0.587 * og + 0.114 * ob
+                let gLum = 0.299 * gr + 0.587 * gg + 0.114 * gb
 
-                let tr: Float, tg: Float, tb: Float
+                var tr: Float, tg: Float, tb: Float
+                var w: Float = 0.0
+
                 if inside {
-                    // Preserve crisp dark creases & bright gloss/teeth while applying gentle lip tint harmonization
-                    let lipToneW = min(max((oLum - 0.18) / 0.25, 0.0), 1.0) * min(max((0.86 - oLum) / 0.14, 0.0), 1.0)
+                    w = 1.0
+                    let dIn: Float = hasInner ? (pointInPoly(px, py, innerLipPolygon) ? 0.0 : minDistToPoly(px, py, innerLipPolygon)) : innerFadeBand
+                    let innerMute = min(max((dIn - 1.2) / innerFadeBand, 0.0), 1.0)
+                    let lipToneW = min(max((oLum - 0.18) / 0.25, 0.0), 1.0) * min(max((0.86 - oLum) / 0.14, 0.0), 1.0) * innerMute
                     tr = min(max(or + lipShiftR * lipToneW, 0.0), 1.0)
                     tg = min(max(og + lipShiftG * lipToneW, 0.0), 1.0)
                     tb = min(max(ob + lipShiftB * lipToneW, 0.0), 1.0)
                 } else {
-                    // Smooth perioral skin outside lip border -> adapt directly to gen's skin tone!
-                    let skinW = min(max((oLum - oSkinL * 0.42) / max(oSkinL * 0.35, 0.08), 0.0), 1.0)
+                    // Adapted skin color matching gen's clean perioral skin tone (never darker/grayer than gen!)
+                    let skinW = min(max((oLum - oSkinL * 0.35) / max(oSkinL * 0.30, 0.08), 0.0), 1.0)
                     tr = min(max(or + skinShiftR * skinW, 0.0), 1.0)
                     tg = min(max(og + skinShiftG * skinW, 0.0), 1.0)
                     tb = min(max(ob + skinShiftB * skinW, 0.0), 1.0)
+                    let tLum = 0.299 * tr + 0.587 * tg + 0.114 * tb
+
+                    if inLipFeather {
+                        if distOut <= solidMargin {
+                            w = 1.0
+                        } else {
+                            let t = 1.0 - (distOut - solidMargin) / featherRad
+                            w = t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+                        }
+                        // Anti-Gray-Halo Guard on outer perioral skin: never let orig's lip-border shadow darken gen's clean skin!
+                        if distOut > solidMargin && tLum < gLum && tLum > 0.12 {
+                            let lift = min(1.08, gLum / tLum)
+                            let liftBlend = min(1.0, (distOut - solidMargin) / max(1.5, featherRad * 0.55))
+                            let effLift = 1.0 + (lift - 1.0) * liftBlend
+                            tr = min(1.0, tr * effLift)
+                            tg = min(1.0, tg * effLift)
+                            tb = min(1.0, tb * effLift)
+                        }
+                    }
+
+                    // Surgical dark-corner-dot eraser: ONLY erases pixels where gen has a stray dark corner dot (gLum < tLum - 0.012)!
+                    if inCornerZone {
+                        let dotDrop = tLum - gLum
+                        if dotDrop > 0.012 {
+                            let dt = min(max((dotDrop - 0.012) / 0.045, 0.0), 1.0)
+                            let ct = 1.0 - dc
+                            let cEnv = ct * ct * (3.0 - 2.0 * ct)
+                            let dotW = (dt * dt * (3.0 - 2.0 * dt)) * cEnv * 0.98
+                            w = max(w, dotW)
+                        }
+                    }
                 }
 
-                let invW = 1.0 - w
-                gen[idx]             = gen[idx]             * invW + tr * w
-                gen[plane + idx]     = gen[plane + idx]     * invW + tg * w
-                gen[2 * plane + idx] = gen[2 * plane + idx] * invW + tb * w
+                if w > 0.004 {
+                    let invW = 1.0 - w
+                    gen[idx]             = gr * invW + tr * w
+                    gen[plane + idx]     = gg * invW + tg * w
+                    gen[2 * plane + idx] = gb * invW + tb * w
+                }
             }
         }
     }
@@ -893,7 +926,11 @@ enum ImageOps {
 
                 if insideOut {
                     let distSeam = hasInner ? minDistToPoly(px, py, innerLipPolygon) : abs(py - cy)
-                    if distSeam > seamRad && dCorner > cornerRad { continue }
+                    let distOut = minDistToPoly(px, py, outerLipPolygon)
+                    // [v24.12] Also softly flatten high-contrast original upper-lip border (py < cy, distOut <= 2.6*scale)
+                    // on swapInput256 so HyperSwap 1A NEVER echoes a faint ghost of the original video's upper lip!
+                    let inUpperBorder = (py < cy && distOut <= max(2.2, 2.8 * scale))
+                    if distSeam > seamRad && dCorner > cornerRad && !inUpperBorder { continue }
 
                     let u = min(max((px - tMinX) / tWidth, 0.0), 1.0)
                     let cornerProx = max(1.0 - min(u / 0.30, 1.0), 1.0 - min((1.0 - u) / 0.30, 1.0))
@@ -919,7 +956,8 @@ enum ImageOps {
                     let valleyS = vt * vt * (3.0 - 2.0 * vt)
                     let seamEnv = 1.0 - min(max(distSeam / seamRad, 0.0), 1.0)
                     let cornerEnv = 1.0 - min(max(dCorner / cornerRad, 0.0), 1.0)
-                    let spatial = max(seamEnv * seamEnv * (3.0 - 2.0 * seamEnv), cornerEnv * cornerEnv * (3.0 - 2.0 * cornerEnv))
+                    let borderEnv: Float = inUpperBorder ? (1.0 - min(max(distOut / max(2.2, 2.8 * scale), 0.0), 1.0)) * 0.78 : 0.0
+                    let spatial = max(max(seamEnv * seamEnv * (3.0 - 2.0 * seamEnv), cornerEnv * cornerEnv * (3.0 - 2.0 * cornerEnv)), borderEnv)
 
                     let surrR = 0.5 * (topR + botR) * 0.99
                     let surrG = 0.5 * (topG + botG) * 0.99
@@ -1296,8 +1334,7 @@ enum ImageOps {
         guard bw > 2 && bh > 2 else { return }
 
         var rawCarve = [Float](repeating: 0, count: bw * bh)
-        let wideOpen = innerH > Float(size) * 0.042
-        let vInsetTop = useVideoMouth ? 0.0 : min(innerH * 0.13, 2.4 * scale)
+        let wideOpen = innerH > Float(size) * 0.036
 
         for y in by0...by1 {
             let py = Float(y) + 0.5
@@ -1307,10 +1344,10 @@ enum ImageOps {
                 let px = Float(x) + 0.5
                 let lx = x - bx0
 
-                // Keep outer mouth corners (u < 0.16 or u > 0.84) at 0% carve so corner-dot eraser stays 100% locked!
+                // Keep outer mouth corners (u < 0.15 or u > 0.85) at 0% carve so corner-dot eraser stays 100% locked!
                 let u = min(max((px - outMinX) / mouthW, 0.0), 1.0)
-                let cL = min(max((u - 0.16) / 0.10, 0.0), 1.0)
-                let cR = min(max((0.84 - u) / 0.10, 0.0), 1.0)
+                let cL = min(max((u - 0.15) / 0.09, 0.0), 1.0)
+                let cR = min(max((0.85 - u) / 0.09, 0.0), 1.0)
                 let cornerGuard = min(cL * cL * (3.0 - 2.0 * cL), cR * cR * (3.0 - 2.0 * cR))
                 if cornerGuard <= 0.01 { continue }
 
@@ -1318,31 +1355,31 @@ enum ImageOps {
                 let dEdge = minDistToPoly(px, py, innerLipPolygon)
 
                 if useVideoMouth {
-                    // ON mode: carve teeth + inner mouth opening + 2.2px inner wet-lip edges in the center -> 100% raw 1080p HD!
+                    // [v24.12] ON mode: clean tight 0.6..2.0px cutout over teeth + wet inner lip edge (zero 512px/1080p speckle!)
                     let sd: Float = insideIn ? -dEdge : dEdge
-                    let solidR = 1.6 * scale
-                    let fadeR = 3.8 * scale
+                    let solidR = 0.6 * scale
+                    let fadeR = 2.0 * scale
                     if sd <= fadeR {
-                        let t = 1.0 - min(max((sd - solidR) / max(0.8, fadeR - solidR), 0.0), 1.0)
+                        let t = 1.0 - min(max((sd - solidR) / max(0.6, fadeR - solidR), 0.0), 1.0)
                         let s = t * t * (3.0 - 2.0 * t)
                         rawCarve[ly * bw + lx] = s * cornerGuard
                     }
                 } else {
-                    // OFF mode (preserveInnerMouth): carve strictly on white/ivory teeth + wide-open interior
-                    // while protecting the fuller source upper & lower lips 100%!
-                    if !insideIn { continue }
-                    if py < inMinY + vInsetTop { continue }
+                    // [v24.12] OFF mode: detect BOTH bright & shaded upper/lower teeth by low redness (redness < 0.068)
+                    // with ZERO top clipping so upper teeth right under the upper lip are 100% crisp native 1080p!
+                    if !insideIn && dEdge > 0.8 * scale { continue }
                     let idx = row + x
                     let oR = orig[idx], oG = orig[plane + idx], oB = orig[2 * plane + idx]
                     let oLum = 0.299 * oR + 0.587 * oG + 0.114 * oB
                     let maxC = max(oR, max(oG, oB)), minC = min(oR, min(oG, oB))
                     let sat = maxC > 1e-4 ? (maxC - minC) / maxC : 0.0
+                    let redness = oR - (oG * 0.55 + oB * 0.45)
 
-                    let isTeeth = (oLum > 0.42 && sat < 0.25)
-                    let isDeepCavity = (wideOpen && dEdge >= 1.2 * scale && oLum < 0.34)
-                    if isTeeth || isDeepCavity {
-                        let edgeRamp = min(1.0, dEdge / max(0.8, 1.4 * scale))
-                        let toothBoost: Float = isTeeth ? 1.0 : edgeRamp
+                    let isTeeth = (oLum > 0.28 && sat < 0.27 && redness < 0.068)
+                    let isInnerCavity = (insideIn && oLum < 0.27 && redness < 0.065 && (wideOpen || dEdge >= 0.8 * scale))
+                    if isTeeth || isInnerCavity {
+                        let edgeRamp: Float = insideIn ? min(1.0, (dEdge + 0.4 * scale) / max(0.8, 1.2 * scale)) : 0.55
+                        let toothBoost: Float = isTeeth ? (insideIn ? 1.0 : 0.65) : edgeRamp
                         rawCarve[ly * bw + lx] = toothBoost * cornerGuard
                     }
                 }

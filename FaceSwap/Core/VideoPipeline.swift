@@ -1437,12 +1437,14 @@ final class VideoPipeline {
                                         if options.glassesReflection {
                                             CinemaVFXEngine.preserveGlassesReflection(orig: activeOrig, gen: &face, size: outSize)
                                         }
-                                        if options.preserveInnerMouth {
+                                        // [v24.12] Skip pre-temporal 512px restoreNaturalMouthInterior whenever 68-pt innerLips are present
+                                        // (carveNativeInnerMouthMask handles teeth & inner mouth at true native 1080p right before pasteBack
+                                        //  with ZERO temporal optical-flow blur and ZERO faint orig-lip bleed!).
+                                        let hasNativeMouthCutout = (lm68 != nil && !lm68!.outerLips.isEmpty && !lm68!.innerLips.isEmpty)
+                                        if options.preserveInnerMouth && !options.useVideoMouth && !hasNativeMouthCutout {
                                             let mouthMask: [Float]? = cachedMouth256.map { outSize == 256 ? $0 : FaceFusionMasker.resizeMask($0, fromSize: 256, toSize: outSize) }
-                                            let lipPoly: [CGPoint] = (lm68 != nil && !lm68!.innerLips.isEmpty)
-                                                ? lm68!.innerLips.map { CGPoint(x: $0.x * meshScale, y: $0.y * meshScale) }
-                                                : m.face.innerMouthPoints.map { activeToFace.apply($0) }
-                                            ImageOps.restoreNaturalMouthInterior(orig: activeOrig, gen: &face, innerMouthMask: mouthMask, size: outSize, innerLipPolygon: lipPoly, sourceLipMode: !options.useVideoMouth)
+                                            let lipPoly: [CGPoint] = m.face.innerMouthPoints.map { activeToFace.apply($0) }
+                                            ImageOps.restoreNaturalMouthInterior(orig: activeOrig, gen: &face, innerMouthMask: mouthMask, size: outSize, innerLipPolygon: lipPoly, sourceLipMode: true)
                                         }
                                         // [v24.3] User-Selectable Lip Mode:
                                         // ON  (useVideoMouth=true):  100% solid video lips/corners/gloss + 35% source lip tint + corner-dot eraser (v24.2).
@@ -1531,8 +1533,8 @@ final class VideoPipeline {
                                         // Smoothly melts cheek-to-chin skin link with zero faint transition line!
                                         // [v24.9] Wide Silky Cheek-Jaw-Chin Feather (15px+9px outer, 7px+4px occSoft at 512px):
                                         // Melts both sides of the chin & jawline seamlessly with zero visible skin-tone transition line!
-                                        let fOut1 = outSize >= 512 ? 15 : 8
-                                        let fOut2 = outSize >= 512 ? 9 : 5
+                                        let fOut1 = outSize >= 512 ? 19 : 10
+                                        let fOut2 = outSize >= 512 ? 11 : 6
                                         let fOcc1 = outSize >= 512 ? 7 : 4
                                         let fOcc2 = outSize >= 512 ? 4 : 2
                                         let outerSilky = FaceFusionMasker.boxBlurMask(
@@ -1629,12 +1631,14 @@ final class VideoPipeline {
                                                 let dx = (xnD - (0.50 + yawRadShift)) / yawRx
                                                 let rad = sqrt(dx * dx + dy2)
 
-                                                // [v24.11] Clean bright lower-cheek/chin skin starts transitioning at rad=0.46..0.70
-                                                // while dark hair (oLum <= 0.34) & eyebrow band stay 100% razor-sharp on sharpVal!
+                                                // [v24.12] Continuous C2 skin-luminance ramp (ZERO binary oLum==0.34 jump -> eliminates noisy gray jaw/chin fringe!):
+                                                // Clean cheek/chin skin transitions smoothly to occLowerSoft while dark hair (oLum < 0.24) stays 1px crisp!
                                                 let oR = activeOrig[i], oG = activeOrig[occPlane + i], oB = activeOrig[2 * occPlane + i]
                                                 let oLumD = 0.299 * oR + 0.587 * oG + 0.114 * oB
-                                                let isCleanSkin = (oLumD > 0.34 && oR >= oB * 0.98)
-                                                let skinLowerW: Float = isCleanSkin ? lowerFaceW : 0.0
+                                                let lT = min(max((oLumD - 0.24) / 0.18, 0.0), 1.0)
+                                                let wT = min(max((oR / max(oB, 0.01) - 0.94) / 0.08, 0.0), 1.0)
+                                                let skinRamp = (lT * lT * (3.0 - 2.0 * lT)) * (wT * wT * (3.0 - 2.0 * wT))
+                                                let skinLowerW: Float = skinRamp * lowerFaceW
                                                 let radStart: Float = 0.66 - 0.20 * skinLowerW
                                                 let radSpan: Float  = 0.22 + 0.04 * skinLowerW
                                                 let rt = min(max((rad - radStart) / radSpan, 0.0), 1.0)

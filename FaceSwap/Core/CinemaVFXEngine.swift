@@ -1312,10 +1312,10 @@ extension CinemaVFXEngine {
             let gR = gen[i], gG = gen[plane + i], gB = gen[2 * plane + i]
             let gLum = 0.299 * gR + 0.587 * gG + 0.114 * gB
             if gLum < 0.20 || gLum > 0.97 { continue }
-            let sw: Float = min(1.0, (oLum - 0.30) / 0.16)
-            rawDR[i] = min(max(oR - gR, -0.18), 0.22) * sw
-            rawDG[i] = min(max(oG - gG, -0.18), 0.22) * sw
-            rawDB[i] = min(max(oB - gB, -0.18), 0.22) * sw
+            let sw: Float = min(1.0, (oLum - 0.28) / 0.16)
+            rawDR[i] = min(max(oR - gR, -0.24), 0.26) * sw
+            rawDG[i] = min(max(oG - gG, -0.24), 0.26) * sw
+            rawDB[i] = min(max(oB - gB, -0.24), 0.26) * sw
             skinW[i] = sw
         }
         var smDR = [Float](), smDG = [Float](), smDB = [Float](), smSW = [Float]()
@@ -1423,54 +1423,51 @@ extension CinemaVFXEngine {
                             let dxR = (xn - dynCX) / dynRX
                             let dyR = (yn - 0.50) / 0.38
                             let radR = sqrt(dxR * dxR + dyR * dyR)
-                            // [v24.11] Start lower-cheek & chin skin-tone harmonization earlier (radR 0.46..0.82)
-                            // so gen's skin color converges 100% to orig BEFORE activeMask drops -> ZERO diagonal cheek/chin seam!
-                            let jawStart: Float = (yn > 0.48) ? 0.46 : 0.70
-                            let pt = min(max((radR - jawStart) / 0.36, 0.0), 1.0)
+                            // [v24.12] Continuous C2 Skin-Gate + Wide Silky Cheek/Jaw/Chin Harmonization:
+                            // Eliminates every binary oLum threshold jump along chin shadows -> ZERO noisy gray fringe!
+                            let jawStart: Float = (yn > 0.46) ? 0.40 : 0.60
+                            let pt = min(max((radR - jawStart) / 0.42, 0.0), 1.0)
                             let perimRing = pt * pt * (3.0 - 2.0 * pt)
                             let effRim = max(rimBand, perimRing * 1.00) * rimAllowed
 
-                            // 1) Apply the 42px spatially-smoothed skin delta (matches outer cheek, jaw & chin skin tone seamlessly!)
+                            // Continuous skin gate: 0.0 on dark hair (oLum <= 0.24), smoothly ramps to 1.0 on skin (oLum >= 0.42)
+                            let slT = min(max((oLum - 0.24) / 0.18, 0.0), 1.0)
+                            let swT = min(max((oR / max(oB, 0.01) - 0.94) / 0.08, 0.0), 1.0)
+                            let skinGate = (slT * slT * (3.0 - 2.0 * slT)) * (swT * swT * (3.0 - 2.0 * swT))
+
+                            // 1) Apply the 51px spatially-smoothed skin delta (matches outer cheek blush, jaw & chin seamlessly!)
                             let wDen = smSW[i]
-                            if wDen > 0.06 && effRim > 0.01 {
+                            if wDen > 0.05 && effRim > 0.01 {
                                 let invDen = 1.0 / wDen
-                                let lfR = min(max(smDR[i] * invDen, -0.18), 0.22)
-                                let lfG = min(max(smDG[i] * invDen, -0.18), 0.22)
-                                let lfB = min(max(smDB[i] * invDen, -0.18), 0.22)
-                                let airW = min(1.0, effRim * (yn > 0.54 ? 1.00 : 0.92))
+                                let lfR = min(max(smDR[i] * invDen, -0.24), 0.26)
+                                let lfG = min(max(smDG[i] * invDen, -0.24), 0.26)
+                                let lfB = min(max(smDB[i] * invDen, -0.24), 0.26)
+                                let airW = min(1.0, effRim * (yn > 0.48 ? 1.00 : 0.94))
                                 nr = min(max(nr + lfR * airW, 0.0), 1.0)
                                 ng = min(max(ng + lfG * airW, 0.0), 1.0)
                                 nb = min(max(nb + lfB * airW, 0.0), 1.0)
                             }
-                            // 2) [v24.10] Precision Anti-Dark-Rim Guard on Cheeks, Jaw & Chin:
-                            //    Erases any dark jawline/chin contour shadow from HyperSwap (oLum - postLum > 0.012)
-                            //    strictly on clean bright orig skin (oLum > 0.34) so zero dark rim remains around cheeks & chin!
+                            // 2) [v24.12] Continuous Anti-Dark-Rim Guard on Cheeks, Jaw & Chin (zero binary jump!)
                             let postLum = 0.299 * nr + 0.587 * ng + 0.114 * nb
                             let streakDrop = oLum - postLum
-                            if oLum > 0.34 && oR >= oB * 0.99 && streakDrop > 0.012 && effRim > 0.02 {
-                                let dt = min(max((streakDrop - 0.012) / 0.048, 0.0), 1.0)
-                                let streakW = (dt * dt * (3.0 - 2.0 * dt)) * min(1.0, effRim * 1.25) * 0.98
+                            if skinGate > 0.01 && streakDrop > 0.010 && effRim > 0.02 {
+                                let dt = min(max((streakDrop - 0.010) / 0.045, 0.0), 1.0)
+                                let streakW = (dt * dt * (3.0 - 2.0 * dt)) * min(1.0, effRim * 1.25) * 0.96 * skinGate
                                 nr = nr * (1.0 - streakW) + oR * streakW
                                 ng = ng * (1.0 - streakW) + oG * streakW
                                 nb = nb * (1.0 - streakW) + oB * streakW
                             }
-                            // 3) [v24.11] Zero-Seam Clean-Skin Cheek-to-Chin Melt (meltCap = 0.92 on lower cheeks/chin):
-                            //    Strictly gated on genuine clean bright skin (oLum > 0.35, oR >= oB*0.98) so dark hair NEVER bleeds
-                            //    into the cheeks, while lower-cheek & chin skin tones converge 100% invisibly with ZERO diagonal line!
-                            let chinT = min(max((yn - 0.46) / 0.20, 0.0), 1.0)
+                            // 3) [v24.12] Continuous Zero-Noise Cheek-to-Chin Melt (uses smooth skinGate — ZERO gray outline!)
+                            let chinT = min(max((yn - 0.44) / 0.22, 0.0), 1.0)
                             let chinSmooth = chinT * chinT * (3.0 - 2.0 * chinT)
-                            let meltCap: Float = 0.64 + 0.28 * chinSmooth
-                            if oLum > 0.35 && oR >= oB * 0.98 && m < meltCap {
-                                let st = min(max((meltCap - m) / max(0.44, meltCap - 0.04), 0.0), 1.0)
+                            let meltCap: Float = 0.68 + 0.26 * chinSmooth
+                            if skinGate > 0.01 && m < meltCap {
+                                let st = min(max((meltCap - m) / max(0.46, meltCap - 0.04), 0.0), 1.0)
                                 let sCurve = st * st * (3.0 - 2.0 * st)
-                                let meltW = (st * 0.40 + sCurve * 0.60) * 0.95 * rimAllowed
-                                let mR = nr * (1.0 - meltW) + oR * meltW
-                                let mG = ng * (1.0 - meltW) + oG * meltW
-                                let mB = nb * (1.0 - meltW) + oB * meltW
-                                let mL = 0.299 * mR + 0.587 * mG + 0.114 * mB
-                                if mL >= min(postLum, oLum) - 0.008 {
-                                    nr = mR; ng = mG; nb = mB
-                                }
+                                let meltW = (st * 0.42 + sCurve * 0.58) * 0.94 * rimAllowed * skinGate
+                                nr = nr * (1.0 - meltW) + oR * meltW
+                                ng = ng * (1.0 - meltW) + oG * meltW
+                                nb = nb * (1.0 - meltW) + oB * meltW
                             }
                         }
 
