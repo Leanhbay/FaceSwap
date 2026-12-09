@@ -252,30 +252,45 @@ def squeeze_rank6_onnx(onnx_path: str, sample_inputs) -> str:
     """
     Core ML strictly requires tensor rank <= 5.
     LivePortrait's warping_spade.onnx creates temporary rank-6 tensors [1, 22, ...] (batch=1)
-    inside dense_motion_network. This pass fixes static input shapes, infers all shapes, and
-    rewrites every rank-6 tensor [1, d1, d2, d3, d4, d5] to its exact 5D equivalent [d1, d2, d3, d4, d5].
+    inside dense_motion_network. This pass fixes static input shapes, folds dynamic Shape chains
+    when possible, infers ALL ranks (including symbolic dims), and rewrites every rank-6 tensor
+    [1, d1, d2, d3, d4, d5] to its exact 5D equivalent [d1, d2, d3, d4, d5].
     """
     model = onnx.load(onnx_path)
     g = model.graph
 
-    # 1) Fix static batch=1 input shapes so shape_inference resolves every intermediate tensor
+    # 1) Fix static batch=1 input shapes
+    input_shape_dict = {}
     for inp, sample in zip(g.input, sample_inputs):
         dims = inp.type.tensor_type.shape.dim
         del dims[:]
-        for d in sample.shape:
+        sh = [int(d) for d in sample.shape]
+        input_shape_dict[inp.name] = sh
+        for d in sh:
             dim = dims.add()
-            dim.dim_value = int(d)
+            dim.dim_value = d
+
+    # Optional onnxsim constant-folding (turns Shape->Gather->Concat into static shapes!)
+    try:
+        import onnxsim
+        model, check = onnxsim.simplify(model, overwrite_input_shapes=input_shape_dict)
+        print(f"    [Rank6->5] onnxsim simplified (ok={check})", flush=True)
+    except Exception as e:
+        print(f"    [Rank6->5] onnxsim skipped ({e}), using pure onnx shape_inference", flush=True)
 
     model = shape_inference.infer_shapes(model)
     g = model.graph
 
-    def extract_shapes(graph):
+    def extract_shapes_and_ranks(graph):
         smap = {}
+        rmap = {}
         for vi in list(graph.input) + list(graph.value_info) + list(graph.output):
             if vi.type.HasField("tensor_type") and vi.type.tensor_type.HasField("shape"):
+                dims = vi.type.tensor_type.shape.dim
+                rmap[vi.name] = len(dims)
                 vals = []
                 ok = True
-                for d in vi.type.tensor_type.shape.dim:
+                for d in dims:
                     if d.HasField("dim_value") and d.dim_value > 0:
                         vals.append(int(d.dim_value))
                     else:
@@ -285,16 +300,17 @@ def squeeze_rank6_onnx(onnx_path: str, sample_inputs) -> str:
                     smap[vi.name] = tuple(vals)
         for init in graph.initializer:
             smap[init.name] = tuple(int(x) for x in init.dims)
-        return smap
+            rmap[init.name] = len(init.dims)
+        return smap, rmap
 
-    shapes = extract_shapes(g)
-    squeezed = {name for name, sh in shapes.items() if len(sh) == 6 and sh[0] == 1}
+    shapes, ranks = extract_shapes_and_ranks(g)
+    # Catch EVERY rank-6 tensor, even if some non-batch dim is symbolic!
+    squeezed = {name for name, r in ranks.items() if r == 6}
     if not squeezed:
         return onnx_path
 
     print(f"    [Rank6->5] Squeezing {len(squeezed)} rank-6 batch=1 tensors in {os.path.basename(onnx_path)}", flush=True)
 
-    # Constant value lookup (initializers + Constant nodes)
     const_vals = {}
     for init in g.initializer:
         const_vals[init.name] = numpy_helper.to_array(init)
@@ -345,6 +361,21 @@ def squeeze_rank6_onnx(onnx_path: str, sample_inputs) -> str:
                 return
         node.attribute.append(helper.make_attribute(name, [int(x) for x in vals]))
 
+    def slice_shape_vec_drop0(shape_tensor_name, prefix):
+        """Returns a 1D tensor dropping element 0 from a 6-element shape vector."""
+        if shape_tensor_name in const_vals:
+            v = [int(x) for x in np.atleast_1d(const_vals[shape_tensor_name])]
+            if len(v) == 6:
+                return add_int64_init(v[1:], prefix), []
+        counter[0] += 1
+        out_s = f"__r5_{prefix}_s_{counter[0]}"
+        starts = add_int64_init([1], f"{prefix}_st")
+        ends = add_int64_init([6], f"{prefix}_en")
+        sl_node = helper.make_node("Slice", [shape_tensor_name, starts, ends], [out_s])
+        return out_s, [sl_node]
+
+    opset_ver = max((imp.version for imp in model.opset_import if imp.domain in ("", "ai.onnx")), default=16)
+
     new_nodes = []
     for node in g.node:
         op = node.op_type
@@ -359,7 +390,7 @@ def squeeze_rank6_onnx(onnx_path: str, sample_inputs) -> str:
 
         # --- Entering or staying in 6D ---
         if out_is_6d:
-            target_5d = list(shapes[out0][1:])
+            target_5d = list(shapes[out0][1:]) if out0 in shapes else None
 
             if op == "Constant":
                 arr = const_vals[out0][0]
@@ -367,24 +398,45 @@ def squeeze_rank6_onnx(onnx_path: str, sample_inputs) -> str:
                 continue
 
             if op in ("Reshape", "Expand"):
-                sh_name = add_int64_init(target_5d, op.lower())
-                new_nodes.append(helper.make_node(op, [node.input[0], sh_name], [out0], name=node.name))
+                if target_5d is not None:
+                    sh_name = add_int64_init(target_5d, op.lower())
+                    new_nodes.append(helper.make_node(op, [node.input[0], sh_name], [out0], name=node.name))
+                else:
+                    sh_name, extra = slice_shape_vec_drop0(node.input[1], op.lower())
+                    new_nodes.extend(extra)
+                    new_nodes.append(helper.make_node(op, [node.input[0], sh_name], [out0], name=node.name))
                 continue
 
             if op == "Unsqueeze":
-                # Input is 5D [1, ...], output was 6D [1, ...] -> rewrite directly as 5D Reshape!
-                sh_name = add_int64_init(target_5d, "unsq_reshape")
-                new_nodes.append(helper.make_node("Reshape", [node.input[0], sh_name], [out0], name=node.name))
+                if target_5d is not None:
+                    sh_name = add_int64_init(target_5d, "unsq_reshape")
+                    new_nodes.append(helper.make_node("Reshape", [node.input[0], sh_name], [out0], name=node.name))
+                else:
+                    # Dynamic fallback: Squeeze dim 0 -> Unsqueeze (axis - 1), strictly <= 5D!
+                    axes = get_attr(node, "axes")
+                    if axes is None and len(node.input) >= 2 and node.input[1] in const_vals:
+                        axes = [int(x) for x in np.atleast_1d(const_vals[node.input[1]])]
+                    norm_axes = [a + 6 if a < 0 else a for a in (axes or [0])]
+                    if norm_axes == [0]:
+                        new_nodes.append(helper.make_node("Identity", [node.input[0]], [out0], name=node.name))
+                    else:
+                        shifted = [a - 1 for a in norm_axes if a > 0]
+                        counter[0] += 1
+                        tmp_sq = f"__r5_sq_{counter[0]}"
+                        if opset_ver >= 13:
+                            ax0 = add_int64_init([0], "sq0")
+                            new_nodes.append(helper.make_node("Squeeze", [node.input[0], ax0], [tmp_sq]))
+                            ax_new = add_int64_init(shifted, "unsq_new")
+                            new_nodes.append(helper.make_node("Unsqueeze", [tmp_sq, ax_new], [out0], name=node.name))
+                        else:
+                            new_nodes.append(helper.make_node("Squeeze", [node.input[0]], [tmp_sq], axes=[0]))
+                            new_nodes.append(helper.make_node("Unsqueeze", [tmp_sq], [out0], axes=shifted, name=node.name))
                 continue
 
             if op == "Tile":
-                reps = const_vals.get(node.input[1])
-                if reps is not None and len(reps) == 6:
-                    r_name = add_int64_init(list(reps[1:]), "tile_rep")
-                    new_nodes.append(helper.make_node("Tile", [node.input[0], r_name], [out0], name=node.name))
-                else:
-                    sh_name = add_int64_init(target_5d, "tile_exp")
-                    new_nodes.append(helper.make_node("Expand", [node.input[0], sh_name], [out0], name=node.name))
+                r_name, extra = slice_shape_vec_drop0(node.input[1], "tile_rep")
+                new_nodes.extend(extra)
+                new_nodes.append(helper.make_node("Tile", [node.input[0], r_name], [out0], name=node.name))
                 continue
 
             if op == "Concat":
@@ -409,9 +461,8 @@ def squeeze_rank6_onnx(onnx_path: str, sample_inputs) -> str:
                 continue
 
             if op == "Slice":
-                # Rewrite Slice axes if provided
                 if len(node.input) >= 4 and node.input[3] in const_vals:
-                    axes = [int(a) - 1 if int(a) > 0 else int(a) for a in const_vals[node.input[3]]]
+                    axes = [int(a) - 1 if int(a) > 0 else int(a) for a in np.atleast_1d(const_vals[node.input[3]])]
                     node.input[3] = add_int64_init(axes, "slice_axes")
                 new_nodes.append(node)
                 continue
@@ -439,8 +490,6 @@ def squeeze_rank6_onnx(onnx_path: str, sample_inputs) -> str:
             if axes is not None:
                 shifted = [a - 1 if a > 0 else a for a in axes]
                 out_sh = shapes.get(out0)
-                # e.g. [1, 22, 16, 64, 64, 3] reduce axis=1 keepdims=0 -> [1, 16, 64, 64, 3]
-                # On 5D [22, 16, 64, 64, 3], reduce axis=0 keepdims=1 -> [1, 16, 64, 64, 3] directly!
                 if keepdims == 0 and out_sh is not None and len(out_sh) == 5 and out_sh[0] == 1 and shifted == [0]:
                     new_keepdims = 1
                     need_reshape = False
@@ -474,12 +523,12 @@ def squeeze_rank6_onnx(onnx_path: str, sample_inputs) -> str:
     del g.value_info[:]
     model = shape_inference.infer_shapes(model)
 
-    # Verify zero rank > 5 tensors remain
-    remaining_6d = [k for k, v in extract_shapes(model.graph).items() if len(v) > 5]
+    _, final_ranks = extract_shapes_and_ranks(model.graph)
+    remaining_6d = [(k, r) for k, r in final_ranks.items() if r > 5]
     if remaining_6d:
         print(f"    [WARN] Remaining rank>5 tensors: {remaining_6d[:10]}", flush=True)
     else:
-        print(f"    [Rank6->5] Verified 0 tensors with rank > 5!", flush=True)
+        print("    [Rank6->5] Verified 0 tensors with rank > 5!", flush=True)
 
     tmp_path = os.path.join(tempfile.gettempdir(), f"r5_{os.path.basename(onnx_path)}")
     onnx.save(model, tmp_path)
