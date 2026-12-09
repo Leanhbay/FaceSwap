@@ -33,7 +33,7 @@ jobs:
           find FaceSwap -type f \( -name "H" -o -name "F" -o -name "G" \) -size -10c -print -delete
           rm -rf tools/__pycache__ FaceSwap/UI/Face3DPreviewView.swift
           for f in CinemaVFXEngine.swift Models.swift ProTrackerAndWorkflow.swift VideoPipeline.swift LivePortraitMouthEngine.swift; do
-            [ -f "FaceSwap/$f" ] && mv -f "FaceSwap/$f" "FaceSwap/Core/$f"
+            if [ -f "FaceSwap/$f" ]; then mv -f "FaceSwap/$f" "FaceSwap/Core/$f"; fi
           done
 
       - name: Setup Python 3.11
