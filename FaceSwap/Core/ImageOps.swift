@@ -770,10 +770,11 @@ enum ImageOps {
         }
     }
 
-    /// [v24.4] Clean Single-Layer Source-Lip De-Ghosting & Contour Lock (useVideoMouth == false):
-    /// Keeps 100% source-photo lips (color, fullness, texture & 3D lighting) driven by the video's exact expression,
-    /// while mathematically erasing HyperSwap's leaked dark old-lip corner creases & faint double-lip rim outside
-    /// `outerLipPolygon`, cleaning muddy shadow ghosting on the outer vermilion border, and preserving crisp 512px sharpness!
+    /// [v24.5] Natural Soft-Border Source Lips + Warm Inner-Lip Seam Cleaner (useVideoMouth == false):
+    /// 1) Leaves the outer lip vermilion gradient 100% soft & natural (ZERO painted polygon halo/outline!).
+    /// 2) Gently softens ONLY genuine dark stray corner extensions strictly outside left/right corner tips.
+    /// 3) Smoothly warms & lifts the harsh dark/crinkled brownish-black parting line between upper & lower lips
+    ///    while keeping teeth, gloss, and 100% source-photo lip texture crisp and natural!
     static func warpSourceLipsToVideoContour(orig: [Float],
                                              gen: inout [Float],
                                              size: Int,
@@ -795,7 +796,6 @@ enum ImageOps {
         let lcX = tMinX, rcX = tMaxX
         let tWidth = max(16.0, tMaxX - tMinX)
         let tHeight = max(8.0, tMaxY - tMinY)
-        let cx = (tMinX + tMaxX) * 0.5
         let cy = (tMinY + tMaxY) * 0.5
 
         let hasInner = innerLipPolygon.count >= 6
@@ -807,7 +807,8 @@ enum ImageOps {
                 if py > inMaxY { inMaxY = py }
             }
         }
-        let mouthParted = hasInner && ((inMaxY - inMinY) > Float(size) * 0.018)
+        let innerH = hasInner ? max(0.0, inMaxY - inMinY) : 0.0
+        let wideOpen = hasInner && (innerH > Float(size) * 0.048)
 
         func pointInPoly(_ px: Float, _ py: Float, _ poly: [CGPoint]) -> Bool {
             var inside = false
@@ -841,19 +842,20 @@ enum ImageOps {
         }
 
         let scale = Float(size) / 512.0
-        let skinRingInner = max(4.0, 7.5 * scale)
-        let skinRingOuter = max(8.0, 15.0 * scale)
-        let pad = Int(ceil(skinRingOuter + 3.0))
+        let pad = Int(ceil(max(6.0, 11.0 * scale)))
         let bx0 = max(2, Int(tMinX) - pad)
         let bx1 = min(size - 3, Int(tMaxX) + pad)
         let by0 = max(2, Int(tMinY) - pad)
         let by1 = min(size - 3, Int(tMaxY) + pad)
         guard bx1 > bx0 && by1 > by0 else { return }
 
-        // 1. Sample 4-quadrant clean perioral skin (Top/Bottom/Left/Right) AND pure source-lip body
-        var qR: [Float] = [0, 0, 0, 0], qG: [Float] = [0, 0, 0, 0], qB: [Float] = [0, 0, 0, 0], qC: [Float] = [0, 0, 0, 0]
-        var sR: Float = 0, sG: Float = 0, sB: Float = 0, sC: Float = 0
+        // 1. Sample pure source-lip body AND clean left/right cheek skin strictly beside the corners
         var lipR: Float = 0, lipG: Float = 0, lipB: Float = 0, lipC: Float = 0
+        var lSkinR: Float = 0, lSkinG: Float = 0, lSkinB: Float = 0, lSkinC: Float = 0
+        var rSkinR: Float = 0, rSkinG: Float = 0, rSkinB: Float = 0, rSkinC: Float = 0
+
+        let skinInner = max(4.0, 6.5 * scale)
+        let skinOuter = max(8.0, 13.0 * scale)
 
         for y in stride(from: by0, through: by1, by: 2) {
             let py = Float(y) + 0.5
@@ -863,57 +865,49 @@ enum ImageOps {
                 let i = row + x
                 let r = gen[i], g = gen[plane + i], b = gen[2 * plane + i]
                 let lum = 0.299 * r + 0.587 * g + 0.114 * b
-                let insideOut = pointInPoly(px, py, outerLipPolygon)
-                if insideOut {
-                    if mouthParted && pointInPoly(px, py, innerLipPolygon) { continue }
-                    let dIn = minDistToPoly(px, py, outerLipPolygon)
+                if pointInPoly(px, py, outerLipPolygon) {
+                    if hasInner && innerH > Float(size) * 0.015 && pointInPoly(px, py, innerLipPolygon) { continue }
                     let redness = r - (g * 0.58 + b * 0.42)
-                    if dIn >= max(1.5, 2.2 * scale) && lum > 0.28 && lum < 0.84 && redness > 0.075 {
+                    if lum > 0.30 && lum < 0.84 && redness > 0.075 {
                         lipR += r; lipG += g; lipB += b; lipC += 1
                     }
-                } else {
-                    let dOut = minDistToPoly(px, py, outerLipPolygon)
-                    if dOut >= skinRingInner && dOut <= skinRingOuter && lum > 0.22 && lum < 0.94 {
-                        sR += r; sG += g; sB += b; sC += 1
-                        let dx = (px - cx) / max(1.0, tWidth * 0.5)
-                        let dy = (py - cy) / max(1.0, tHeight * 0.5)
-                        let qi: Int
-                        if abs(dx) >= abs(dy) {
-                            qi = (dx < 0) ? 2 : 3 // Left / Right cheek skin
-                        } else {
-                            qi = (dy < 0) ? 0 : 1 // Philtrum / Chin skin
-                        }
-                        qR[qi] += r; qG[qi] += g; qB[qi] += b; qC[qi] += 1
+                } else if abs(py - lcY) < tHeight * 0.55 || abs(py - rcY) < tHeight * 0.55 {
+                    let dL = hypot(px - lcX, py - lcY)
+                    let dR = hypot(px - rcX, py - rcY)
+                    if px < lcX && dL >= skinInner && dL <= skinOuter && lum > 0.24 && lum < 0.94 {
+                        lSkinR += r; lSkinG += g; lSkinB += b; lSkinC += 1
+                    } else if px > rcX && dR >= skinInner && dR <= skinOuter && lum > 0.24 && lum < 0.94 {
+                        rSkinR += r; rSkinG += g; rSkinB += b; rSkinC += 1
                     }
                 }
             }
         }
-        guard sC >= 8 else { return }
-        let avgSR = sR / sC, avgSG = sG / sC, avgSB = sB / sC
-        for q in 0..<4 {
-            if qC[q] >= 3 {
-                qR[q] /= qC[q]; qG[q] /= qC[q]; qB[q] /= qC[q]
-            } else {
-                qR[q] = avgSR; qG[q] = avgSG; qB[q] = avgSB
-            }
-        }
-        let hasLipTone = (lipC >= 8)
-        let pureLipR = hasLipTone ? (lipR / lipC) : avgSR
-        let pureLipG = hasLipTone ? (lipG / lipC) : avgSG
-        let pureLipB = hasLipTone ? (lipB / lipC) : avgSB
+
+        let hasLip = (lipC >= 8)
+        let pureLipR = hasLip ? (lipR / lipC) : 0.72
+        let pureLipG = hasLip ? (lipG / lipC) : 0.44
+        let pureLipB = hasLip ? (lipB / lipC) : 0.44
         let pureLipL = 0.299 * pureLipR + 0.587 * pureLipG + 0.114 * pureLipB
-        let pureLipRed = pureLipR - (pureLipG * 0.58 + pureLipB * 0.42)
+
+        let hasLSkin = (lSkinC >= 4)
+        let lsR = hasLSkin ? (lSkinR / lSkinC) : 0.75
+        let lsG = hasLSkin ? (lSkinG / lSkinC) : 0.65
+        let lsB = hasLSkin ? (lSkinB / lSkinC) : 0.62
+        let lsL = 0.299 * lsR + 0.587 * lsG + 0.114 * lsB
+
+        let hasRSkin = (rSkinC >= 4)
+        let rsR = hasRSkin ? (rSkinR / rSkinC) : lsR
+        let rsG = hasRSkin ? (rSkinG / rSkinC) : lsG
+        let rsB = hasRSkin ? (rSkinB / rSkinC) : lsB
+        let rsL = 0.299 * rsR + 0.587 * rsG + 0.114 * rsB
 
         let srcCopy = gen
-        let baseHealMax = max(3.5, 6.5 * scale)
-        let cornerRad = max(5.5, tWidth * 0.155)
-        let cornerBoost = max(2.0, 3.2 * scale)
-        let innerRimMax = max(2.2, 4.2 * scale)
+        let seamBand = max(2.2, 3.8 * scale)
+        let cornerTipRad = max(3.5, 5.8 * scale)
 
-        // 2. Single-pass contour-exact cleanup:
-        //    - Outside outerLipPolygon: erase leaked dark corner creases & faint old-lip shadow/outline into local textured skin.
-        //    - Inside outerLipPolygon (outer rim): lift muddy grayish-brown old-lip double-shadow back to clean source lip tone.
-        //    - Inside lip body: subtle positive-only crispness so 512px source lips stay sharp with ZERO bilinear blur!
+        // 2. Two surgical, ultra-natural passes (ZERO outer-lip polygon outline!):
+        //    Pass A: Strictly inside `outerLipPolygon`, warm & decrinkle harsh dark-brown/black parting line between upper & lower lips.
+        //    Pass B: Strictly outside left/right corner tips (`px < lcX` or `px > rcX`), soften ONLY genuinely dark stray corner dots.
         for y in by0...by1 {
             let py = Float(y) + 0.5
             let row = y * size
@@ -922,106 +916,82 @@ enum ImageOps {
                 let idx = row + x
                 let gr = srcCopy[idx], gg = srcCopy[plane + idx], gb = srcCopy[2 * plane + idx]
                 let gL = 0.299 * gr + 0.587 * gg + 0.114 * gb
-                let gRed = gr - (gg * 0.58 + gb * 0.42)
 
                 let insideOut = pointInPoly(px, py, outerLipPolygon)
-                if !insideOut {
-                    let dOut = minDistToPoly(px, py, outerLipPolygon)
-                    let dLC = hypot((px - lcX) / cornerRad, (py - lcY) / (cornerRad * 0.68))
-                    let dRC = hypot((px - rcX) / cornerRad, (py - rcY) / (cornerRad * 0.68))
-                    let dCorner = min(dLC, dRC)
-                    let effHealMax = baseHealMax + (dCorner < 1.0 ? (1.0 - dCorner) * cornerBoost : 0.0)
-                    if dOut >= effHealMax { continue }
+                if insideOut && hasLip {
+                    // Protect bright white/ivory teeth completely
+                    let maxC = max(gr, max(gg, gb)), minC = min(gr, min(gg, gb))
+                    let sat = maxC > 1e-4 ? (maxC - minC) / maxC : 0.0
+                    if gL > 0.42 && sat < 0.22 { continue }
 
-                    // Smooth directional interpolation of local clean perioral skin
-                    let nx = (px - cx) / max(1.0, tWidth * 0.5)
-                    let ny = (py - cy) / max(1.0, tHeight * 0.5)
-                    let wTop = max(0.0, -ny), wBot = max(0.0, ny)
-                    let wLeft = max(0.0, -nx), wRight = max(0.0, nx)
-                    let wSum = max(1e-4, wTop + wBot + wLeft + wRight)
-                    let lsR = (qR[0] * wTop + qR[1] * wBot + qR[2] * wLeft + qR[3] * wRight) / wSum
-                    let lsG = (qG[0] * wTop + qG[1] * wBot + qG[2] * wLeft + qG[3] * wRight) / wSum
-                    let lsB = (qB[0] * wTop + qB[1] * wBot + qB[2] * wLeft + qB[3] * wRight) / wSum
-                    let lsL = 0.299 * lsR + 0.587 * lsG + 0.114 * lsB
-                    let lsRed = lsR - (lsG * 0.58 + lsB * 0.42)
-
-                    // Detect leaked dark old-lip corner crease OR ghosted old-lip tint outside outerLipPolygon
-                    let darkDrop = lsL - gL
-                    let darkT = min(max((darkDrop - 0.030) / 0.105, 0.0), 1.0)
-                    let darkScore = darkT * darkT * (3.0 - 2.0 * darkT)
-
-                    let redExcess = gRed - lsRed
-                    let redT = min(max((redExcess - 0.026) / 0.085, 0.0), 1.0)
-                    let redScore = redT * redT * (3.0 - 2.0 * redT)
-
-                    let anomaly = max(darkScore, redScore * 0.88)
-                    if anomaly <= 0.01 { continue }
-
-                    // Smooth C2 spatial envelope: crisp 0.7px border transition -> full heal -> silky outer fade
-                    let innerRamp = min(max(dOut / max(0.7, 0.9 * scale), 0.0), 1.0)
-                    let outerFade = 1.0 - min(max((dOut - effHealMax * 0.42) / max(1.0, effHealMax * 0.58), 0.0), 1.0)
-                    let outerC2 = outerFade * outerFade * outerFade * (outerFade * (outerFade * 6.0 - 15.0) + 10.0)
-                    let healW = min(0.93, anomaly * innerRamp * outerC2)
-
-                    // Preserve subtle local skin micro-texture so healed area never looks flat/plastic
-                    let lN = 0.25 * (
-                        (0.299 * srcCopy[idx - 1] + 0.587 * srcCopy[plane + idx - 1] + 0.114 * srcCopy[2 * plane + idx - 1]) +
-                        (0.299 * srcCopy[idx + 1] + 0.587 * srcCopy[plane + idx + 1] + 0.114 * srcCopy[2 * plane + idx + 1]) +
-                        (0.299 * srcCopy[idx - size] + 0.587 * srcCopy[plane + idx - size] + 0.114 * srcCopy[2 * plane + idx - size]) +
-                        (0.299 * srcCopy[idx + size] + 0.587 * srcCopy[plane + idx + size] + 0.114 * srcCopy[2 * plane + idx + size])
-                    )
-                    let microHF = min(max((gL - lN) * 0.45, -0.012), 0.012)
-                    let tr = min(max(lsR + microHF, 0.0), 1.0)
-                    let tg = min(max(lsG + microHF, 0.0), 1.0)
-                    let tb = min(max(lsB + microHF, 0.0), 1.0)
-
-                    let invW = 1.0 - healW
-                    gen[idx]             = gr * invW + tr * healW
-                    gen[plane + idx]     = gg * invW + tg * healW
-                    gen[2 * plane + idx] = gb * invW + tb * healW
-                } else if hasLipTone {
-                    // Strictly skip open mouth interior (teeth / cavity)
-                    if mouthParted {
-                        if pointInPoly(px, py, innerLipPolygon) { continue }
-                        let dInner = minDistToPoly(px, py, innerLipPolygon)
-                        if dInner < max(1.2, 1.8 * scale) { continue }
+                    // Distance to the parting seam between upper & lower lips
+                    let distSeam: Float
+                    if hasInner {
+                        distSeam = minDistToPoly(px, py, innerLipPolygon)
+                    } else {
+                        distSeam = abs(py - cy)
                     }
-                    let dIn = minDistToPoly(px, py, outerLipPolygon)
-                    // Clean muddy grayish-brown old-lip double-shadow along outer vermilion rim & corners
-                    if dIn <= innerRimMax && gL < pureLipL * 0.84 {
-                        let dLC = hypot((px - lcX) / cornerRad, (py - lcY) / (cornerRad * 0.72))
-                        let dRC = hypot((px - rcX) / cornerRad, (py - rcY) / (cornerRad * 0.72))
-                        let nearCorner = (min(dLC, dRC) < 1.15)
-                        let muddyShadow = (pureLipL * 0.84 - gL) / max(0.08, pureLipL * 0.45)
-                        let desatMud = max(0.0, (pureLipRed * 0.75 - gRed) / max(0.05, pureLipRed))
-                        let mudScore = min(1.0, max(muddyShadow * (nearCorner ? 0.95 : 0.72), desatMud * 0.75))
-                        if mudScore > 0.04 {
-                            let rimEnv = 1.0 - min(max(dIn / innerRimMax, 0.0), 1.0)
-                            let rimSmooth = rimEnv * rimEnv * (3.0 - 2.0 * rimEnv)
-                            let cleanW = min(0.76, mudScore * rimSmooth * (nearCorner ? 0.88 : 0.68))
-                            let lumRatio = min(max(max(gL, pureLipL * 0.82) / max(pureLipL, 0.08), 0.78), 1.05)
-                            let cr = min(max(pureLipR * lumRatio, 0.0), 1.0)
-                            let cg = min(max(pureLipG * lumRatio, 0.0), 1.0)
-                            let cb = min(max(pureLipB * lumRatio, 0.0), 1.0)
-                            let invC = 1.0 - cleanW
-                            gen[idx]             = gr * invC + cr * cleanW
-                            gen[plane + idx]     = gg * invC + cg * cleanW
-                            gen[2 * plane + idx] = gb * invC + cb * cleanW
+
+                    // Keep deep open mouth cavity natural when mouth is wide open (> 4.8% height)
+                    if wideOpen && pointInPoly(px, py, innerLipPolygon) && distSeam > max(1.5, 2.2 * scale) {
+                        continue
+                    }
+
+                    if distSeam <= seamBand {
+                        // Detect harsh dark/crinkled black-brown seam between upper & lower lips
+                        let seamTargetL = pureLipL * 0.72
+                        if gL < seamTargetL {
+                            let darkAmt = min(1.0, (seamTargetL - gL) / max(0.10, pureLipL * 0.48))
+                            let dT = 1.0 - min(max(distSeam / seamBand, 0.0), 1.0)
+                            let dSmooth = dT * dT * (3.0 - 2.0 * dT)
+                            // Gentle 3x3 local average to smooth jagged/crinkled dark seam pixels without blurring lip gloss
+                            let avgR = (srcCopy[idx - 1] + srcCopy[idx + 1] + srcCopy[idx - size] + srcCopy[idx + size] + gr * 2.0) / 6.0
+                            let avgG = (srcCopy[plane + idx - 1] + srcCopy[plane + idx + 1] + srcCopy[plane + idx - size] + srcCopy[plane + idx + size] + gg * 2.0) / 6.0
+                            let avgB = (srcCopy[2 * plane + idx - 1] + srcCopy[2 * plane + idx + 1] + srcCopy[2 * plane + idx - size] + srcCopy[2 * plane + idx + size] + gb * 2.0) / 6.0
+                            let smoothMix = min(0.42, darkAmt * dSmooth * 0.48)
+                            let br = gr * (1.0 - smoothMix) + avgR * smoothMix
+                            let bg = gg * (1.0 - smoothMix) + avgG * smoothMix
+                            let bb = gb * (1.0 - smoothMix) + avgB * smoothMix
+
+                            // Warm deep-rose natural parting shade (replaces harsh black/dark-brown seam!)
+                            let liftedL = gL + (seamTargetL - gL) * (0.58 * dSmooth)
+                            let lScale = min(max(liftedL / max(pureLipL, 0.08), 0.48), 0.92)
+                            let warmR = min(1.0, pureLipR * lScale * 1.04)
+                            let warmG = min(1.0, pureLipG * lScale * 0.86)
+                            let warmB = min(1.0, pureLipB * lScale * 0.86)
+
+                            let warmW = min(0.74, darkAmt * dSmooth * 0.82)
+                            let invW = 1.0 - warmW
+                            gen[idx]             = br * invW + warmR * warmW
+                            gen[plane + idx]     = bg * invW + warmG * warmW
+                            gen[2 * plane + idx] = bb * invW + warmB * warmW
                         }
-                    } else if dIn > max(1.5, 2.0 * scale) && gL > 0.24 {
-                        // Subtle positive-only micro-clarity strictly inside pure source lip body (zero dark ringing!)
-                        let lAvg = 0.25 * (
-                            (0.299 * srcCopy[idx - 1] + 0.587 * srcCopy[plane + idx - 1] + 0.114 * srcCopy[2 * plane + idx - 1]) +
-                            (0.299 * srcCopy[idx + 1] + 0.587 * srcCopy[plane + idx + 1] + 0.114 * srcCopy[2 * plane + idx + 1]) +
-                            (0.299 * srcCopy[idx - size] + 0.587 * srcCopy[plane + idx - size] + 0.114 * srcCopy[2 * plane + idx - size]) +
-                            (0.299 * srcCopy[idx + size] + 0.587 * srcCopy[plane + idx + size] + 0.114 * srcCopy[2 * plane + idx + size])
-                        )
-                        let hi = max(0.0, gL - lAvg - 0.004)
-                        if hi > 0.0 {
-                            let boost = min(0.032, hi * 0.35)
-                            gen[idx]             = min(1.0, gr + boost)
-                            gen[plane + idx]     = min(1.0, gg + boost)
-                            gen[2 * plane + idx] = min(1.0, gb + boost)
+                    }
+                } else if !insideOut {
+                    // Strictly outside left or right corner tip ONLY (never touches upper/lower lip borders!)
+                    let isLeftTip = hasLSkin && (px < lcX - 0.5) && (abs(py - lcY) < cornerTipRad * 0.65)
+                    let isRightTip = hasRSkin && (px > rcX + 0.5) && (abs(py - rcY) < cornerTipRad * 0.65)
+                    if isLeftTip || isRightTip {
+                        let dTip = isLeftTip
+                            ? hypot((px - lcX) / cornerTipRad, (py - lcY) / (cornerTipRad * 0.55))
+                            : hypot((px - rcX) / cornerTipRad, (py - rcY) / (cornerTipRad * 0.55))
+                        if dTip < 1.0 {
+                            let skR = isLeftTip ? lsR : rsR
+                            let skG = isLeftTip ? lsG : rsG
+                            let skB = isLeftTip ? lsB : rsB
+                            let skL = isLeftTip ? lsL : rsL
+                            let darkDrop = skL - gL
+                            if darkDrop > 0.080 {
+                                let dt = min(max((darkDrop - 0.080) / 0.14, 0.0), 1.0)
+                                let darkS = dt * dt * (3.0 - 2.0 * dt)
+                                let radial = (1.0 - dTip)
+                                let radSmooth = radial * radial * (3.0 - 2.0 * radial)
+                                let w = min(0.62, darkS * radSmooth * 0.72)
+                                let invW = 1.0 - w
+                                gen[idx]             = gr * invW + skR * w
+                                gen[plane + idx]     = gg * invW + skG * w
+                                gen[2 * plane + idx] = gb * invW + skB * w
+                            }
                         }
                     }
                 }
