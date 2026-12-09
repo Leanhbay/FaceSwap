@@ -10,6 +10,10 @@ Exports 4 lightweight Core ML models for 2.3x Wide-Crop Source-Mouth Retargeting
 
 import argparse
 import os
+import tempfile
+import numpy as np
+import onnx
+from onnx import helper, numpy_helper, shape_inference
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -165,7 +169,6 @@ def patch_5d_interpolate():
             if mode in ("nearest", "nearest-exact"):
                 return upsample_nearest3d_coreml(input, Do, Ho, Wo)
             if mode == "trilinear":
-                # Build normalized [-1, 1] grid and reuse our Core ML-native trilinear sampler
                 ac = bool(align_corners) if align_corners is not None else False
                 if ac:
                     zs = torch.linspace(-1.0, 1.0, Do, device=input.device, dtype=input.dtype)
@@ -245,10 +248,250 @@ def register_onnx2torch_gridsample():
         )
 
 
+def squeeze_rank6_onnx(onnx_path: str, sample_inputs) -> str:
+    """
+    Core ML strictly requires tensor rank <= 5.
+    LivePortrait's warping_spade.onnx creates temporary rank-6 tensors [1, 22, ...] (batch=1)
+    inside dense_motion_network. This pass fixes static input shapes, infers all shapes, and
+    rewrites every rank-6 tensor [1, d1, d2, d3, d4, d5] to its exact 5D equivalent [d1, d2, d3, d4, d5].
+    """
+    model = onnx.load(onnx_path)
+    g = model.graph
+
+    # 1) Fix static batch=1 input shapes so shape_inference resolves every intermediate tensor
+    for inp, sample in zip(g.input, sample_inputs):
+        dims = inp.type.tensor_type.shape.dim
+        del dims[:]
+        for d in sample.shape:
+            dim = dims.add()
+            dim.dim_value = int(d)
+
+    model = shape_inference.infer_shapes(model)
+    g = model.graph
+
+    def extract_shapes(graph):
+        smap = {}
+        for vi in list(graph.input) + list(graph.value_info) + list(graph.output):
+            if vi.type.HasField("tensor_type") and vi.type.tensor_type.HasField("shape"):
+                vals = []
+                ok = True
+                for d in vi.type.tensor_type.shape.dim:
+                    if d.HasField("dim_value") and d.dim_value > 0:
+                        vals.append(int(d.dim_value))
+                    else:
+                        ok = False
+                        break
+                if ok:
+                    smap[vi.name] = tuple(vals)
+        for init in graph.initializer:
+            smap[init.name] = tuple(int(x) for x in init.dims)
+        return smap
+
+    shapes = extract_shapes(g)
+    squeezed = {name for name, sh in shapes.items() if len(sh) == 6 and sh[0] == 1}
+    if not squeezed:
+        return onnx_path
+
+    print(f"    [Rank6->5] Squeezing {len(squeezed)} rank-6 batch=1 tensors in {os.path.basename(onnx_path)}", flush=True)
+
+    # Constant value lookup (initializers + Constant nodes)
+    const_vals = {}
+    for init in g.initializer:
+        const_vals[init.name] = numpy_helper.to_array(init)
+    for n in g.node:
+        if n.op_type == "Constant":
+            for a in n.attribute:
+                if a.name == "value":
+                    const_vals[n.output[0]] = numpy_helper.to_array(a.t)
+
+    # Squeeze any 6D initializers directly
+    for init in list(g.initializer):
+        if init.name in squeezed:
+            arr = numpy_helper.to_array(init)[0]
+            new_init = numpy_helper.from_array(arr, name=init.name)
+            g.initializer.remove(init)
+            g.initializer.append(new_init)
+
+    counter = [0]
+
+    def add_int64_init(vals, prefix):
+        counter[0] += 1
+        name = f"__r5_{prefix}_{counter[0]}"
+        arr = np.array(vals, dtype=np.int64)
+        g.initializer.append(numpy_helper.from_array(arr, name=name))
+        return name
+
+    def get_attr(node, name, default=None):
+        for a in node.attribute:
+            if a.name == name:
+                if a.type == onnx.AttributeProto.INT:
+                    return int(a.i)
+                if a.type == onnx.AttributeProto.INTS:
+                    return [int(x) for x in a.ints]
+        return default
+
+    def set_int_attr(node, name, val):
+        for a in node.attribute:
+            if a.name == name:
+                a.i = int(val)
+                return
+        node.attribute.append(helper.make_attribute(name, int(val)))
+
+    def set_ints_attr(node, name, vals):
+        for a in node.attribute:
+            if a.name == name:
+                del a.ints[:]
+                a.ints.extend([int(x) for x in vals])
+                return
+        node.attribute.append(helper.make_attribute(name, [int(x) for x in vals]))
+
+    new_nodes = []
+    for node in g.node:
+        op = node.op_type
+        out0 = node.output[0] if node.output else ""
+        out_is_6d = out0 in squeezed
+        in_is_6d = [x in squeezed for x in node.input]
+        any_in_6d = any(in_is_6d)
+
+        if not out_is_6d and not any_in_6d:
+            new_nodes.append(node)
+            continue
+
+        # --- Entering or staying in 6D ---
+        if out_is_6d:
+            target_5d = list(shapes[out0][1:])
+
+            if op == "Constant":
+                arr = const_vals[out0][0]
+                new_nodes.append(helper.make_node("Constant", [], [out0], value=numpy_helper.from_array(arr)))
+                continue
+
+            if op in ("Reshape", "Expand"):
+                sh_name = add_int64_init(target_5d, op.lower())
+                new_nodes.append(helper.make_node(op, [node.input[0], sh_name], [out0], name=node.name))
+                continue
+
+            if op == "Unsqueeze":
+                # Input is 5D [1, ...], output was 6D [1, ...] -> rewrite directly as 5D Reshape!
+                sh_name = add_int64_init(target_5d, "unsq_reshape")
+                new_nodes.append(helper.make_node("Reshape", [node.input[0], sh_name], [out0], name=node.name))
+                continue
+
+            if op == "Tile":
+                reps = const_vals.get(node.input[1])
+                if reps is not None and len(reps) == 6:
+                    r_name = add_int64_init(list(reps[1:]), "tile_rep")
+                    new_nodes.append(helper.make_node("Tile", [node.input[0], r_name], [out0], name=node.name))
+                else:
+                    sh_name = add_int64_init(target_5d, "tile_exp")
+                    new_nodes.append(helper.make_node("Expand", [node.input[0], sh_name], [out0], name=node.name))
+                continue
+
+            if op == "Concat":
+                axis = get_attr(node, "axis", 0)
+                if axis > 0:
+                    set_int_attr(node, "axis", axis - 1)
+                new_nodes.append(node)
+                continue
+
+            if op == "Transpose":
+                perm = get_attr(node, "perm")
+                if perm is not None and len(perm) == 6 and perm[0] == 0:
+                    set_ints_attr(node, "perm", [p - 1 for p in perm[1:]])
+                new_nodes.append(node)
+                continue
+
+            if op == "Softmax":
+                axis = get_attr(node, "axis", -1)
+                if axis > 0:
+                    set_int_attr(node, "axis", axis - 1)
+                new_nodes.append(node)
+                continue
+
+            if op == "Slice":
+                # Rewrite Slice axes if provided
+                if len(node.input) >= 4 and node.input[3] in const_vals:
+                    axes = [int(a) - 1 if int(a) > 0 else int(a) for a in const_vals[node.input[3]]]
+                    node.input[3] = add_int64_init(axes, "slice_axes")
+                new_nodes.append(node)
+                continue
+
+            # Elementwise ops (Add, Sub, Mul, Div, Pow, Exp, Neg, Cast, Identity, etc.)
+            new_nodes.append(node)
+            continue
+
+        # --- Exiting 6D (input is 5D squeezed, output is <= 5D) ---
+        if op == "Reshape":
+            if out0 in shapes:
+                sh_name = add_int64_init(list(shapes[out0]), "exit_reshape")
+                new_nodes.append(helper.make_node("Reshape", [node.input[0], sh_name], [out0], name=node.name))
+            else:
+                new_nodes.append(node)
+            continue
+
+        if op in ("ReduceSum", "ReduceMean", "ReduceMax"):
+            keepdims = get_attr(node, "keepdims", 1)
+            axes = get_attr(node, "axes")
+            axes_from_input = False
+            if axes is None and len(node.input) >= 2 and node.input[1] in const_vals:
+                axes = [int(x) for x in np.atleast_1d(const_vals[node.input[1]])]
+                axes_from_input = True
+            if axes is not None:
+                shifted = [a - 1 if a > 0 else a for a in axes]
+                out_sh = shapes.get(out0)
+                # e.g. [1, 22, 16, 64, 64, 3] reduce axis=1 keepdims=0 -> [1, 16, 64, 64, 3]
+                # On 5D [22, 16, 64, 64, 3], reduce axis=0 keepdims=1 -> [1, 16, 64, 64, 3] directly!
+                if keepdims == 0 and out_sh is not None and len(out_sh) == 5 and out_sh[0] == 1 and shifted == [0]:
+                    new_keepdims = 1
+                    need_reshape = False
+                else:
+                    new_keepdims = keepdims
+                    need_reshape = (out_sh is not None)
+
+                tmp_out = f"{out0}__r5_red" if need_reshape else out0
+                if axes_from_input:
+                    ax_name = add_int64_init(shifted, "red_axes")
+                    new_nodes.append(helper.make_node(op, [node.input[0], ax_name], [tmp_out], keepdims=new_keepdims, name=node.name))
+                else:
+                    new_nodes.append(helper.make_node(op, [node.input[0]], [tmp_out], axes=shifted, keepdims=new_keepdims, name=node.name))
+                if need_reshape:
+                    sh_name = add_int64_init(list(out_sh), "red_post_reshape")
+                    new_nodes.append(helper.make_node("Reshape", [tmp_out, sh_name], [out0]))
+                continue
+
+        if op == "Squeeze":
+            if out0 in shapes:
+                sh_name = add_int64_init(list(shapes[out0]), "sq_reshape")
+                new_nodes.append(helper.make_node("Reshape", [node.input[0], sh_name], [out0], name=node.name))
+            else:
+                new_nodes.append(node)
+            continue
+
+        new_nodes.append(node)
+
+    del g.node[:]
+    g.node.extend(new_nodes)
+    del g.value_info[:]
+    model = shape_inference.infer_shapes(model)
+
+    # Verify zero rank > 5 tensors remain
+    remaining_6d = [k for k, v in extract_shapes(model.graph).items() if len(v) > 5]
+    if remaining_6d:
+        print(f"    [WARN] Remaining rank>5 tensors: {remaining_6d[:10]}", flush=True)
+    else:
+        print(f"    [Rank6->5] Verified 0 tensors with rank > 5!", flush=True)
+
+    tmp_path = os.path.join(tempfile.gettempdir(), f"r5_{os.path.basename(onnx_path)}")
+    onnx.save(model, tmp_path)
+    return tmp_path
+
+
 def convert_onnx_to_coreml_fp16(onnx_path: str, out_mlpackage: str, sample_inputs, input_specs, compute_units):
     import onnx2torch
-    print(f"[1/3] Loading ONNX -> PyTorch: {os.path.basename(onnx_path)}", flush=True)
-    torch_model = onnx2torch.convert(onnx_path).eval()
+    clean_onnx = squeeze_rank6_onnx(onnx_path, sample_inputs)
+
+    print(f"[1/3] Loading ONNX -> PyTorch: {os.path.basename(clean_onnx)}", flush=True)
+    torch_model = onnx2torch.convert(clean_onnx).eval()
 
     print("[2/3] Tracing PyTorch graph (FP32)...", flush=True)
     with torch.no_grad():
