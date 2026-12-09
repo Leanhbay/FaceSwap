@@ -887,11 +887,11 @@ enum ImageOps {
             return sqrt(best2)
         }
 
-        // [v24.14] Razor-narrow surgical crease band (2.5px at 256px) — lifts ONLY the 2-3px dark black video-lip line
-        // without ever creating a wide blurry band in the middle of swapInput256!
+        // [v24.15] Precision black-crease band (3.2px at 256px) — completely flattens the dark black video-lip line
+        // before HyperSwap 1A without creating a wide blurry band!
         let scale = Float(size) / 256.0
-        let seamRad = max(2.0, 2.5 * scale)
-        let cornerRad = max(3.6, 4.5 * scale)
+        let seamRad = max(2.8, 3.3 * scale)
+        let cornerRad = max(4.2, 5.2 * scale)
         let pad = Int(ceil(cornerRad + 5.0))
         let bx0 = max(5, Int(tMinX) - pad)
         let bx1 = min(size - 6, Int(tMaxX) + pad)
@@ -954,20 +954,20 @@ enum ImageOps {
                     if min(topL, botL) < 0.16 { continue }
                     let surrL = 0.5 * (topL + botL)
                     let valleyDrop = surrL - lum
-                    if valleyDrop <= 0.024 { continue }
+                    if valleyDrop <= 0.012 { continue }
 
-                    let vt = min(max((valleyDrop - 0.024) / 0.065, 0.0), 1.0)
+                    let vt = min(max((valleyDrop - 0.012) / 0.052, 0.0), 1.0)
                     let valleyS = vt * vt * (3.0 - 2.0 * vt)
                     let seamEnv = 1.0 - min(max(distSeam / seamRad, 0.0), 1.0)
                     let cornerEnv = 1.0 - min(max(dCorner / cornerRad, 0.0), 1.0)
                     let spatial = max(seamEnv * seamEnv * (3.0 - 2.0 * seamEnv), cornerEnv * cornerEnv * (3.0 - 2.0 * cornerEnv))
 
-                    // Lift dark crease to 0.90x surrounding lip brightness (removes black video line while preserving crisp 3D lip contour!)
-                    let targetR = min(1.0, 0.5 * (topR + botR) * 0.91)
-                    let targetG = min(1.0, 0.5 * (topG + botG) * 0.90)
-                    let targetB = min(1.0, 0.5 * (topB + botB) * 0.90)
+                    // [v24.15] Full warm-rosy flattening of the black video-lip crease so HyperSwap 1A NEVER echoes a dark line!
+                    let targetR = min(1.0, 0.5 * (topR + botR) * 0.99)
+                    let targetG = min(1.0, 0.5 * (topG + botG) * 0.97)
+                    let targetB = min(1.0, 0.5 * (topB + botB) * 0.97)
 
-                    let w = min(0.88, valleyS * spatial * zoneGate)
+                    let w = min(0.96, valleyS * spatial * zoneGate)
                     let invW = 1.0 - w
                     img[idx]             = r * invW + targetR * w
                     img[plane + idx]     = g * invW + targetG * w
@@ -1223,25 +1223,47 @@ enum ImageOps {
                     continue
                 }
 
-                // [v24.14] Zero-Blur Source-Lip Micro-Clarity & Residual Orig-Crease Ghost Removal:
-                // 1) NEVER paint flat pureLip color over the center of the two lips (which caused center-lip blur!).
-                //    Only if `orig` has a dark horizontal crease RIGHT ON TOP of pink source upper-lip tissue (py < cy),
-                //    gently lift that 1-2px shadow using `gen`'s own vertical lip neighbors!
+                // [v24.15] True 1D Vertical-Interpolation Black/Brown Lip-Line Eraser (512px):
+                // Completely erases ANY residual dark/black/brown horizontal video-lip line along `innerLipPolygon`
+                // by interpolating from `gen`'s OWN clean rosy upper & lower lip pixels 5..7px directly above & below!
+                // Leaves a super-soft natural rosy lip tint (ZERO black/brown line, ZERO flat paint, ZERO blur)
+                // while 100% protecting real teeth when the mouth is parted!
                 let oR = orig[idx], oG = orig[plane + idx], oB = orig[2 * plane + idx]
-                let oL = 0.299 * oR + 0.587 * oG + 0.114 * oB
-                let gRedness = gr - (gg * 0.55 + gb * 0.45)
-                if !wideOpen && py < cy + 1.5 * scale && distSeam <= max(2.0, 2.6 * scale) && gRedness > 0.07 && oL < 0.34 && gL < pureLipL * 0.86 {
-                    let yUp = max(0, y - max(2, Int(3.0 * scale)))
-                    let yDn = min(size - 1, y + max(2, Int(3.0 * scale)))
-                    let iU = yUp * size + x, iD = yDn * size + x
-                    let uL = 0.299 * srcCopy[iU] + 0.587 * srcCopy[plane + iU] + 0.114 * srcCopy[2 * plane + iU]
-                    let dL = 0.299 * srcCopy[iD] + 0.587 * srcCopy[plane + iD] + 0.114 * srcCopy[2 * plane + iD]
-                    let refL = max(uL, dL)
-                    if refL > gL + 0.025 {
-                        let liftScale = min(1.22, (gL + (refL - gL) * 0.52) / max(gL, 0.08))
-                        gen[idx]             = min(1.0, gr * liftScale)
-                        gen[plane + idx]     = min(1.0, gg * liftScale)
-                        gen[2 * plane + idx] = min(1.0, gb * liftScale)
+                let oRedness = oR - (oG * 0.55 + oB * 0.45)
+                let isRealTeethZone = hasInner && innerH > Float(size) * 0.015 && pointInPoly(px, py, innerLipPolygon) && oRedness < 0.055
+                let eraseBand = max(3.6, 4.6 * scale)
+                if !wideOpen && !isRealTeethZone && distSeam <= eraseBand {
+                    let offA = max(4, Int((5.0 * scale).rounded()))
+                    let offB = max(6, Int((7.2 * scale).rounded()))
+                    let yU1 = max(0, y - offA), yU2 = max(0, y - offB)
+                    let yD1 = min(size - 1, y + offA), yD2 = min(size - 1, y + offB)
+                    let iU1 = yU1 * size + x, iU2 = yU2 * size + x
+                    let iD1 = yD1 * size + x, iD2 = yD2 * size + x
+                    let upR = 0.5 * (srcCopy[iU1] + srcCopy[iU2])
+                    let upG = 0.5 * (srcCopy[plane + iU1] + srcCopy[plane + iU2])
+                    let upB = 0.5 * (srcCopy[2 * plane + iU1] + srcCopy[2 * plane + iU2])
+                    let dnR = 0.5 * (srcCopy[iD1] + srcCopy[iD2])
+                    let dnG = 0.5 * (srcCopy[plane + iD1] + srcCopy[plane + iD2])
+                    let dnB = 0.5 * (srcCopy[2 * plane + iD1] + srcCopy[2 * plane + iD2])
+                    let surrR = 0.5 * (upR + dnR)
+                    let surrG = 0.5 * (upG + dnG)
+                    let surrB = 0.5 * (upB + dnB)
+                    let surrL = 0.299 * surrR + 0.587 * surrG + 0.114 * surrB
+                    let darkDrop = surrL - gL
+                    if darkDrop > 0.018 && surrL > 0.28 {
+                        let dt = min(max((darkDrop - 0.018) / 0.088, 0.0), 1.0)
+                        let dSmooth = dt * dt * (3.0 - 2.0 * dt)
+                        let sT = 1.0 - min(max(distSeam / eraseBand, 0.0), 1.0)
+                        let sEnv = sT * sT * (3.0 - 2.0 * sT)
+                        // Replace black/brown crease with warm rosy lip tone (95% of surrounding lip luma, rosy tint -> ZERO black line!)
+                        let rosyR = min(1.0, surrR * 0.965)
+                        let rosyG = min(1.0, surrG * 0.925)
+                        let rosyB = min(1.0, surrB * 0.925)
+                        let w = min(0.94, (dSmooth * 0.70 + dt * 0.30) * sEnv)
+                        let invW = 1.0 - w
+                        gen[idx]             = gr * invW + rosyR * w
+                        gen[plane + idx]     = gg * invW + rosyG * w
+                        gen[2 * plane + idx] = gb * invW + rosyB * w
                         continue
                     }
                 }
