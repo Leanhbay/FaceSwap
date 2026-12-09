@@ -684,6 +684,7 @@ final class VideoPipeline {
                 let engine = LivePortraitMouthEngine()
                 if engine.isAvailable && engine.prepareSources(targetWideCrops: wideByTarget) > 0 {
                     livePortraitMouth = engine
+                    progress(PipelineProgress(fraction: 0.03, currentFrame: 0, totalFrames: 1, etaSeconds: nil, thermalWarning: false, stageLabel: "LivePortrait Môi 2.3× đã kích hoạt…"))
                 }
             }
         }
@@ -1718,6 +1719,7 @@ final class VideoPipeline {
                                         // [v24.16] Post-Temporal & Post-Sharpen Lip Finalizer:
                                         // - ON  (useVideoMouth=true):  clears stray corner dots & matches perioral border around native 1080p video lips!
                                         // - OFF (useVideoMouth=false): erases 100% of any residual original video lip-contour line & polishes source lips!
+                                        var usedLivePortraitMouth = false
                                         if options.useVideoMouth {
                                             let outLipPoly: [CGPoint] = (lm68 != nil && !lm68!.outerLips.isEmpty)
                                                 ? lm68!.outerLips.map { CGPoint(x: $0.x * meshScale, y: $0.y * meshScale) }
@@ -1733,7 +1735,7 @@ final class VideoPipeline {
                                             let inLipPoly = lm.innerLips.map { CGPoint(x: $0.x * meshScale, y: $0.y * meshScale) }
                                             // [v25.0] Use LivePortrait 2.3x pure source-lip retargeting when models are installed;
                                             // otherwise fall back seamlessly to v24.16 warpSourceLipsToVideoContour.
-                                            let usedLP = livePortraitMouth?.retargetMouthToFace(
+                                            usedLivePortraitMouth = livePortraitMouth?.retargetMouthToFace(
                                                 targetIndex: m.targetIndex,
                                                 framePtr: UnsafePointer(ptr),
                                                 frameW: outW,
@@ -1746,7 +1748,7 @@ final class VideoPipeline {
                                                 outerLipPolygon: outLipPoly,
                                                 innerLipPolygon: inLipPoly
                                             ) ?? false
-                                            if !usedLP {
+                                            if !usedLivePortraitMouth {
                                                 ImageOps.warpSourceLipsToVideoContour(orig: activeOrig, gen: &face, size: outSize, outerLipPolygon: outLipPoly, innerLipPolygon: inLipPoly)
                                             }
                                         }
@@ -1864,7 +1866,8 @@ final class VideoPipeline {
                                                     ImageOps.carveNativeInnerMouthMask(
                                                         orig: activeOrig, gen: face, mask: &activeMask, size: outSize,
                                                         outerLipPolygon: outLipPoly, innerLipPolygon: inLipPoly,
-                                                        useVideoMouth: options.useVideoMouth
+                                                        useVideoMouth: options.useVideoMouth,
+                                                        livePortraitActive: usedLivePortraitMouth
                                                     )
                                                 }
                                             }

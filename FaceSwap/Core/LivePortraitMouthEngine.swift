@@ -420,6 +420,31 @@ final class LivePortraitMouthEngine {
                 face[2 * plane + idx] = face[2 * plane + idx] * invW + nb * w
             }
         }
+
+        // [v25.1] Gentle micro-clarity lift strictly inside the LivePortrait lip/teeth interior
+        // so 256->512 upsampled lips & teeth stay crisp without sharpening outer skin seams
+        let snap = face
+        for y in max(by0 + 1, 2)...min(by1 - 1, outSize - 3) {
+            let py = Float(y) + 0.5
+            let row = y * outSize
+            for x in max(bx0 + 1, 2)...min(bx1 - 1, outSize - 3) {
+                let px = Float(x) + 0.5
+                if !pointInPoly(px, py, outerLipPolygon) { continue }
+                let idx = row + x
+                let r = snap[idx], g = snap[plane + idx], b = snap[2 * plane + idx]
+                let lum = 0.299 * r + 0.587 * g + 0.114 * b
+                let avg = 0.25 * (
+                    (0.299 * snap[idx - 1] + 0.587 * snap[plane + idx - 1] + 0.114 * snap[2 * plane + idx - 1]) +
+                    (0.299 * snap[idx + 1] + 0.587 * snap[plane + idx + 1] + 0.114 * snap[2 * plane + idx + 1]) +
+                    (0.299 * snap[idx - outSize] + 0.587 * snap[plane + idx - outSize] + 0.114 * snap[2 * plane + idx - outSize]) +
+                    (0.299 * snap[idx + outSize] + 0.587 * snap[plane + idx + outSize] + 0.114 * snap[2 * plane + idx + outSize])
+                )
+                let detail = min(max((lum - avg) * 0.55, -0.045), 0.065)
+                face[idx]             = min(max(r + detail, 0.0), 1.0)
+                face[plane + idx]     = min(max(g + detail, 0.0), 1.0)
+                face[2 * plane + idx] = min(max(b + detail, 0.0), 1.0)
+            }
+        }
     }
 
     private static func decodeEulerDegrees(_ arr: MLMultiArray) -> Float {
@@ -451,33 +476,71 @@ final class LivePortraitMouthEngine {
         var kp: [Float] = []
         var exp: [Float] = []
         var pitch: Float = 0, yaw: Float = 0, roll: Float = 0
+        var hasPitch = false, hasYaw = false, hasRoll = false
         var scale: Float = 1.0
         var tx: Float = 0, ty: Float = 0, tz: Float = 0
         var hasScale = false, hasT = false
 
-        for name in out.featureNames {
+        // Collect unmatched outputs for shape+energy fallback (coremltools renames traced outputs to var_*)
+        var unnamed63: [[Float]] = []
+        var unnamed66: [(String, MLMultiArray)] = []
+        var unnamed1: [MLMultiArray] = []
+        var unnamed3: [MLMultiArray] = []
+
+        let sortedNames = out.featureNames.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        for name in sortedNames {
             guard let arr = out.featureValue(for: name)?.multiArrayValue else { continue }
             let low = name.lowercased()
             if arr.count == 63 {
                 let vals = Self.readFloats(arr)
                 if low.contains("exp") { exp = vals }
-                else if kp.isEmpty { kp = vals }
-            } else if low.contains("pitch") {
-                pitch = Self.decodeEulerDegrees(arr)
-            } else if low.contains("yaw") {
-                yaw = Self.decodeEulerDegrees(arr)
-            } else if low.contains("roll") {
-                roll = Self.decodeEulerDegrees(arr)
-            } else if low.contains("scale") && arr.count >= 1 {
-                scale = arr[0].floatValue
-                hasScale = true
-            } else if (low == "t" || low.contains("trans")) && arr.count >= 3 {
-                tx = arr[0].floatValue
-                ty = arr[1].floatValue
-                tz = arr[2].floatValue
-                hasT = true
+                else if low == "kp" || low.contains("keypoint") { kp = vals }
+                else { unnamed63.append(vals) }
+            } else if arr.count == 66 {
+                if low.contains("pitch") { pitch = Self.decodeEulerDegrees(arr); hasPitch = true }
+                else if low.contains("yaw") { yaw = Self.decodeEulerDegrees(arr); hasYaw = true }
+                else if low.contains("roll") { roll = Self.decodeEulerDegrees(arr); hasRoll = true }
+                else { unnamed66.append((name, arr)) }
+            } else if arr.count == 1 {
+                if low.contains("scale") { scale = arr[0].floatValue; hasScale = true }
+                else { unnamed1.append(arr) }
+            } else if arr.count == 3 {
+                if low == "t" || low.contains("trans") {
+                    tx = arr[0].floatValue; ty = arr[1].floatValue; tz = arr[2].floatValue
+                    hasT = true
+                } else {
+                    unnamed3.append(arr)
+                }
             }
         }
+
+        // Fallback 1: Distinguishing canonical `kp` vs tiny expression delta `exp` by L2 energy
+        // (canonical kp spans [-0.6..0.6] with ~100x larger L2 energy than expression deltas!)
+        if (kp.isEmpty || exp.isEmpty) && !unnamed63.isEmpty {
+            let ranked = unnamed63.sorted { a, b in
+                let ea = a.reduce(Float(0)) { $0 + $1 * $1 }
+                let eb = b.reduce(Float(0)) { $0 + $1 * $1 }
+                return ea > eb
+            }
+            if kp.isEmpty, let first = ranked.first { kp = first }
+            if exp.isEmpty, ranked.count >= 2 { exp = ranked[1] }
+            else if exp.isEmpty, ranked.count == 1, !kp.isEmpty { exp = ranked[0] }
+        }
+        // Fallback 2: scale (count==1), translation t (count==3), and pitch/yaw/roll (3x count==66)
+        if !hasScale, let sArr = unnamed1.first {
+            scale = sArr[0].floatValue
+            hasScale = true
+        }
+        if !hasT, let tArr = unnamed3.first {
+            tx = tArr[0].floatValue; ty = tArr[1].floatValue; tz = tArr[2].floatValue
+            hasT = true
+        }
+        if !(hasPitch && hasYaw && hasRoll) && unnamed66.count >= 3 {
+            if !hasPitch { pitch = Self.decodeEulerDegrees(unnamed66[0].1); hasPitch = true }
+            if !hasYaw   { yaw   = Self.decodeEulerDegrees(unnamed66[1].1); hasYaw   = true }
+            if !hasRoll  { roll  = Self.decodeEulerDegrees(unnamed66[2].1); hasRoll  = true }
+        }
+
         guard kp.count == 63 else { return nil }
         if exp.isEmpty { exp = [Float](repeating: 0, count: 63) }
         return MotionInfo(kp: kp, exp: exp, pitchDeg: pitch, yawDeg: yaw, rollDeg: roll,

@@ -1295,7 +1295,8 @@ enum ImageOps {
                                           size: Int,
                                           outerLipPolygon: [CGPoint],
                                           innerLipPolygon: [CGPoint],
-                                          useVideoMouth: Bool) {
+                                          useVideoMouth: Bool,
+                                          livePortraitActive: Bool = false) {
         let plane = size * size
         guard orig.count == plane * 3, mask.count == plane,
               outerLipPolygon.count >= 6, innerLipPolygon.count >= 6 else { return }
@@ -1404,16 +1405,16 @@ enum ImageOps {
                         rawCarve[ly * bw + lx] = s
                     }
                 } else {
-                    // [v24.14] OFF mode: Protect fuller source upper lip 100% + Unified Contiguous 1080p Teeth Window!
-                    // 1) Only carve when mouth is genuinely parted (innerH > 1.6% -> never touches closed lips!).
-                    // 2) Source upper-lip shield: inset top edge by min(innerH*0.22, 3.2*scale) AND yield smoothly where `gen`
-                    //    has plump pink source upper-lip tissue (gRedness > 0.105 && gLum > 0.32) -> ZERO upper-lip clipping!
-                    // 3) Inside the safe parted opening, carve ALL non-lip pixels (white teeth, shaded teeth, AND narrow dark
-                    //    inter-tooth shadows: oRedness < 0.075) as ONE contiguous 1080p block -> ZERO mottled/blurry teeth!
+                    // [v25.1] 2-Tier Zero-Split Source-Lip Protection (useVideoMouth == false):
+                    // Tier 1 (closed or gently parted mouth): 0% carve -> mathematically impossible to slice the source upper lip
+                    //        horizontally into 2 layers or stick its lower half onto the lower lip!
+                    // Tier 2 (wide-open mouth showing full teeth): only carve strictly BELOW the source upper lip with a 100%
+                    //        pink-lip shield across the upper 75% of the inner window so crisp 1080p teeth show cleanly with ZERO split!
                     if !insideIn { continue }
-                    guard innerH > Float(size) * 0.016 else { continue }
-                    let topProtect = min(innerH * 0.22, 3.2 * scale)
-                    let topFade = max(1.2, 1.8 * scale)
+                    let minOpenFrac: Float = livePortraitActive ? 0.042 : 0.028
+                    guard innerH > Float(size) * minOpenFrac else { continue }
+                    let topProtect = min(innerH * (livePortraitActive ? 0.36 : 0.32), 5.5 * scale)
+                    let topFade = max(1.6, 2.4 * scale)
                     let topGate = min(max((py - (inMinY + topProtect - topFade * 0.5)) / topFade, 0.0), 1.0)
                     let topSmooth = topGate * topGate * (3.0 - 2.0 * topGate)
                     if topSmooth <= 0.01 { continue }
@@ -1421,24 +1422,25 @@ enum ImageOps {
                     let idx = row + x
                     let oR = orig[idx], oG = orig[plane + idx], oB = orig[2 * plane + idx]
                     let oRedness = oR - (oG * 0.55 + oB * 0.45)
-                    // Exclude pink/red original lip tissue; include all teeth (bright or shaded) + narrow dark inter-tooth gaps!
-                    let nonLipW = 1.0 - min(max((oRedness - 0.048) / 0.038, 0.0), 1.0)
+                    let nonLipW = 1.0 - min(max((oRedness - 0.042) / 0.035, 0.0), 1.0)
                     if nonLipW <= 0.01 { continue }
 
-                    // Secondary source upper-lip protection from `gen`: never slice through plump pink source upper lip!
+                    // 100% full upper-lip shield across upper 75% of inner mouth: NEVER slice through rosy source upper lip!
                     var srcLipShield: Float = 1.0
-                    if let gBuf = gen, gBuf.count == plane * 3, py < (inMinY + inMaxY) * 0.52 {
+                    if let gBuf = gen, gBuf.count == plane * 3, py < inMinY + innerH * 0.75 {
                         let gR = gBuf[idx], gG = gBuf[plane + idx], gB = gBuf[2 * plane + idx]
                         let gLum = 0.299 * gR + 0.587 * gG + 0.114 * gB
                         let gRed = gR - (gG * 0.55 + gB * 0.45)
-                        if gLum > 0.34 && gRed > 0.105 {
-                            let sT = min(max((gRed - 0.105) / 0.065, 0.0), 1.0)
-                            srcLipShield = 1.0 - sT * sT * (3.0 - 2.0 * sT) * 0.85
+                        if gLum > 0.26 && gRed > 0.082 {
+                            let sT = min(max((gRed - 0.082) / 0.055, 0.0), 1.0)
+                            srcLipShield = 1.0 - sT * sT * (3.0 - 2.0 * sT)
                         }
                     }
+                    if srcLipShield <= 0.01 { continue }
 
-                    let edgeRamp = min(1.0, dEdge / max(0.8, 1.3 * scale))
-                    rawCarve[ly * bw + lx] = nonLipW * topSmooth * srcLipShield * edgeRamp * cornerGuard
+                    let openRamp = min(1.0, (innerH / Float(size) - minOpenFrac) / 0.016)
+                    let edgeRamp = min(1.0, dEdge / max(1.0, 1.5 * scale))
+                    rawCarve[ly * bw + lx] = nonLipW * topSmooth * srcLipShield * edgeRamp * cornerGuard * openRamp
                 }
             }
         }
