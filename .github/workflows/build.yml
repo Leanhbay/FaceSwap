@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       include_enhancer:
-        description: "Tích hợp trọn bộ siêu nét GPEN-BFR-512/256 + CodeFormer + LivePortrait + SCRFD-10GF + XSeg + 2DFAN4 + SPAN"
+        description: "Tích hợp trọn bộ siêu nét GPEN-BFR-512/256 + RestoreFormer++ + SCRFD-10GF + XSeg + FaceMesh478 + SPAN"
         required: false
         default: true
         type: boolean
@@ -47,12 +47,6 @@ jobs:
           path: FaceSwap/Resources/Models
           key: coreml-facefusion-v19_3-int8-arm64-${{ inputs.include_enhancer || 'true' }}-${{ hashFiles('tools/convert_models.py', 'tools/requirements.txt') }}
 
-      - name: Cache LivePortrait 2.3x FP16 Core ML models
-        uses: actions/cache@v4
-        with:
-          path: .cache/LivePortraitModels
-          key: coreml-liveportrait-fp16-v25_0-${{ hashFiles('tools/convert_liveportrait_coreml.py') }}
-
       - name: Download ONNX & Convert ALL Models to Core ML (.mlpackage)
         run: |
           set -euo pipefail
@@ -72,30 +66,13 @@ jobs:
             python -m pip install -r tools/requirements.txt
             python tools/convert_models.py --out FaceSwap/Resources/Models $ENH_FLAG
           fi
+          # Remove unused LivePortrait 2.3x mouth models (~270 MB) not used on 4GB RAM iPhones
+          rm -rf FaceSwap/Resources/Models/lp_appearance.mlpackage \
+                 FaceSwap/Resources/Models/lp_motion.mlpackage \
+                 FaceSwap/Resources/Models/lp_stitching.mlpackage \
+                 FaceSwap/Resources/Models/lp_warping_spade.mlpackage
           du -sh FaceSwap/Resources/Models
           ls -la FaceSwap/Resources/Models
-
-      - name: Download & Convert 4 LivePortrait FP16 Core ML Models
-        run: |
-          set -euo pipefail
-          LP_DIR=".cache/LivePortraitModels"
-          mkdir -p "$LP_DIR"
-          if [ -f "$LP_DIR/lp_appearance.mlpackage/Manifest.json" ] && \
-             [ -f "$LP_DIR/lp_motion.mlpackage/Manifest.json" ] && \
-             [ -f "$LP_DIR/lp_stitching.mlpackage/Manifest.json" ] && \
-             [ -f "$LP_DIR/lp_warping_spade.mlpackage/Manifest.json" ]; then
-            echo "== All 4 LivePortrait FP16 Core ML models loaded from cache =="
-          else
-            python -m pip install --upgrade pip
-            python -m pip install "numpy<2" torch onnx onnx2torch coremltools huggingface_hub
-            python tools/convert_liveportrait_coreml.py --out "$LP_DIR"
-          fi
-          for m in lp_appearance lp_motion lp_stitching lp_warping_spade; do
-            rm -rf "FaceSwap/Resources/Models/${m}.mlpackage"
-            cp -R "$LP_DIR/${m}.mlpackage" "FaceSwap/Resources/Models/${m}.mlpackage"
-          done
-          echo "== LivePortrait FP16 models ready in FaceSwap/Resources/Models =="
-          du -sh FaceSwap/Resources/Models/lp_*.mlpackage
 
       - name: Install XcodeGen
         run: HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install xcodegen
