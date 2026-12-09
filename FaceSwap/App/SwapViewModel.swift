@@ -46,6 +46,7 @@ struct ExtractedPhotoFace: Identifiable {
     let yawDeg: Double
     let pitchDeg: Double
     let geometry: FaceGeometryMetrics
+    var wideSource256: [Float] = []
 }
 
 struct SourceSlotState {
@@ -56,6 +57,7 @@ struct SourceSlotState {
     var geometry: FaceGeometryMetrics = .neutral
     var statusText: String = ""
     var isValid: Bool = false
+    var wideSource256: [Float] = []
 }
 
 
@@ -393,7 +395,7 @@ final class SwapViewModel: ObservableObject {
         hint = "Đang kiểm tra góc mặt (\(slot.rawValue))…"
         Task.detached(priority: .userInitiated) { [weak self] in
             do {
-                let (emb, thumb, yaw, pitch, geom) = try await SwapViewModel.extractSource(from: image)
+                let (emb, thumb, yaw, pitch, geom, wide256) = try await SwapViewModel.extractSource(from: image)
                 guard let self = self else { return }
                 let yawErr = abs(yaw - slot.targetYaw)
                 let pitchErr = abs(pitch - slot.targetPitch)
@@ -409,7 +411,8 @@ final class SwapViewModel: ObservableObject {
                         detectedPitch: pitch,
                         geometry: geom,
                         statusText: angleNote,
-                        isValid: true
+                        isValid: true,
+                        wideSource256: wide256
                     )
                     self.hint = "Đã lưu góc \(slot.rawValue) · 3D: \(self.accuracyPercent)%"
                     LocalVaultStore.shared.saveFaceProfile(name: "", slots: self.slots)
@@ -471,7 +474,7 @@ final class SwapViewModel: ObservableObject {
         Task { [weak self] in
             guard let self = self else { return }
             do {
-                let (emb, thumb, yaw, pitch, geom) = try await SwapViewModel.extractSource(from: image)
+                let (emb, thumb, yaw, pitch, geom, wide256) = try await SwapViewModel.extractSource(from: image)
                 await MainActor.run {
                     self.customSources[targetID] = SourceSlotState(
                         thumb: thumb,
@@ -480,7 +483,8 @@ final class SwapViewModel: ObservableObject {
                         detectedPitch: pitch,
                         geometry: geom,
                         statusText: "Ảnh riêng",
-                        isValid: true
+                        isValid: true,
+                        wideSource256: wide256
                     )
                     self.selectedIDs.insert(targetID)
                     self.hint = "Đã gắn & lưu khuôn mặt riêng ✔"
@@ -538,7 +542,8 @@ final class SwapViewModel: ObservableObject {
                 detectedPitch: picked.pitchDeg,
                 geometry: picked.geometry,
                 statusText: "Đã ghép",
-                isValid: true
+                isValid: true,
+                wideSource256: picked.wideSource256
             )
             selectedIDs.insert(tid)
             LocalVaultStore.shared.saveSingleFace(name: "", thumb: picked.thumb, embedding: picked.embedding, yaw: picked.yawDeg, pitch: picked.pitchDeg, geometry: picked.geometry)
@@ -555,7 +560,8 @@ final class SwapViewModel: ObservableObject {
                 detectedPitch: picked.pitchDeg,
                 geometry: picked.geometry,
                 statusText: note,
-                isValid: true
+                isValid: true,
+                wideSource256: picked.wideSource256
             )
             LocalVaultStore.shared.saveFaceProfile(name: "", slots: slots)
             savedFaces = LocalVaultStore.shared.loadFaces()
@@ -603,6 +609,7 @@ final class SwapViewModel: ObservableObject {
             var crop1 = [Float](repeating: 0, count: plane * 3)
             var crop2 = [Float](repeating: 0, count: plane * 3)
             var crop3 = [Float](repeating: 0, count: plane * 3)
+            var wide256: [Float] = []
             CVPixelBufferLockBaseAddress(buffer, .readOnly)
             if let base = CVPixelBufferGetBaseAddress(buffer) {
                 let bpr = CVPixelBufferGetBytesPerRow(buffer)
@@ -610,6 +617,7 @@ final class SwapViewModel: ObservableObject {
                 ImageOps.warpToFace(base: UnsafePointer(ptr), srcWidth: cg.width, srcHeight: cg.height, srcBPR: bpr, dstToSrc: toFace.inverse(), size: sz, out: &crop1)
                 ImageOps.warpToFace(base: UnsafePointer(ptr), srcWidth: cg.width, srcHeight: cg.height, srcBPR: bpr, dstToSrc: toFaceIn.inverse(), size: sz, out: &crop2)
                 ImageOps.warpToFace(base: UnsafePointer(ptr), srcWidth: cg.width, srcHeight: cg.height, srcBPR: bpr, dstToSrc: toFaceOut.inverse(), size: sz, out: &crop3)
+                wide256 = LivePortraitMouthEngine.extractWideCrop256(ptr: UnsafePointer(ptr), width: cg.width, height: cg.height, bpr: bpr, faceBox: face.box, scaleFactor: 2.3).0
             }
             CVPixelBufferUnlockBaseAddress(buffer, .readOnly)
 
@@ -656,7 +664,7 @@ final class SwapViewModel: ObservableObject {
                 }
             }
             let thumb = FrameImage.thumbnail(from: buffer, face: face.box, size: 220) ?? image
-            results.append(ExtractedPhotoFace(thumb: thumb, embedding: emb, yawDeg: face.yawDeg, pitchDeg: face.pitchDeg, geometry: detailedGeo))
+            results.append(ExtractedPhotoFace(thumb: thumb, embedding: emb, yawDeg: face.yawDeg, pitchDeg: face.pitchDeg, geometry: detailedGeo, wideSource256: wide256))
         }
         return results
     }
@@ -682,7 +690,7 @@ final class SwapViewModel: ObservableObject {
         }.cgImage
     }
 
-    static func extractSource(from image: UIImage) async throws -> ([Float], UIImage, Double, Double, FaceGeometryMetrics) {
+    static func extractSource(from image: UIImage) async throws -> ([Float], UIImage, Double, Double, FaceGeometryMetrics, [Float]) {
         guard let cg = normalizedUpCGImage(from: image) else { throw ModelError.badIO("source image") }
         guard let recognizerURL = FaceModels.recognizer else { throw ModelError.missing("w600k_r50") }
 
@@ -701,12 +709,14 @@ final class SwapViewModel: ObservableObject {
         let plane = sz * sz
         // Exact LiveFaceCam ArcFace 112x112 norm_crop extraction (clean, zero zoom distortion!)
         var crop = [Float](repeating: 0, count: plane * 3)
+        var wide256: [Float] = []
         CVPixelBufferLockBaseAddress(buffer, .readOnly)
         if let base = CVPixelBufferGetBaseAddress(buffer) {
             let bpr = CVPixelBufferGetBytesPerRow(buffer)
             let ptr = base.bindMemory(to: UInt8.self, capacity: bpr * cg.height)
             ImageOps.warpToFace(base: UnsafePointer(ptr), srcWidth: cg.width, srcHeight: cg.height, srcBPR: bpr,
                                 dstToSrc: toFace.inverse(), size: sz, out: &crop)
+            wide256 = LivePortraitMouthEngine.extractWideCrop256(ptr: UnsafePointer(ptr), width: cg.width, height: cg.height, bpr: bpr, faceBox: face.box, scaleFactor: 2.3).0
             CVPixelBufferUnlockBaseAddress(buffer, .readOnly)
         } else {
             CVPixelBufferUnlockBaseAddress(buffer, .readOnly)
@@ -730,7 +740,7 @@ final class SwapViewModel: ObservableObject {
             }
         }
         let thumb = FrameImage.thumbnail(from: buffer, face: face.box, size: 220) ?? image
-        return (emb, thumb, face.yawDeg, face.pitchDeg, detailedGeo)
+        return (emb, thumb, face.yawDeg, face.pitchDeg, detailedGeo, wide256)
     }
 
     // MARK: - Vault (Saved Faces & Saved Videos)
@@ -814,7 +824,7 @@ final class SwapViewModel: ObservableObject {
         var defaultPoseRefs: [PoseReferenceFace] = []
         for slot in SourceAngleSlot.allCases {
             if let st = slots[slot], st.isValid, let emb = st.embedding {
-                defaultPoseRefs.append(PoseReferenceFace(yawDeg: st.detectedYaw, pitchDeg: st.detectedPitch, embedding: emb, geometry: st.geometry))
+                defaultPoseRefs.append(PoseReferenceFace(yawDeg: st.detectedYaw, pitchDeg: st.detectedPitch, embedding: emb, geometry: st.geometry, wideSource256: st.wideSource256))
             }
         }
         if !harvestedExtraPoses.isEmpty {
@@ -877,7 +887,7 @@ final class SwapViewModel: ObservableObject {
         var defaultPoseRefs: [PoseReferenceFace] = []
         for slot in SourceAngleSlot.allCases {
             if let st = slots[slot], st.isValid, let emb = st.embedding {
-                defaultPoseRefs.append(PoseReferenceFace(yawDeg: st.detectedYaw, pitchDeg: st.detectedPitch, embedding: emb, geometry: st.geometry))
+                defaultPoseRefs.append(PoseReferenceFace(yawDeg: st.detectedYaw, pitchDeg: st.detectedPitch, embedding: emb, geometry: st.geometry, wideSource256: st.wideSource256))
             }
         }
         if !harvestedExtraPoses.isEmpty {
@@ -917,7 +927,7 @@ final class SwapViewModel: ObservableObject {
                 let targets: [FaceTarget] = capturedChosen.compactMap { cand in
                     let poses: [PoseReferenceFace]
                     if let cst = customMap[cand.id], cst.isValid, let emb = cst.embedding {
-                        poses = [PoseReferenceFace(yawDeg: cst.detectedYaw, pitchDeg: cst.detectedPitch, embedding: emb, geometry: cst.geometry)]
+                        poses = [PoseReferenceFace(yawDeg: cst.detectedYaw, pitchDeg: cst.detectedPitch, embedding: emb, geometry: cst.geometry, wideSource256: cst.wideSource256)]
                     } else {
                         poses = capturedDefaultPoses
                     }
@@ -1056,7 +1066,7 @@ final class SwapViewModel: ObservableObject {
     func renderLivePreviewFrame() {
         let poses: [PoseReferenceFace] = SourceAngleSlot.allCases.compactMap { slot in
             guard let st = slots[slot], st.isValid, let emb = st.embedding else { return nil }
-            return PoseReferenceFace(yawDeg: st.detectedYaw, pitchDeg: st.detectedPitch, embedding: emb, geometry: st.geometry)
+            return PoseReferenceFace(yawDeg: st.detectedYaw, pitchDeg: st.detectedPitch, embedding: emb, geometry: st.geometry, wideSource256: st.wideSource256)
         }
         guard let url = videoURL, !poses.isEmpty, !isRenderingPreview else { return }
         isRenderingPreview = true
