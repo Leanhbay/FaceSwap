@@ -1173,9 +1173,11 @@ final class VideoPipeline {
                                     let motionMag = hypot(m.vx, m.vy)
                                     let canReuseBi = false // v17.5: Always run BiSeNet every frame in parallel on ANE (eliminates odd-frame cheek/chin seam!)
                                     let runBi = options.bisenetRegion && !canReuseBi
-                                    let keepMouth = options.preserveInnerMouth
                                     // [v20.5] Always run face_mesh_478 in parallel on ANE so BOTH 478-pt 3D mesh and Vision 76-pt drive eyelid closure!
                                     let runMesh478 = (landmarker68 != nil)
+                                    // [v24.13] When 478-mesh native 1080p mouth cutout is available, do NOT let BiSeNet punch a blobby
+                                    // 256px inner-mouth hole into occMask256 (which leaked orig's dark center lip line into OFF mode!).
+                                    let keepMouth = options.preserveInnerMouth && !runMesh478
 
                                     if runXSeg {
                                         aneGroup.enter()

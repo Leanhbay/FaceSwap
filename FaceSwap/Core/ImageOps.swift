@@ -784,14 +784,18 @@ enum ImageOps {
                         }
                     }
 
-                    // Surgical dark-corner-dot eraser: ONLY erases pixels where gen has a stray dark corner dot (gLum < tLum - 0.012)!
+                    // [v24.13] Precision Corner-Speck Eraser (wipes 100% of even faint 3px dark/pink corner specks with ZERO gray halo!):
                     if inCornerZone {
                         let dotDrop = tLum - gLum
-                        if dotDrop > 0.012 {
-                            let dt = min(max((dotDrop - 0.012) / 0.045, 0.0), 1.0)
-                            let ct = 1.0 - dc
+                        let lipTailExcess = (gr - gg) - (tr - tg)
+                        if dotDrop > 0.003 || lipTailExcess > 0.012 {
+                            let dtL = min(max((dotDrop - 0.003) / 0.016, 0.0), 1.0)
+                            let dtR = min(max((lipTailExcess - 0.012) / 0.032, 0.0), 1.0)
+                            let dt = max(dtL, dtR)
+                            // Flat 1.0 core inside dc <= 0.62, silky smoothstep fade 0.62..1.0
+                            let ct = 1.0 - min(max((dc - 0.62) / 0.38, 0.0), 1.0)
                             let cEnv = ct * ct * (3.0 - 2.0 * ct)
-                            let dotW = (dt * dt * (3.0 - 2.0 * dt)) * cEnv * 0.98
+                            let dotW = min(1.0, (dt * 0.65 + dt * dt * (3.0 - 2.0 * dt) * 0.35) * cEnv)
                             w = max(w, dotW)
                         }
                     }
@@ -884,8 +888,8 @@ enum ImageOps {
         }
 
         let scale = Float(size) / 256.0
-        let seamRad = max(3.4, 4.5 * scale)
-        let cornerRad = max(4.8, 6.4 * scale)
+        let seamRad = max(4.2, 5.5 * scale)
+        let cornerRad = max(5.2, 6.8 * scale)
         let pad = Int(ceil(cornerRad + 5.0))
         let bx0 = max(5, Int(tMinX) - pad)
         let bx1 = min(size - 6, Int(tMaxX) + pad)
@@ -914,10 +918,12 @@ enum ImageOps {
                 let r = src[idx], g = src[plane + idx], b = src[2 * plane + idx]
                 let lum = 0.299 * r + 0.587 * g + 0.114 * b
 
-                // [v24.9] Always protect crisp white/ivory teeth & bright lip gloss 100% (never paint pink over teeth!)
+                // [v24.13] Protect genuine white/ivory teeth STRICTLY inside parted innerLipPolygon
+                // (never skip outside lower-lip gloss or closed-lip dark crease!)
                 let maxC = max(r, max(g, b)), minC = min(r, min(g, b))
                 let sat = maxC > 1e-4 ? (maxC - minC) / maxC : 0.0
-                if lum > 0.40 && sat < 0.24 { continue }
+                let insideInnerTeeth = hasInner && innerH > Float(size) * 0.015 && pointInPoly(px, py, innerLipPolygon)
+                if insideInnerTeeth && lum > 0.36 && sat < 0.26 { continue }
 
                 let insideOut = pointInPoly(px, py, outerLipPolygon)
                 let dLC = hypot(px - lcX, py - lcY)
@@ -950,9 +956,9 @@ enum ImageOps {
                     if min(topL, botL) < 0.16 { continue }
                     let surrL = 0.5 * (topL + botL)
                     let valleyDrop = surrL - lum
-                    if valleyDrop <= 0.010 { continue }
+                    if valleyDrop <= 0.006 { continue }
 
-                    let vt = min(max((valleyDrop - 0.010) / 0.055, 0.0), 1.0)
+                    let vt = min(max((valleyDrop - 0.006) / 0.042, 0.0), 1.0)
                     let valleyS = vt * vt * (3.0 - 2.0 * vt)
                     let seamEnv = 1.0 - min(max(distSeam / seamRad, 0.0), 1.0)
                     let cornerEnv = 1.0 - min(max(dCorner / cornerRad, 0.0), 1.0)
@@ -1365,9 +1371,11 @@ enum ImageOps {
                         rawCarve[ly * bw + lx] = s * cornerGuard
                     }
                 } else {
-                    // [v24.12] OFF mode: detect BOTH bright & shaded upper/lower teeth by low redness (redness < 0.068)
-                    // with ZERO top clipping so upper teeth right under the upper lip are 100% crisp native 1080p!
-                    if !insideIn && dEdge > 0.8 * scale { continue }
+                    // [v24.13] OFF mode: NEVER carve closed/slightly-parted dark lip crease as inner cavity!
+                    // 1) Genuine white/ivory/shaded teeth: requires innerH > 1.4% (lips genuinely parted) + non-lip color (oLum > 0.34, redness < 0.055)
+                    // 2) Dark mouth cavity: ONLY when genuinely wide open (innerH > 4.8%) & well inside opening (dEdge >= 2.2*scale)
+                    if !insideIn { continue }
+                    guard innerH > Float(size) * 0.014 else { continue }
                     let idx = row + x
                     let oR = orig[idx], oG = orig[plane + idx], oB = orig[2 * plane + idx]
                     let oLum = 0.299 * oR + 0.587 * oG + 0.114 * oB
@@ -1375,11 +1383,12 @@ enum ImageOps {
                     let sat = maxC > 1e-4 ? (maxC - minC) / maxC : 0.0
                     let redness = oR - (oG * 0.55 + oB * 0.45)
 
-                    let isTeeth = (oLum > 0.28 && sat < 0.27 && redness < 0.068)
-                    let isInnerCavity = (insideIn && oLum < 0.27 && redness < 0.065 && (wideOpen || dEdge >= 0.8 * scale))
-                    if isTeeth || isInnerCavity {
-                        let edgeRamp: Float = insideIn ? min(1.0, (dEdge + 0.4 * scale) / max(0.8, 1.2 * scale)) : 0.55
-                        let toothBoost: Float = isTeeth ? (insideIn ? 1.0 : 0.65) : edgeRamp
+                    let isTeeth = (oLum > 0.34 && sat < 0.24 && redness < 0.055)
+                    let trulyWideOpen = (innerH > Float(size) * 0.048)
+                    let isDeepCavity = (trulyWideOpen && dEdge >= 2.2 * scale && oLum < 0.25 && redness < 0.05)
+                    if isTeeth || isDeepCavity {
+                        let edgeRamp = min(1.0, dEdge / max(0.8, 1.3 * scale))
+                        let toothBoost: Float = isTeeth ? 1.0 : edgeRamp
                         rawCarve[ly * bw + lx] = toothBoost * cornerGuard
                     }
                 }
