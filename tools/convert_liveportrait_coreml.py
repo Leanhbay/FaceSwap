@@ -32,13 +32,13 @@ def trilinear_grid_sample_coreml(
     _, Do, Ho, Wo, _ = grid.shape
 
     if align_corners:
-        gx = (grid[..., 0] + 1.0) * 0.5 * (W - 1)
-        gy = (grid[..., 1] + 1.0) * 0.5 * (H - 1)
-        gz = (grid[..., 2] + 1.0) * 0.5 * (D - 1)
+        gx = (grid[..., 0] + 1.0) * 0.5 * float(W - 1)
+        gy = (grid[..., 1] + 1.0) * 0.5 * float(H - 1)
+        gz = (grid[..., 2] + 1.0) * 0.5 * float(D - 1)
     else:
-        gx = ((grid[..., 0] + 1.0) * W - 1.0) * 0.5
-        gy = ((grid[..., 1] + 1.0) * H - 1.0) * 0.5
-        gz = ((grid[..., 2] + 1.0) * D - 1.0) * 0.5
+        gx = ((grid[..., 0] + 1.0) * float(W) - 1.0) * 0.5
+        gy = ((grid[..., 1] + 1.0) * float(H) - 1.0) * 0.5
+        gz = ((grid[..., 2] + 1.0) * float(D) - 1.0) * 0.5
 
     if padding_mode == "zeros":
         in_bounds = (
@@ -53,33 +53,36 @@ def trilinear_grid_sample_coreml(
     gy = torch.clamp(gy, 0.0, float(H - 1))
     gz = torch.clamp(gz, 0.0, float(D - 1))
 
-    x0 = torch.floor(gx).long()
-    y0 = torch.floor(gy).long()
-    z0 = torch.floor(gz).long()
-    x1 = torch.clamp(x0 + 1, max=W - 1)
-    y1 = torch.clamp(y0 + 1, max=H - 1)
-    z1 = torch.clamp(z0 + 1, max=D - 1)
+    # Keep all floor/clamp/stride math in float32, then cast to int64/int32 IMMEDIATELY
+    # before torch.gather so coremltools MIL gather_along_axis always receives int32 indices!
+    x0_f = torch.floor(gx)
+    y0_f = torch.floor(gy)
+    z0_f = torch.floor(gz)
+    x1_f = torch.clamp(x0_f + 1.0, max=float(W - 1))
+    y1_f = torch.clamp(y0_f + 1.0, max=float(H - 1))
+    z1_f = torch.clamp(z0_f + 1.0, max=float(D - 1))
 
-    wx = (gx - x0.float()).unsqueeze(1)
-    wy = (gy - y0.float()).unsqueeze(1)
-    wz = (gz - z0.float()).unsqueeze(1)
+    wx = (gx - x0_f).unsqueeze(1)
+    wy = (gy - y0_f).unsqueeze(1)
+    wz = (gz - z0_f).unsqueeze(1)
 
     vol_flat = vol.reshape(N, C, D * H * W)
-    stride_z = H * W
-    stride_y = W
+    stride_z = float(H * W)
+    stride_y = float(W)
 
-    def gather_at(zi, yi, xi):
-        idx = (zi * stride_z + yi * stride_y + xi).reshape(N, 1, Do * Ho * Wo).expand(N, C, -1)
+    def gather_at(zi_f, yi_f, xi_f):
+        idx_f = (zi_f * stride_z + yi_f * stride_y + xi_f).reshape(N, 1, Do * Ho * Wo).expand(N, C, -1)
+        idx = idx_f.to(torch.int64)
         return torch.gather(vol_flat, 2, idx).reshape(N, C, Do, Ho, Wo)
 
-    c000 = gather_at(z0, y0, x0)
-    c001 = gather_at(z0, y0, x1)
-    c010 = gather_at(z0, y1, x0)
-    c011 = gather_at(z0, y1, x1)
-    c100 = gather_at(z1, y0, x0)
-    c101 = gather_at(z1, y0, x1)
-    c110 = gather_at(z1, y1, x0)
-    c111 = gather_at(z1, y1, x1)
+    c000 = gather_at(z0_f, y0_f, x0_f)
+    c001 = gather_at(z0_f, y0_f, x1_f)
+    c010 = gather_at(z0_f, y1_f, x0_f)
+    c011 = gather_at(z0_f, y1_f, x1_f)
+    c100 = gather_at(z1_f, y0_f, x0_f)
+    c101 = gather_at(z1_f, y0_f, x1_f)
+    c110 = gather_at(z1_f, y1_f, x0_f)
+    c111 = gather_at(z1_f, y1_f, x1_f)
 
     c00 = c000 * (1.0 - wx) + c001 * wx
     c01 = c010 * (1.0 - wx) + c011 * wx
