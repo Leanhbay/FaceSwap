@@ -654,13 +654,14 @@ enum ImageOps {
             return sqrt(best2)
         }
 
-        // 1. Sample perioral skin ring (outside lips) AND inner lip body separately for seamless skin & lip-tint matching
-        let featherRad = max(4.0, min(7.5, Float(size) * 0.0135))
-        let expandCorner = max(3.5, mouthW * 0.065)
+        // 1. [v24.10] Sample perioral skin ring (outside lips) AND inner lip body separately;
+        //    wider horizontal corner-clear box (+0.26*mouthW) completely erases wider source mouth corners (zero round corner dots!).
+        let featherRad = max(6.5, min(11.0, Float(size) * 0.0205))
+        let expandCorner = max(12.0, mouthW * 0.26)
         let bx0 = max(2, Int(minX - expandCorner - featherRad - 2))
         let bx1 = min(size - 3, Int(maxX + expandCorner + featherRad + 2))
-        let by0 = max(2, Int(minY - featherRad - 3))
-        let by1 = min(size - 3, Int(maxY + featherRad + 3))
+        let by0 = max(2, Int(minY - featherRad - 4))
+        let by1 = min(size - 3, Int(maxY + featherRad + 4))
 
         var oSkinR: Float = 0, oSkinG: Float = 0, oSkinB: Float = 0
         var gSkinR: Float = 0, gSkinG: Float = 0, gSkinB: Float = 0
@@ -716,11 +717,13 @@ enum ImageOps {
             if abs(px - minX) < 1.5 { lcY = py }
             if abs(px - maxX) < 1.5 { rcY = py }
         }
-        let cornerClearRad = max(5.5, mouthW * 0.115)
+        // [v24.10] Wide Perioral Corner-Dot Eraser (covers wider source mouth corners up to ~20px past video lip corners!):
+        let cornerClearRx = max(14.5, mouthW * 0.28)
+        let cornerClearRy = max(9.5, mouthW * 0.18)
 
-        // 2. Composite 100% solid inside outerLipPolygon (+2.2px outside lip border + corner clear zone so zero stray dark dot peeks out!),
-        //    then feather smoothly strictly over smooth chin/philtrum skin.
-        let solidMargin = max(2.2, Float(size) * 0.0046)
+        // 2. Composite 100% solid inside outerLipPolygon + wide corner-clear ellipses (erases 100% of wider source mouth-corner dimples!),
+        //    then feather smoothly over skin-matched perioral skin.
+        let solidMargin = max(2.4, Float(size) * 0.0050)
         for y in by0...by1 {
             let py = Float(y) + 0.5
             let row = y * size
@@ -728,11 +731,12 @@ enum ImageOps {
                 let px = Float(x) + 0.5
                 let inside = pointInPoly(px, py, outerLipPolygon)
                 let distOut: Float = inside ? 0.0 : minDistToPoly(px, py, outerLipPolygon)
-                // Extra smooth corner-dot eraser around left & right lip corners
-                let dLC = hypot((px - lcX) / cornerClearRad, (py - lcY) / (cornerClearRad * 0.72))
-                let dRC = hypot((px - rcX) / cornerClearRad, (py - rcY) / (cornerClearRad * 0.72))
+                // Smooth horizontal corner-dot eraser ellipses centered slightly outward of left & right video lip corners
+                let dLC = hypot((px - (lcX - cornerClearRx * 0.22)) / cornerClearRx, (py - lcY) / cornerClearRy)
+                let dRC = hypot((px - (rcX + cornerClearRx * 0.22)) / cornerClearRx, (py - rcY) / cornerClearRy)
                 let dc = min(dLC, dRC)
-                let effMargin = solidMargin + (dc < 1.0 ? (1.0 - dc) * 3.8 : 0.0)
+                let cornerBoost = (dc < 1.0) ? ((1.0 - dc * dc) * max(10.5, mouthW * 0.18)) : 0.0
+                let effMargin = solidMargin + cornerBoost
                 if distOut >= effMargin + featherRad { continue }
 
                 let w: Float

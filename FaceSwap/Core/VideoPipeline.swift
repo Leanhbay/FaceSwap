@@ -1314,11 +1314,14 @@ final class VideoPipeline {
                                             face = res.pixels
                                             outSize = res.size
                                             if outSize == 512 {
-                                                ImageOps.upscaleBicubic(src: orig256, fromSize: 256, toSize: 512, out: &activeOrig)
+                                                // [v24.10] Native 512x512 HD warp directly from full-res frame `ptr` (2x sharper teeth, lips, hair & skin!)
+                                                activeToFace = FaceAlign.weightedSimilarity(from: m.smoothPoints, to: FaceAlign.template(size: 512), mouthOpenRatio: mouthOpenRatio5) ?? to256
+                                                activeOrig = [Float](repeating: 0, count: 512 * 512 * 3)
+                                                ImageOps.warpToFace(base: UnsafePointer(ptr), srcWidth: outW, srcHeight: outH, srcBPR: bpr,
+                                                                    dstToSrc: activeToFace.inverse(), size: 512, out: &activeOrig)
                                                 activeMask = FaceFusionMasker.resizeMask(mask, fromSize: 256, toSize: 512)
                                                 activeOuterMask = FaceFusionMasker.resizeMask(outerMask256, fromSize: 256, toSize: 512)
                                                 activeOccMask = FaceFusionMasker.resizeMask(occMask256, fromSize: 256, toSize: 512)
-                                                activeToFace = FaceAlign.weightedSimilarity(from: m.smoothPoints, to: FaceAlign.template(size: 512), mouthOpenRatio: mouthOpenRatio5) ?? to256
                                             }
                                         } else if let enh = enhancer, effectiveGpenWeight > 0.05,
                                            let res = try? enh.enhance(face: face, srcSize: 256, weight: effectiveGpenWeight),
@@ -1326,11 +1329,14 @@ final class VideoPipeline {
                                             face = res.pixels
                                             outSize = res.size
                                             if outSize == 512 {
-                                                ImageOps.upscaleBicubic(src: orig256, fromSize: 256, toSize: 512, out: &activeOrig)
+                                                // [v24.10] Native 512x512 HD warp directly from full-res frame `ptr` (2x sharper teeth, lips, hair & skin!)
+                                                activeToFace = FaceAlign.weightedSimilarity(from: m.smoothPoints, to: FaceAlign.template(size: 512), mouthOpenRatio: mouthOpenRatio5) ?? to256
+                                                activeOrig = [Float](repeating: 0, count: 512 * 512 * 3)
+                                                ImageOps.warpToFace(base: UnsafePointer(ptr), srcWidth: outW, srcHeight: outH, srcBPR: bpr,
+                                                                    dstToSrc: activeToFace.inverse(), size: 512, out: &activeOrig)
                                                 activeMask = FaceFusionMasker.resizeMask(mask, fromSize: 256, toSize: 512)
                                                 activeOuterMask = FaceFusionMasker.resizeMask(outerMask256, fromSize: 256, toSize: 512)
                                                 activeOccMask = FaceFusionMasker.resizeMask(occMask256, fromSize: 256, toSize: 512)
-                                                activeToFace = FaceAlign.weightedSimilarity(from: m.smoothPoints, to: FaceAlign.template(size: 512), mouthOpenRatio: mouthOpenRatio5) ?? to256
                                             }
                                         }
                                         // [18] Resolve active SceneMarker overrides for current timestamp (if any)
@@ -1441,14 +1447,10 @@ final class VideoPipeline {
                                         // [v24.3] User-Selectable Lip Mode:
                                         // ON  (useVideoMouth=true):  100% solid video lips/corners/gloss + 35% source lip tint + corner-dot eraser (v24.2).
                                         // OFF (useVideoMouth=false): Micro Lip-Corner Geometric Warp keeping 100% source photo lips!
-                                        if let lm = lm68, !lm.outerLips.isEmpty {
+                                        if !options.useVideoMouth, let lm = lm68, !lm.outerLips.isEmpty {
                                             let outLipPoly = lm.outerLips.map { CGPoint(x: $0.x * meshScale, y: $0.y * meshScale) }
                                             let inLipPoly = lm.innerLips.map { CGPoint(x: $0.x * meshScale, y: $0.y * meshScale) }
-                                            if options.useVideoMouth {
-                                                ImageOps.alignLipContourAndCorners(orig: activeOrig, gen: &face, size: outSize, outerLipPolygon: outLipPoly, innerLipPolygon: inLipPoly)
-                                            } else {
-                                                ImageOps.warpSourceLipsToVideoContour(orig: activeOrig, gen: &face, size: outSize, outerLipPolygon: outLipPoly, innerLipPolygon: inLipPoly)
-                                            }
+                                            ImageOps.warpSourceLipsToVideoContour(orig: activeOrig, gen: &face, size: outSize, outerLipPolygon: outLipPoly, innerLipPolygon: inLipPoly)
                                         }
                                         // [v22.9] Route occluder/accessory masks to Tier-2 (activeOccMask) & jaw/cheek envelope to Tier-1 (activeOuterMask):
                                         if options.differencingMask {
@@ -1674,6 +1676,13 @@ final class VideoPipeline {
                                             gen: &face, mask: activeMask, size: outSize,
                                             strength: speedMode == .ultraQuality ? 0.34 : 0.28
                                         )
+                                        // [v24.10] Composite native 512px HD video lips & teeth AFTER temporal smoothing & micro-detail
+                                        // so moving lips & teeth are 100% razor-sharp with ZERO temporal blur & ZERO corner dots!
+                                        if options.useVideoMouth, let lm = lm68, !lm.outerLips.isEmpty {
+                                            let outLipPoly = lm.outerLips.map { CGPoint(x: $0.x * meshScale, y: $0.y * meshScale) }
+                                            let inLipPoly = lm.innerLips.map { CGPoint(x: $0.x * meshScale, y: $0.y * meshScale) }
+                                            ImageOps.alignLipContourAndCorners(orig: activeOrig, gen: &face, size: outSize, outerLipPolygon: outLipPoly, innerLipPolygon: inLipPoly)
+                                        }
                                         // v19.5 Core Face + Eyebrow + Anti-Fake-Lash Solidity Lock:
                                         // 1) Covers eyebrows (0.27..0.80) when unoccluded (cur > 0.56) so eyebrows stay crisp at every head angle.
                                         // 2) Seals tiny XSeg fake-eyelash pinholes inside the eye ovals (cur > 0.30) so spiky original lashes never bleed through,

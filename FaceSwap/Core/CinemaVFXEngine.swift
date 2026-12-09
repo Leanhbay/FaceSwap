@@ -1423,27 +1423,28 @@ extension CinemaVFXEngine {
                                 ng = min(max(ng + lfG * airW, 0.0), 1.0)
                                 nb = min(max(nb + lfB * airW, 0.0), 1.0)
                             }
-                            // 2) [v23.3] Smooth Anti-Dark-Streak Guard (NO mask punching -> zero cheek blotch!):
-                            //    Only fires when gen has an anomalous dark hairline/jaw shadow streak (oLum - postLum > 0.025)
-                            //    on clean bright orig skin (oLum > 0.28) in the outer forehead/temple/cheek/chin rim!
+                            // 2) [v24.10] Precision Anti-Dark-Rim Guard on Cheeks, Jaw & Chin:
+                            //    Erases any dark jawline/chin contour shadow from HyperSwap (oLum - postLum > 0.012)
+                            //    strictly on clean bright orig skin (oLum > 0.34) so zero dark rim remains around cheeks & chin!
                             let postLum = 0.299 * nr + 0.587 * ng + 0.114 * nb
                             let streakDrop = oLum - postLum
-                            if oLum > 0.28 && streakDrop > 0.025 && effRim > 0.04 {
-                                let dt = min(max((streakDrop - 0.025) / 0.075, 0.0), 1.0)
-                                let streakW = (dt * dt * (3.0 - 2.0 * dt)) * min(1.0, effRim * 1.15) * 0.94
+                            if oLum > 0.34 && oR >= oB * 0.99 && streakDrop > 0.012 && effRim > 0.02 {
+                                let dt = min(max((streakDrop - 0.012) / 0.048, 0.0), 1.0)
+                                let streakW = (dt * dt * (3.0 - 2.0 * dt)) * min(1.0, effRim * 1.25) * 0.98
                                 nr = nr * (1.0 - streakW) + oR * streakW
                                 ng = ng * (1.0 - streakW) + oG * streakW
                                 nb = nb * (1.0 - streakW) + oB * streakW
                             }
-                            // 3) [v24.3] Smooth Continuous Cheek-to-Chin Melt Ramp (NO hard yn > 0.68 step -> zero faint line!):
-                            //    Continuously eases meltCap from 0.62 (cheeks) to 0.46 (chin) across yn = 0.56..0.76!
-                            let chinT = min(max((yn - 0.56) / 0.20, 0.0), 1.0)
+                            // 3) [v24.10] Photorealistic Clean-Skin Cheek-to-Chin Melt (meltCap = 0.78 on lower cheeks/chin):
+                            //    Strictly gated on genuine clean bright skin (oLum > 0.36, oR >= oB) so dark hair NEVER bleeds
+                            //    into the cheeks, while lower-cheek & chin skin tones melt 100% invisibly!
+                            let chinT = min(max((yn - 0.48) / 0.22, 0.0), 1.0)
                             let chinSmooth = chinT * chinT * (3.0 - 2.0 * chinT)
-                            let meltCap: Float = 0.62 - 0.16 * chinSmooth
-                            if oLum > 0.20 && m < meltCap {
-                                let st = min(max((meltCap - m) / max(0.38, meltCap - 0.04), 0.0), 1.0)
-                                let quintic = st * st * st * (st * (st * 6.0 - 15.0) + 10.0)
-                                let meltW = quintic * 0.78 * rimAllowed
+                            let meltCap: Float = 0.62 + 0.16 * chinSmooth
+                            if oLum > 0.36 && oR >= oB * 0.99 && m < meltCap {
+                                let st = min(max((meltCap - m) / max(0.42, meltCap - 0.04), 0.0), 1.0)
+                                let sCurve = st * st * (3.0 - 2.0 * st)
+                                let meltW = (st * 0.35 + sCurve * 0.65) * 0.90 * rimAllowed
                                 let mR = nr * (1.0 - meltW) + oR * meltW
                                 let mG = ng * (1.0 - meltW) + oG * meltW
                                 let mB = nb * (1.0 - meltW) + oB * meltW
