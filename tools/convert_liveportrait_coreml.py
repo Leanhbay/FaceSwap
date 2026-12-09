@@ -11,12 +11,18 @@ Exports 4 lightweight Core ML models for 2.3x Wide-Crop Source-Mouth Retargeting
 import argparse
 import os
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 import coremltools as ct
 from huggingface_hub import hf_hub_download
 
 
-def trilinear_grid_sample_coreml(vol: torch.Tensor, grid: torch.Tensor) -> torch.Tensor:
+def trilinear_grid_sample_coreml(
+    vol: torch.Tensor,
+    grid: torch.Tensor,
+    align_corners: bool = False,
+    padding_mode: str = "zeros",
+) -> torch.Tensor:
     """
     Core ML-native 5D trilinear grid_sample replacement (zero custom C++/TensorRT plugins).
     vol:  [N, C, D, H, W]
@@ -25,9 +31,23 @@ def trilinear_grid_sample_coreml(vol: torch.Tensor, grid: torch.Tensor) -> torch
     N, C, D, H, W = vol.shape
     _, Do, Ho, Wo, _ = grid.shape
 
-    gx = (grid[..., 0] + 1.0) * 0.5 * (W - 1)
-    gy = (grid[..., 1] + 1.0) * 0.5 * (H - 1)
-    gz = (grid[..., 2] + 1.0) * 0.5 * (D - 1)
+    if align_corners:
+        gx = (grid[..., 0] + 1.0) * 0.5 * (W - 1)
+        gy = (grid[..., 1] + 1.0) * 0.5 * (H - 1)
+        gz = (grid[..., 2] + 1.0) * 0.5 * (D - 1)
+    else:
+        gx = ((grid[..., 0] + 1.0) * W - 1.0) * 0.5
+        gy = ((grid[..., 1] + 1.0) * H - 1.0) * 0.5
+        gz = ((grid[..., 2] + 1.0) * D - 1.0) * 0.5
+
+    if padding_mode == "zeros":
+        in_bounds = (
+            (gx >= 0.0) & (gx <= float(W - 1)) &
+            (gy >= 0.0) & (gy <= float(H - 1)) &
+            (gz >= 0.0) & (gz <= float(D - 1))
+        ).to(vol.dtype).unsqueeze(1)
+    else:
+        in_bounds = None
 
     gx = torch.clamp(gx, 0.0, float(W - 1))
     gy = torch.clamp(gy, 0.0, float(H - 1))
@@ -67,18 +87,61 @@ def trilinear_grid_sample_coreml(vol: torch.Tensor, grid: torch.Tensor) -> torch
     c11 = c110 * (1.0 - wx) + c111 * wx
     c0 = c00 * (1.0 - wy) + c01 * wy
     c1 = c10 * (1.0 - wy) + c11 * wy
-    return c0 * (1.0 - wz) + c1 * wz
+    out = c0 * (1.0 - wz) + c1 * wz
+    if in_bounds is not None:
+        out = out * in_bounds
+    return out
 
 
-def patch_5d_grid_sample():
-    orig_grid_sample = F.grid_sample
+def register_onnx2torch_gridsample():
+    """Register ONNX GridSample (opset 16/20/22) in onnx2torch with 5D Core ML trilinear support."""
+    from onnx2torch.node_converters.registry import add_converter
+    from onnx2torch.onnx_graph import OnnxGraph
+    from onnx2torch.onnx_node import OnnxNode
+    from onnx2torch.utils.common import OnnxToTorchModule, OperationConverterResult, onnx_mapping_from_node
 
-    def wrapped_grid_sample(inp, grid, mode="bilinear", padding_mode="zeros", align_corners=None):
-        if inp.ndim == 5:
-            return trilinear_grid_sample_coreml(inp, grid)
-        return orig_grid_sample(inp, grid, mode=mode, padding_mode=padding_mode, align_corners=align_corners)
+    class OnnxGridSample(nn.Module, OnnxToTorchModule):
+        def __init__(self, mode: str = "bilinear", padding_mode: str = "zeros", align_corners: bool = False):
+            super().__init__()
+            self.mode = mode
+            self.padding_mode = padding_mode
+            self.align_corners = align_corners
 
-    F.grid_sample = wrapped_grid_sample
+        def forward(self, inp: torch.Tensor, grid: torch.Tensor) -> torch.Tensor:
+            if inp.ndim == 5:
+                return trilinear_grid_sample_coreml(
+                    inp, grid, align_corners=self.align_corners, padding_mode=self.padding_mode
+                )
+            return F.grid_sample(
+                inp,
+                grid,
+                mode=self.mode,
+                padding_mode=self.padding_mode,
+                align_corners=self.align_corners,
+            )
+
+    @add_converter(operation_type="GridSample", version=16)
+    @add_converter(operation_type="GridSample", version=20)
+    @add_converter(operation_type="GridSample", version=22)
+    def _(node: OnnxNode, graph: OnnxGraph) -> OperationConverterResult:
+        raw_mode = node.attributes.get("mode", "linear")
+        if isinstance(raw_mode, bytes):
+            raw_mode = raw_mode.decode("utf-8")
+        mode_map = {"linear": "bilinear", "bilinear": "bilinear", "nearest": "nearest", "cubic": "bicubic", "bicubic": "bicubic"}
+        mode = mode_map.get(str(raw_mode).lower(), "bilinear")
+
+        raw_pad = node.attributes.get("padding_mode", "zeros")
+        if isinstance(raw_pad, bytes):
+            raw_pad = raw_pad.decode("utf-8")
+        pad = str(raw_pad).lower()
+        if pad not in ("zeros", "border", "reflection"):
+            pad = "zeros"
+
+        align_corners = bool(node.attributes.get("align_corners", 0))
+        return OperationConverterResult(
+            torch_module=OnnxGridSample(mode=mode, padding_mode=pad, align_corners=align_corners),
+            onnx_mapping=onnx_mapping_from_node(node=node),
+        )
 
 
 def convert_onnx_to_coreml_fp16(onnx_path: str, out_mlpackage: str, sample_inputs, input_specs, compute_units):
@@ -110,7 +173,7 @@ def main():
     args = parser.parse_args()
 
     os.makedirs(args.out, exist_ok=True)
-    patch_5d_grid_sample()
+    register_onnx2torch_gridsample()
 
     # Standard ONNX files (use warping_spade.onnx, NOT warping_spade-fix.onnx which needs TensorRT plugin!)
     targets = [
