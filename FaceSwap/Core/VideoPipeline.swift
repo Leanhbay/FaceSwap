@@ -32,12 +32,14 @@ struct PoseReferenceFace {
     let pitchDeg: Double
     let embedding: [Float]
     let geometry: FaceGeometryMetrics
+    let wideSource256: [Float]
 
-    init(yawDeg: Double, pitchDeg: Double, embedding: [Float], geometry: FaceGeometryMetrics = .neutral) {
+    init(yawDeg: Double, pitchDeg: Double, embedding: [Float], geometry: FaceGeometryMetrics = .neutral, wideSource256: [Float] = []) {
         self.yawDeg = yawDeg
         self.pitchDeg = pitchDeg
         self.embedding = embedding
         self.geometry = geometry
+        self.wideSource256 = wideSource256
     }
 }
 
@@ -645,11 +647,13 @@ final class VideoPipeline {
             let baseEmb: [Float]
             let classicLatent: [Float]
             let fusedGeo3D: FaceGeometryMetrics
+            let wideSource256: [Float]
         }
         let targetSources: [PreparedSource] = targets.map { t in
             let p = t.sourcePoses.isEmpty ? sourcePoses : t.sourcePoses
             let emb = p.first?.embedding ?? []
             let fused = FaceGeometryMetrics.fuseMultiAngle(p.map { ($0.geometry, $0.yawDeg, $0.pitchDeg) })
+            let wide256 = p.first(where: { $0.wideSource256.count == 256 * 256 * 3 })?.wideSource256 ?? []
             return PreparedSource(
                 poses: p,
                 nsEmbs: p.map { $0.embedding.map { NSNumber(value: $0) } },
@@ -657,7 +661,8 @@ final class VideoPipeline {
                 nsPitches: p.map { NSNumber(value: $0.pitchDeg) },
                 baseEmb: emb,
                 classicLatent: classicSwapper?.latent(from: emb) ?? [],
-                fusedGeo3D: fused
+                fusedGeo3D: fused,
+                wideSource256: wide256
             )
         }
 
@@ -668,6 +673,21 @@ final class VideoPipeline {
         let landmarker68: DenseFaceLandmarker? = options.dense68Landmarks ? DenseFaceLandmarker() : nil
         // [v22.5] Lazy-load LivePortrait ONLY when manual Face Editor is active (saves ~300MB RAM & prevents 4GB iPhone startup stall!)
         let expressionRestorer: ExpressionRestorer? = (options.expressionRestorer && options.faceEditor.isActive) ? ExpressionRestorer() : nil
+        // [v25.0] LivePortrait 2.3x Wide-Crop Source-Mouth Engine (active ONLY when useVideoMouth == false & models are installed)
+        var livePortraitMouth: LivePortraitMouthEngine? = nil
+        if !options.useVideoMouth {
+            var wideByTarget: [Int: [Float]] = [:]
+            for (idx, src) in targetSources.enumerated() where src.wideSource256.count == 256 * 256 * 3 {
+                wideByTarget[idx] = src.wideSource256
+            }
+            if !wideByTarget.isEmpty {
+                let engine = LivePortraitMouthEngine()
+                if engine.isAvailable && engine.prepareSources(targetWideCrops: wideByTarget) > 0 {
+                    livePortraitMouth = engine
+                }
+            }
+        }
+        defer { livePortraitMouth?.releaseAll() }
         let frameEnhancer: FrameEnhancer? = (options.frameEnhancer && options.frameEnhancerBlend > 0.01) ? FrameEnhancer() : nil
         let ellipse256 = FaceFusionMasker.createBoxMask(size: 256, blur: options.maskBlur, paddingPct: 2)
         let ellipse512 = FaceFusionMasker.createBoxMask(size: 512, blur: options.maskBlur, paddingPct: 2)
@@ -1711,7 +1731,24 @@ final class VideoPipeline {
                                         } else if let lm = lm68, !lm.outerLips.isEmpty {
                                             let outLipPoly = lm.outerLips.map { CGPoint(x: $0.x * meshScale, y: $0.y * meshScale) }
                                             let inLipPoly = lm.innerLips.map { CGPoint(x: $0.x * meshScale, y: $0.y * meshScale) }
-                                            ImageOps.warpSourceLipsToVideoContour(orig: activeOrig, gen: &face, size: outSize, outerLipPolygon: outLipPoly, innerLipPolygon: inLipPoly)
+                                            // [v25.0] Use LivePortrait 2.3x pure source-lip retargeting when models are installed;
+                                            // otherwise fall back seamlessly to v24.16 warpSourceLipsToVideoContour.
+                                            let usedLP = livePortraitMouth?.retargetMouthToFace(
+                                                targetIndex: m.targetIndex,
+                                                framePtr: UnsafePointer(ptr),
+                                                frameW: outW,
+                                                frameH: outH,
+                                                frameBPR: bpr,
+                                                faceBox: m.face.box,
+                                                toFace: activeToFace,
+                                                face: &face,
+                                                outSize: outSize,
+                                                outerLipPolygon: outLipPoly,
+                                                innerLipPolygon: inLipPoly
+                                            ) ?? false
+                                            if !usedLP {
+                                                ImageOps.warpSourceLipsToVideoContour(orig: activeOrig, gen: &face, size: outSize, outerLipPolygon: outLipPoly, innerLipPolygon: inLipPoly)
+                                            }
                                         }
                                         // v19.5 Core Face + Eyebrow + Anti-Fake-Lash Solidity Lock:
                                         // 1) Covers eyebrows (0.27..0.80) when unoccluded (cur > 0.56) so eyebrows stay crisp at every head angle.
