@@ -1201,24 +1201,21 @@ final class VideoPipeline {
                                         parBiRegion = prevBiRegionCache[m.targetIndex]
                                         parBiMouth = prevBiMouthCache[m.targetIndex]
                                     }
-                                    // [v24.6] When using Source-Photo Lips (useVideoMouth == false), run face_mesh_478 first (~1.2ms while XSeg/BiSeNet run in parallel)
-                                    // and neutralize ONLY narrow dark lip-parting creases & corner-liner wings in swapInput256 BEFORE HyperSwap 1A sees them!
+                                    // [v24.7] Run face_mesh_478 first (~1.2ms while XSeg/Selfie/BiSeNet already run in parallel on aneGroup)
+                                    // so BOTH Pre-Swap Lip-Crease Neutralizer AND Open-Eye Floating Fake-Lash Neutralizer use exact 3D landmarks!
+                                    if runMesh478, let lmDet = landmarker68 {
+                                        parLM68 = lmDet.detect(planarRGB: origSnap256, size: 256)
+                                    }
                                     if !options.useVideoMouth {
-                                        if runMesh478, let lmDet = landmarker68 {
-                                            parLM68 = lmDet.detect(planarRGB: origSnap256, size: 256)
-                                        }
                                         if let lm = parLM68, !lm.outerLips.isEmpty {
                                             ImageOps.neutralizePreSwapLipCrease(&swapInput256, size: 256, outerLipPolygon: lm.outerLips, innerLipPolygon: lm.innerLips)
                                         } else if !m.face.innerMouthPoints.isEmpty {
                                             let vIn = m.face.innerMouthPoints.map { to256.apply($0) }
                                             ImageOps.neutralizePreSwapLipCrease(&swapInput256, size: 256, outerLipPolygon: vIn, innerLipPolygon: vIn)
                                         }
-                                    } else if runMesh478, let lmDet = landmarker68 {
-                                        aneGroup.enter()
-                                        aneQueue.async {
-                                            parLM68 = lmDet.detect(planarRGB: origSnap256, size: 256)
-                                            aneGroup.leave()
-                                        }
+                                    }
+                                    if m.face.expression.eyeOpenRatio > 0.45, let lm = parLM68, !lm.leftEye.isEmpty, !lm.rightEye.isEmpty {
+                                        ImageOps.neutralizeFloatingFakeLashes(&swapInput256, size: 256, leftEye: lm.leftEye, rightEye: lm.rightEye, eyeOpenRatio: m.face.expression.eyeOpenRatio)
                                     }
 
                                     let swapRes256: ([Float], [Float]?)? = {
@@ -1557,9 +1554,11 @@ final class VideoPipeline {
                                                 if occSharp[i] < 0.88 && occSharp[i] > 0.06 {
                                                     let oR = activeOrig[i], oG = activeOrig[occPlane + i], oB = activeOrig[2 * occPlane + i]
                                                     let oLum = 0.299 * oR + 0.587 * oG + 0.114 * oB
-                                                    if oLum > 0.38 && oR >= oB * 1.02 {
-                                                        let st = min(max((oLum - 0.38) / 0.16, 0.0), 1.0)
-                                                        let rec = st * st * (3.0 - 2.0 * st) * 0.85
+                                                    // [v24.7] Strict bright-skin floor (oLum > 0.52, RGB skin gate):
+                                                    // protects warm medium-brown hair highlights (oLum 0.38..0.48) crossing the outer eyebrow tail!
+                                                    if oLum > 0.52 && oR > 0.56 && oG > 0.44 && oB > 0.38 && oR >= oB * 1.02 {
+                                                        let st = min(max((oLum - 0.52) / 0.14, 0.0), 1.0)
+                                                        let rec = st * st * (3.0 - 2.0 * st) * 0.82
                                                         occSharp[i] = min(1.0, occSharp[i] + (1.0 - occSharp[i]) * rec)
                                                     }
                                                 }
@@ -1681,7 +1680,7 @@ final class VideoPipeline {
                                         for y in sy0..<sy1 {
                                             let yn = Float(y) * invSolidS
                                             let dy = (yn - 0.520) / 0.280
-                                            let inEyeY = (yn >= 0.33 && yn <= 0.49)
+                                            let inEyeY = (yn >= 0.305 && yn <= 0.495)
                                             let inBrowY = (yn >= 0.24 && yn <= 0.34)
                                             let row = y * outSize
                                             for x in sx0..<sx1 {
@@ -1692,17 +1691,21 @@ final class VideoPipeline {
                                                 // Uses actual unblurred hair/hand/glasses mask `occSharp[idx]` so wispy hair or glasses over the eyebrow tail
                                                 // stay 100% smoothly ON TOP with zero popping/flickering, while unoccluded brows/eyes/lips remain razor-sharp!
                                                 let occFree = occSharp[idx]
-                                                // 1) Eyes: smooth gate (0.0 when hair/glasses/hand covers eye occFree <= 0.45 -> 1.0 when clear occFree >= 0.78)
-                                                if inEyeY && occFree > 0.45 && cur < 0.99 {
-                                                    let dlx = (xn - 0.345) / 0.148
-                                                    let dly = (yn - 0.415) / 0.072
-                                                    let drx = (xn - 0.655) / 0.148
-                                                    let dry = (yn - 0.415) / 0.072
+                                                // 1) [v24.7] Eyes + Upper Eyelid Lash-Zone Lock:
+                                                // Covers the upper eyelid (yn 0.305..0.495) using occSoft so XSeg/Selfie false-eyelash pinholes
+                                                // NEVER let tall original fake lashes float detached above the swapped upper lashline,
+                                                // while real thick bangs/hands/glasses (occSoft <= 0.52) still cut cleanly!
+                                                let eyeOccRef = max(occFree, occSoft[idx] * 0.92)
+                                                if inEyeY && eyeOccRef > 0.50 && cur < 0.995 {
+                                                    let dlx = (xn - 0.345) / 0.152
+                                                    let dly = (yn - 0.398) / 0.092
+                                                    let drx = (xn - 0.655) / 0.152
+                                                    let dry = (yn - 0.398) / 0.092
                                                     let er2 = min(dlx * dlx + dly * dly, drx * drx + dry * dry)
                                                     if er2 < 1.0 {
-                                                        let et = min(max((occFree - 0.45) / 0.33, 0.0), 1.0)
+                                                        let et = min(max((eyeOccRef - 0.50) / 0.28, 0.0), 1.0)
                                                         let eGate = et * et * (3.0 - 2.0 * et)
-                                                        let eBoost = (1.0 - er2) * 0.90 * eGate
+                                                        let eBoost = (1.0 - er2 * 0.72) * 0.95 * eGate
                                                         cur = min(1.0, cur + (1.0 - cur) * eBoost)
                                                         activeMask[idx] = cur
                                                     }
