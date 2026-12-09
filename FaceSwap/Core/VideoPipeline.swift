@@ -1448,14 +1448,8 @@ final class VideoPipeline {
                                             let lipPoly: [CGPoint] = m.face.innerMouthPoints.map { activeToFace.apply($0) }
                                             ImageOps.restoreNaturalMouthInterior(orig: activeOrig, gen: &face, innerMouthMask: mouthMask, size: outSize, innerLipPolygon: lipPoly, sourceLipMode: true)
                                         }
-                                        // [v24.3] User-Selectable Lip Mode:
-                                        // ON  (useVideoMouth=true):  100% solid video lips/corners/gloss + 35% source lip tint + corner-dot eraser (v24.2).
-                                        // OFF (useVideoMouth=false): Micro Lip-Corner Geometric Warp keeping 100% source photo lips!
-                                        if !options.useVideoMouth, let lm = lm68, !lm.outerLips.isEmpty {
-                                            let outLipPoly = lm.outerLips.map { CGPoint(x: $0.x * meshScale, y: $0.y * meshScale) }
-                                            let inLipPoly = lm.innerLips.map { CGPoint(x: $0.x * meshScale, y: $0.y * meshScale) }
-                                            ImageOps.warpSourceLipsToVideoContour(orig: activeOrig, gen: &face, size: outSize, outerLipPolygon: outLipPoly, innerLipPolygon: inLipPoly)
-                                        }
+                                        // [v24.16] Source-lip polish & black-line eraser moved AFTER opticalFlowStabilize & pureSourceMicroDetail
+                                        // so temporal flow & sharpening NEVER re-smear or re-sharpen the original video's lip line!
                                         // [v22.9] Route occluder/accessory masks to Tier-2 (activeOccMask) & jaw/cheek envelope to Tier-1 (activeOuterMask):
                                         if options.differencingMask {
                                             CinemaVFXEngine.applyDifferencingMask(orig: activeOrig, gen: face, mask: &activeOccMask, size: outSize, threshold: 0.42)
@@ -1701,12 +1695,23 @@ final class VideoPipeline {
                                             gen: &face, mask: activeMask, size: outSize,
                                             strength: speedMode == .ultraQuality ? 0.34 : 0.28
                                         )
-                                        // [v24.10] Composite native 512px HD video lips & teeth AFTER temporal smoothing & micro-detail
-                                        // so moving lips & teeth are 100% razor-sharp with ZERO temporal blur & ZERO corner dots!
-                                        if options.useVideoMouth, let lm = lm68, !lm.outerLips.isEmpty {
+                                        // [v24.16] Post-Temporal & Post-Sharpen Lip Finalizer:
+                                        // - ON  (useVideoMouth=true):  clears stray corner dots & matches perioral border around native 1080p video lips!
+                                        // - OFF (useVideoMouth=false): erases 100% of any residual original video lip-contour line & polishes source lips!
+                                        if options.useVideoMouth {
+                                            let outLipPoly: [CGPoint] = (lm68 != nil && !lm68!.outerLips.isEmpty)
+                                                ? lm68!.outerLips.map { CGPoint(x: $0.x * meshScale, y: $0.y * meshScale) }
+                                                : m.face.innerMouthPoints.map { activeToFace.apply($0) }
+                                            let inLipPoly: [CGPoint] = (lm68 != nil && !lm68!.innerLips.isEmpty)
+                                                ? lm68!.innerLips.map { CGPoint(x: $0.x * meshScale, y: $0.y * meshScale) }
+                                                : outLipPoly
+                                            if outLipPoly.count >= 8 {
+                                                ImageOps.alignLipContourAndCorners(orig: activeOrig, gen: &face, size: outSize, outerLipPolygon: outLipPoly, innerLipPolygon: inLipPoly)
+                                            }
+                                        } else if let lm = lm68, !lm.outerLips.isEmpty {
                                             let outLipPoly = lm.outerLips.map { CGPoint(x: $0.x * meshScale, y: $0.y * meshScale) }
                                             let inLipPoly = lm.innerLips.map { CGPoint(x: $0.x * meshScale, y: $0.y * meshScale) }
-                                            ImageOps.alignLipContourAndCorners(orig: activeOrig, gen: &face, size: outSize, outerLipPolygon: outLipPoly, innerLipPolygon: inLipPoly)
+                                            ImageOps.warpSourceLipsToVideoContour(orig: activeOrig, gen: &face, size: outSize, outerLipPolygon: outLipPoly, innerLipPolygon: inLipPoly)
                                         }
                                         // v19.5 Core Face + Eyebrow + Anti-Fake-Lash Solidity Lock:
                                         // 1) Covers eyebrows (0.27..0.80) when unoccluded (cur > 0.56) so eyebrows stay crisp at every head angle.
@@ -1811,15 +1816,20 @@ final class VideoPipeline {
                                             // [v24.11] True Zero-Resample Native 1080p Teeth & Inner-Lip Passthrough right before PasteBack:
                                             // Carves activeMask -> 0.0 strictly inside the parted inner mouth so original 1080p teeth & inner lip edges
                                             // stay 100% native HD with ZERO 512px resampling blur and ZERO temporal blur!
-                                            if (options.useVideoMouth || options.preserveInnerMouth),
-                                               let lm = lm68, !lm.outerLips.isEmpty, !lm.innerLips.isEmpty {
-                                                let outLipPoly = lm.outerLips.map { CGPoint(x: $0.x * meshScale, y: $0.y * meshScale) }
-                                                let inLipPoly = lm.innerLips.map { CGPoint(x: $0.x * meshScale, y: $0.y * meshScale) }
-                                                ImageOps.carveNativeInnerMouthMask(
-                                                    orig: activeOrig, gen: face, mask: &activeMask, size: outSize,
-                                                    outerLipPolygon: outLipPoly, innerLipPolygon: inLipPoly,
-                                                    useVideoMouth: options.useVideoMouth
-                                                )
+                                            if (options.useVideoMouth || options.preserveInnerMouth) {
+                                                let outLipPoly: [CGPoint] = (lm68 != nil && !lm68!.outerLips.isEmpty)
+                                                    ? lm68!.outerLips.map { CGPoint(x: $0.x * meshScale, y: $0.y * meshScale) }
+                                                    : m.face.innerMouthPoints.map { activeToFace.apply($0) }
+                                                let inLipPoly: [CGPoint] = (lm68 != nil && !lm68!.innerLips.isEmpty)
+                                                    ? lm68!.innerLips.map { CGPoint(x: $0.x * meshScale, y: $0.y * meshScale) }
+                                                    : outLipPoly
+                                                if outLipPoly.count >= 6 && inLipPoly.count >= 6 {
+                                                    ImageOps.carveNativeInnerMouthMask(
+                                                        orig: activeOrig, gen: face, mask: &activeMask, size: outSize,
+                                                        outerLipPolygon: outLipPoly, innerLipPolygon: inLipPoly,
+                                                        useVideoMouth: options.useVideoMouth
+                                                    )
+                                                }
                                             }
                                             // [v22.3] Clean Feathered Bicubic PasteBack (zero Laplacian dark hair-to-cheek halo!)
                                             ImageOps.pasteBack(frame: ptr, width: outW, height: outH, bpr: bpr,

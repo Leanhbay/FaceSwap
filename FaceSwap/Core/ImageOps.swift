@@ -1223,18 +1223,16 @@ enum ImageOps {
                     continue
                 }
 
-                // [v24.15] True 1D Vertical-Interpolation Black/Brown Lip-Line Eraser (512px):
+                // [v24.16] True 1D Vertical-Interpolation Black/Brown Lip-Line Eraser (512px, runs AFTER optical flow & sharpen):
                 // Completely erases ANY residual dark/black/brown horizontal video-lip line along `innerLipPolygon`
-                // by interpolating from `gen`'s OWN clean rosy upper & lower lip pixels 5..7px directly above & below!
-                // Leaves a super-soft natural rosy lip tint (ZERO black/brown line, ZERO flat paint, ZERO blur)
-                // while 100% protecting real teeth when the mouth is parted!
+                // by interpolating from `gen`'s OWN clean rosy upper & lower lip pixels 5..8px directly above & below!
                 let oR = orig[idx], oG = orig[plane + idx], oB = orig[2 * plane + idx]
                 let oRedness = oR - (oG * 0.55 + oB * 0.45)
                 let isRealTeethZone = hasInner && innerH > Float(size) * 0.015 && pointInPoly(px, py, innerLipPolygon) && oRedness < 0.055
-                let eraseBand = max(3.6, 4.6 * scale)
+                let eraseBand = max(4.2, 5.5 * scale)
                 if !wideOpen && !isRealTeethZone && distSeam <= eraseBand {
-                    let offA = max(4, Int((5.0 * scale).rounded()))
-                    let offB = max(6, Int((7.2 * scale).rounded()))
+                    let offA = max(4, Int((5.2 * scale).rounded()))
+                    let offB = max(6, Int((7.8 * scale).rounded()))
                     let yU1 = max(0, y - offA), yU2 = max(0, y - offB)
                     let yD1 = min(size - 1, y + offA), yD2 = min(size - 1, y + offB)
                     let iU1 = yU1 * size + x, iU2 = yU2 * size + x
@@ -1250,16 +1248,15 @@ enum ImageOps {
                     let surrB = 0.5 * (upB + dnB)
                     let surrL = 0.299 * surrR + 0.587 * surrG + 0.114 * surrB
                     let darkDrop = surrL - gL
-                    if darkDrop > 0.018 && surrL > 0.28 {
-                        let dt = min(max((darkDrop - 0.018) / 0.088, 0.0), 1.0)
+                    if darkDrop > 0.010 && surrL > 0.26 {
+                        let dt = min(max((darkDrop - 0.010) / 0.072, 0.0), 1.0)
                         let dSmooth = dt * dt * (3.0 - 2.0 * dt)
                         let sT = 1.0 - min(max(distSeam / eraseBand, 0.0), 1.0)
                         let sEnv = sT * sT * (3.0 - 2.0 * sT)
-                        // Replace black/brown crease with warm rosy lip tone (95% of surrounding lip luma, rosy tint -> ZERO black line!)
-                        let rosyR = min(1.0, surrR * 0.965)
-                        let rosyG = min(1.0, surrG * 0.925)
-                        let rosyB = min(1.0, surrB * 0.925)
-                        let w = min(0.94, (dSmooth * 0.70 + dt * 0.30) * sEnv)
+                        let rosyR = min(1.0, surrR * 0.985)
+                        let rosyG = min(1.0, surrG * 0.945)
+                        let rosyB = min(1.0, surrB * 0.945)
+                        let w = min(0.98, (dSmooth * 0.72 + dt * 0.28) * sEnv)
                         let invW = 1.0 - w
                         gen[idx]             = gr * invW + rosyR * w
                         gen[plane + idx]     = gg * invW + rosyG * w
@@ -1311,6 +1308,12 @@ enum ImageOps {
         }
         let mouthW = max(14.0, outMaxX - outMinX)
 
+        var outMinY = Float.greatestFiniteMagnitude, outMaxY = -Float.greatestFiniteMagnitude
+        for p in outerLipPolygon {
+            let py = Float(p.y)
+            if py < outMinY { outMinY = py }
+            if py > outMaxY { outMaxY = py }
+        }
         var inMinX = Float.greatestFiniteMagnitude, inMaxX = -Float.greatestFiniteMagnitude
         var inMinY = Float.greatestFiniteMagnitude, inMaxY = -Float.greatestFiniteMagnitude
         for p in innerLipPolygon {
@@ -1319,8 +1322,10 @@ enum ImageOps {
             if py < inMinY { inMinY = py }; if py > inMaxY { inMaxY = py }
         }
         let innerH = max(0.0, inMaxY - inMinY)
-        // Only carve when lips are genuinely parted (protects closed lips 100%)
-        guard innerH > Float(size) * 0.008 else { return }
+        // In OFF mode, only carve when lips are genuinely parted; in ON mode, ALWAYS carve the entire outerLipPolygon!
+        if !useVideoMouth {
+            guard innerH > Float(size) * 0.008 else { return }
+        }
 
         func pointInPoly(_ px: Float, _ py: Float, _ poly: [CGPoint]) -> Bool {
             var inside = false
@@ -1354,10 +1359,10 @@ enum ImageOps {
 
         let scale = Float(size) / 512.0
         let pad = Int(ceil(5.5 * scale))
-        let bx0 = max(2, Int(inMinX) - pad)
-        let bx1 = min(size - 3, Int(inMaxX) + pad)
-        let by0 = max(2, Int(inMinY) - pad)
-        let by1 = min(size - 3, Int(inMaxY) + pad)
+        let bx0 = max(2, Int(useVideoMouth ? outMinX : inMinX) - pad)
+        let bx1 = min(size - 3, Int(useVideoMouth ? outMaxX : inMaxX) + pad)
+        let by0 = max(2, Int(useVideoMouth ? outMinY : inMinY) - pad)
+        let by1 = min(size - 3, Int(useVideoMouth ? outMaxY : inMaxY) + pad)
         let bw = bx1 - bx0 + 1
         let bh = by1 - by0 + 1
         guard bw > 2 && bh > 2 else { return }
@@ -1384,14 +1389,19 @@ enum ImageOps {
                 let dEdge = minDistToPoly(px, py, innerLipPolygon)
 
                 if useVideoMouth {
-                    // [v24.12] ON mode: clean tight 0.6..2.0px cutout over teeth + wet inner lip edge (zero 512px/1080p speckle!)
-                    let sd: Float = insideIn ? -dEdge : dEdge
-                    let solidR = 0.6 * scale
-                    let fadeR = 2.0 * scale
+                    // [v24.16] ON mode: 100% NATIVE 1080p ORIGINAL VIDEO LIPS & TEETH!
+                    // Carves mask -> 0.0 across the entire outerLipPolygon (with silky 2.8px border feather)
+                    // while keeping the outer mouth corners (outside outerLipPolygon) at mask = 1.0 so the
+                    // corner-dot eraser in `alignLipContourAndCorners` holds 100% with ZERO source-lip bleed!
+                    let insideOut = pointInPoly(px, py, outerLipPolygon)
+                    let dOut = minDistToPoly(px, py, outerLipPolygon)
+                    let sd: Float = insideOut ? -dOut : dOut
+                    let solidR: Float = -0.4 * scale
+                    let fadeR: Float  =  2.6 * scale
                     if sd <= fadeR {
-                        let t = 1.0 - min(max((sd - solidR) / max(0.6, fadeR - solidR), 0.0), 1.0)
+                        let t = 1.0 - min(max((sd - solidR) / max(0.8, fadeR - solidR), 0.0), 1.0)
                         let s = t * t * (3.0 - 2.0 * t)
-                        rawCarve[ly * bw + lx] = s * cornerGuard
+                        rawCarve[ly * bw + lx] = s
                     }
                 } else {
                     // [v24.14] OFF mode: Protect fuller source upper lip 100% + Unified Contiguous 1080p Teeth Window!
