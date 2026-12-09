@@ -352,9 +352,26 @@ enum CinemaVFXEngine {
         let src = gen
         let invTaps = 1.0 / Float(taps)
 
+        // [v24.11] Exempt crisp eye/eyelash band (yn 0.29..0.49, xn 0.18..0.82) from directional shutter blur
+        // so individual eyelashes stay 100% razor-sharp during head motion & blinks!
+        let invS = 1.0 / Float(size)
         for y in 0..<size {
+            let yn = Float(y) * invS
+            let eyeY = (yn >= 0.27 && yn <= 0.51)
+                ? min(min((yn - 0.27) / 0.03, (0.51 - yn) / 0.03), 1.0)
+                : 0.0
             let row = y * size
             for x in 0..<size {
+                let di = row + x
+                var blurW: Float = 1.0
+                if eyeY > 0.0 {
+                    let xn = Float(x) * invS
+                    if xn >= 0.16 && xn <= 0.84 {
+                        let eyeX = min(min((xn - 0.16) / 0.03, (0.84 - xn) / 0.03), 1.0)
+                        blurW = 1.0 - min(eyeY, eyeX)
+                    }
+                }
+                if blurW <= 0.01 { continue }
                 var sr: Float = 0, sg: Float = 0, sb: Float = 0
                 for k in -half...half {
                     let sx = min(max(Int((Float(x) + dx * Float(k)).rounded()), 0), size - 1)
@@ -362,10 +379,10 @@ enum CinemaVFXEngine {
                     let si = sy * size + sx
                     sr += src[si]; sg += src[plane + si]; sb += src[2 * plane + si]
                 }
-                let di = row + x
-                gen[di] = sr * invTaps
-                gen[plane + di] = sg * invTaps
-                gen[2 * plane + di] = sb * invTaps
+                let invB = 1.0 - blurW
+                gen[di]             = src[di]             * invB + (sr * invTaps) * blurW
+                gen[plane + di]     = src[plane + di]     * invB + (sg * invTaps) * blurW
+                gen[2 * plane + di] = src[2 * plane + di] * invB + (sb * invTaps) * blurW
             }
         }
     }
@@ -1279,8 +1296,8 @@ extension CinemaVFXEngine {
         let dynCX: Float = mSumW > 4.0 ? min(max(mSumX / mSumW, 0.38), 0.62) : 0.50
         let dynRX: Float = (mMaxX > mMinX + 0.25) ? min(max((mMaxX - mMinX) * 0.46, 0.24), 0.36) : 0.34
 
-        // [v24.9] Wider 42px low-frequency Poisson skin-delta field for invisible jaw/chin tone melting
-        let lfRad = max(12, size / 12)
+        // [v24.11] Ultra-wide 51px low-frequency Poisson skin-delta field for zero-seam cheek/jaw/chin tone melting
+        let lfRad = max(16, size / 10)
         var rawDR = [Float](repeating: 0, count: plane)
         var rawDG = [Float](repeating: 0, count: plane)
         var rawDB = [Float](repeating: 0, count: plane)
@@ -1406,10 +1423,12 @@ extension CinemaVFXEngine {
                             let dxR = (xn - dynCX) / dynRX
                             let dyR = (yn - 0.50) / 0.38
                             let radR = sqrt(dxR * dxR + dyR * dyR)
-                            let jawStart: Float = (yn > 0.54) ? 0.62 : 0.74
-                            let pt = min(max((radR - jawStart) / 0.32, 0.0), 1.0)
+                            // [v24.11] Start lower-cheek & chin skin-tone harmonization earlier (radR 0.46..0.82)
+                            // so gen's skin color converges 100% to orig BEFORE activeMask drops -> ZERO diagonal cheek/chin seam!
+                            let jawStart: Float = (yn > 0.48) ? 0.46 : 0.70
+                            let pt = min(max((radR - jawStart) / 0.36, 0.0), 1.0)
                             let perimRing = pt * pt * (3.0 - 2.0 * pt)
-                            let effRim = max(rimBand, perimRing * 0.98) * rimAllowed
+                            let effRim = max(rimBand, perimRing * 1.00) * rimAllowed
 
                             // 1) Apply the 42px spatially-smoothed skin delta (matches outer cheek, jaw & chin skin tone seamlessly!)
                             let wDen = smSW[i]
@@ -1435,16 +1454,16 @@ extension CinemaVFXEngine {
                                 ng = ng * (1.0 - streakW) + oG * streakW
                                 nb = nb * (1.0 - streakW) + oB * streakW
                             }
-                            // 3) [v24.10] Photorealistic Clean-Skin Cheek-to-Chin Melt (meltCap = 0.78 on lower cheeks/chin):
-                            //    Strictly gated on genuine clean bright skin (oLum > 0.36, oR >= oB) so dark hair NEVER bleeds
-                            //    into the cheeks, while lower-cheek & chin skin tones melt 100% invisibly!
-                            let chinT = min(max((yn - 0.48) / 0.22, 0.0), 1.0)
+                            // 3) [v24.11] Zero-Seam Clean-Skin Cheek-to-Chin Melt (meltCap = 0.92 on lower cheeks/chin):
+                            //    Strictly gated on genuine clean bright skin (oLum > 0.35, oR >= oB*0.98) so dark hair NEVER bleeds
+                            //    into the cheeks, while lower-cheek & chin skin tones converge 100% invisibly with ZERO diagonal line!
+                            let chinT = min(max((yn - 0.46) / 0.20, 0.0), 1.0)
                             let chinSmooth = chinT * chinT * (3.0 - 2.0 * chinT)
-                            let meltCap: Float = 0.62 + 0.16 * chinSmooth
-                            if oLum > 0.36 && oR >= oB * 0.99 && m < meltCap {
-                                let st = min(max((meltCap - m) / max(0.42, meltCap - 0.04), 0.0), 1.0)
+                            let meltCap: Float = 0.64 + 0.28 * chinSmooth
+                            if oLum > 0.35 && oR >= oB * 0.98 && m < meltCap {
+                                let st = min(max((meltCap - m) / max(0.44, meltCap - 0.04), 0.0), 1.0)
                                 let sCurve = st * st * (3.0 - 2.0 * st)
-                                let meltW = (st * 0.35 + sCurve * 0.65) * 0.90 * rimAllowed
+                                let meltW = (st * 0.40 + sCurve * 0.60) * 0.95 * rimAllowed
                                 let mR = nr * (1.0 - meltW) + oR * meltW
                                 let mG = ng * (1.0 - meltW) + oG * meltW
                                 let mB = nb * (1.0 - meltW) + oB * meltW
@@ -1487,7 +1506,9 @@ extension CinemaVFXEngine {
         defer { eyelidStateLock.unlock() }
         let key = (targetIndex << 2) | (eyeIndex & 3)
         let prev = prevEyelidClosure[key] ?? raw
-        let smoothed = (abs(raw - prev) > 0.45) ? raw : (raw * 0.72 + prev * 0.28)
+        // [v24.11] Zero-lag 1:1 eyelid & eyelash blink sweep: only damp tiny static jitter (<= 0.10),
+        // track real mid-blink closing/opening immediately on the exact frame!
+        let smoothed = (abs(raw - prev) > 0.10) ? raw : (raw * 0.90 + prev * 0.10)
         prevEyelidClosure[key] = smoothed
         return smoothed
     }

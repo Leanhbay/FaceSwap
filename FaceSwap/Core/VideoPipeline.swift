@@ -1594,6 +1594,14 @@ final class VideoPipeline {
                                             FaceFusionMasker.boxBlurMask(occSharp, size: outSize, radius: fOcc1),
                                             size: outSize, radius: fOcc2
                                         )
+                                        // [v24.11] Ultra-wide lower-cheek/chin clean-skin feather (13px+7px at 512px) so BiSeNet/Selfie
+                                        // NEVER leave a diagonal cut across clean lower cheek & chin skin while dark hair stays 1px crisp!
+                                        let fLow1 = outSize >= 512 ? 13 : 7
+                                        let fLow2 = outSize >= 512 ? 7 : 4
+                                        let occLowerSoft = FaceFusionMasker.boxBlurMask(
+                                            FaceFusionMasker.boxBlurMask(occSharp, size: outSize, radius: fLow1),
+                                            size: outSize, radius: fLow2
+                                        )
 
                                         // [v23.8] Yaw-Adaptive Curved-Arc Center & Width:
                                         // Shifts radial feather center smoothly with head yaw so sideways turns NEVER leave a hard dark/gray rim on the far cheek!
@@ -1612,25 +1620,36 @@ final class VideoPipeline {
                                             } else {
                                                 browBandProtect = 0.0
                                             }
+                                            let lowerFaceT = min(max((ynD - 0.46) / 0.14, 0.0), 1.0)
+                                            let lowerFaceW = lowerFaceT * lowerFaceT * (3.0 - 2.0 * lowerFaceT)
                                             let row = y * outSize
                                             for x in 0..<outSize {
                                                 let i = row + x
                                                 let xnD = Float(x) * invDualS
                                                 let dx = (xnD - (0.50 + yawRadShift)) / yawRx
                                                 let rad = sqrt(dx * dx + dy2)
-                                                // C2 quintic radial transition: 0.0 inside face & eyebrow band -> 1.0 on curved outer cheek/chin arc!
-                                                let rt = min(max((rad - 0.66) / 0.22, 0.0), 1.0)
+
+                                                // [v24.11] Clean bright lower-cheek/chin skin starts transitioning at rad=0.46..0.70
+                                                // while dark hair (oLum <= 0.34) & eyebrow band stay 100% razor-sharp on sharpVal!
+                                                let oR = activeOrig[i], oG = activeOrig[occPlane + i], oB = activeOrig[2 * occPlane + i]
+                                                let oLumD = 0.299 * oR + 0.587 * oG + 0.114 * oB
+                                                let isCleanSkin = (oLumD > 0.34 && oR >= oB * 0.98)
+                                                let skinLowerW: Float = isCleanSkin ? lowerFaceW : 0.0
+                                                let radStart: Float = 0.66 - 0.20 * skinLowerW
+                                                let radSpan: Float  = 0.22 + 0.04 * skinLowerW
+                                                let rt = min(max((rad - radStart) / radSpan, 0.0), 1.0)
                                                 let baseOuterW = rt * rt * rt * (rt * (rt * 6.0 - 15.0) + 10.0)
                                                 let inBrowX = (xnD >= 0.16 && xnD <= 0.84) ? 1.0 : 0.0
                                                 let outerW = baseOuterW * (1.0 - browBandProtect * Float(inBrowX))
 
-                                                // [v24.9] Ultra-Gentle Linear+Smoothstep Roll-Off (0.04..0.96) — eliminates steep quintic color-step line on both sides of the chin!
+                                                // [v24.11] Ultra-Gentle Linear+Smoothstep Roll-Off (0.04..0.96) + wider lower-cheek soft mask
                                                 let osT = min(max((outerSilky[i] - 0.04) / 0.92, 0.0), 1.0)
                                                 let osSmooth = osT * osT * (3.0 - 2.0 * osT)
                                                 let outerInward = osT * 0.50 + osSmooth * 0.50
-                                                let ocT = min(max((occSoft[i] - 0.08) / 0.86, 0.0), 1.0)
+                                                let occBlendSrc = occSoft[i] * (1.0 - skinLowerW) + occLowerSoft[i] * skinLowerW
+                                                let ocT = min(max((occBlendSrc - 0.06) / 0.88, 0.0), 1.0)
                                                 let ocSmooth = ocT * ocT * (3.0 - 2.0 * ocT)
-                                                let softInward = ocT * 0.45 + ocSmooth * 0.55
+                                                let softInward = ocT * 0.48 + ocSmooth * 0.52
 
                                                 let sharpVal = (occSharp[i] < 0.48) ? min(occSharp[i], occAA[i]) : occAA[i]
                                                 let occVal = sharpVal * (1.0 - outerW) + softInward * outerW
@@ -1782,6 +1801,19 @@ final class VideoPipeline {
                                         if visRatio > 0.04 {
                                             if options.colorMatch {
                                                 CinemaVFXEngine.applyBoundarySeamlessSkinBlend(orig: activeOrig, gen: &face, mask: &activeMask, size: outSize)
+                                            }
+                                            // [v24.11] True Zero-Resample Native 1080p Teeth & Inner-Lip Passthrough right before PasteBack:
+                                            // Carves activeMask -> 0.0 strictly inside the parted inner mouth so original 1080p teeth & inner lip edges
+                                            // stay 100% native HD with ZERO 512px resampling blur and ZERO temporal blur!
+                                            if (options.useVideoMouth || options.preserveInnerMouth),
+                                               let lm = lm68, !lm.outerLips.isEmpty, !lm.innerLips.isEmpty {
+                                                let outLipPoly = lm.outerLips.map { CGPoint(x: $0.x * meshScale, y: $0.y * meshScale) }
+                                                let inLipPoly = lm.innerLips.map { CGPoint(x: $0.x * meshScale, y: $0.y * meshScale) }
+                                                ImageOps.carveNativeInnerMouthMask(
+                                                    orig: activeOrig, mask: &activeMask, size: outSize,
+                                                    outerLipPolygon: outLipPoly, innerLipPolygon: inLipPoly,
+                                                    useVideoMouth: options.useVideoMouth
+                                                )
                                             }
                                             // [v22.3] Clean Feathered Bicubic PasteBack (zero Laplacian dark hair-to-cheek halo!)
                                             ImageOps.pasteBack(frame: ptr, width: outW, height: outH, bpr: bpr,

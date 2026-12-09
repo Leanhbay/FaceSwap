@@ -815,9 +815,9 @@ enum ImageOps {
         }
         let innerH = hasInner ? max(0.0, inMaxY - inMinY) : 0.0
         let openRatio = innerH / tWidth
-        // [v24.9] Neutralize dark lip crease smoothly on closed & slightly parted lips (openRatio <= 0.18)
+        // [v24.11] Neutralize dark lip crease & faint video-lip shadow smoothly on closed/slightly parted lips (openRatio <= 0.22)
         // while keeping real white teeth & inner lip contours 100% razor-sharp!
-        let centerGate = 1.0 - min(max((openRatio - 0.18) / 0.14, 0.0), 1.0)
+        let centerGate = 1.0 - min(max((openRatio - 0.22) / 0.14, 0.0), 1.0)
 
         func pointInPoly(_ px: Float, _ py: Float, _ poly: [CGPoint]) -> Bool {
             var inside = false
@@ -913,9 +913,9 @@ enum ImageOps {
                     if min(topL, botL) < 0.16 { continue }
                     let surrL = 0.5 * (topL + botL)
                     let valleyDrop = surrL - lum
-                    if valleyDrop <= 0.015 { continue }
+                    if valleyDrop <= 0.010 { continue }
 
-                    let vt = min(max((valleyDrop - 0.015) / 0.070, 0.0), 1.0)
+                    let vt = min(max((valleyDrop - 0.010) / 0.055, 0.0), 1.0)
                     let valleyS = vt * vt * (3.0 - 2.0 * vt)
                     let seamEnv = 1.0 - min(max(distSeam / seamRad, 0.0), 1.0)
                     let cornerEnv = 1.0 - min(max(dCorner / cornerRad, 0.0), 1.0)
@@ -1184,39 +1184,189 @@ enum ImageOps {
                     continue
                 }
 
-                // 1) [v24.8] Zero-blur warm lift on any residual faint seam pixel (no 3x3 blur!)
-                if !wideOpen && distSeam <= seamBand && gL < pureLipL * 0.72 {
-                    let darkAmt = min(1.0, (pureLipL * 0.72 - gL) / max(0.10, pureLipL * 0.42))
-                    let dT = 1.0 - min(max(distSeam / seamBand, 0.0), 1.0)
+                // 1) [v24.11] Zero-blur warm lift on any residual faint video-lip overlap shadow (protects white teeth 100%!)
+                if !wideOpen && distSeam <= seamBand * 1.15 && gL < pureLipL * 0.78 {
+                    let darkAmt = min(1.0, (pureLipL * 0.78 - gL) / max(0.10, pureLipL * 0.44))
+                    let dT = 1.0 - min(max(distSeam / (seamBand * 1.15), 0.0), 1.0)
                     let dSmooth = dT * dT * (3.0 - 2.0 * dT)
-                    let liftedL = gL + (pureLipL * 0.72 - gL) * (0.62 * dSmooth)
-                    let lScale = min(max(liftedL / max(pureLipL, 0.08), 0.58), 0.96)
+                    let liftedL = gL + (pureLipL * 0.78 - gL) * (0.72 * dSmooth)
+                    let lScale = min(max(liftedL / max(pureLipL, 0.08), 0.60), 0.98)
                     let warmR = min(1.0, pureLipR * lScale * 1.03)
-                    let warmG = min(1.0, pureLipG * lScale * 0.90)
-                    let warmB = min(1.0, pureLipB * lScale * 0.90)
-                    let w = min(0.68, darkAmt * dSmooth * 0.72)
+                    let warmG = min(1.0, pureLipG * lScale * 0.91)
+                    let warmB = min(1.0, pureLipB * lScale * 0.91)
+                    let w = min(0.78, darkAmt * dSmooth * 0.80)
                     let invW = 1.0 - w
                     gen[idx]             = gr * invW + warmR * w
                     gen[plane + idx]     = gg * invW + warmG * w
                     gen[2 * plane + idx] = gb * invW + warmB * w
-                } else if gL > 0.26 {
-                    // 2) Crisp 512px positive-only lip-body & gloss micro-clarity (zero dark ringing, zero blur!)
+                } else if gL > 0.25 {
+                    // 2) [v24.11] Crisp 512px positive-only source-lip body & gloss micro-clarity (zero dark ringing, zero blur!)
                     let dOut = minDistToPoly(px, py, outerLipPolygon)
-                    if dOut > max(1.4, 1.8 * scale) {
+                    if dOut > max(1.3, 1.6 * scale) {
                         let lAvg = 0.25 * (
                             (0.299 * srcCopy[idx - 1] + 0.587 * srcCopy[plane + idx - 1] + 0.114 * srcCopy[2 * plane + idx - 1]) +
                             (0.299 * srcCopy[idx + 1] + 0.587 * srcCopy[plane + idx + 1] + 0.114 * srcCopy[2 * plane + idx + 1]) +
                             (0.299 * srcCopy[idx - size] + 0.587 * srcCopy[plane + idx - size] + 0.114 * srcCopy[2 * plane + idx - size]) +
                             (0.299 * srcCopy[idx + size] + 0.587 * srcCopy[plane + idx + size] + 0.114 * srcCopy[2 * plane + idx + size])
                         )
-                        let hi = max(0.0, gL - lAvg - 0.003)
+                        let hi = max(0.0, gL - lAvg - 0.0025)
                         if hi > 0.0 {
-                            let boost = min(0.042, hi * 0.45)
+                            let boost = min(0.056, hi * 0.58)
                             gen[idx]             = min(1.0, gr + boost)
                             gen[plane + idx]     = min(1.0, gg + boost)
                             gen[2 * plane + idx] = min(1.0, gb + boost)
                         }
                     }
+                }
+            }
+        }
+    }
+
+    /// [v24.11] True Zero-Resample Native 1080p Teeth & Inner-Lip Passthrough Cutout:
+    /// Carves `mask -> 0.0` strictly inside the parted inner-mouth window right before `pasteBack` so
+    /// the raw 1080p original video teeth & inner wet-lip edges pass through untouched (ZERO 512px resampling blur,
+    /// ZERO temporal optical-flow blur!), while keeping both mouth corners at `mask = 1.0` so the corner-dot eraser holds 100%!
+    static func carveNativeInnerMouthMask(orig: [Float],
+                                          mask: inout [Float],
+                                          size: Int,
+                                          outerLipPolygon: [CGPoint],
+                                          innerLipPolygon: [CGPoint],
+                                          useVideoMouth: Bool) {
+        let plane = size * size
+        guard orig.count == plane * 3, mask.count == plane,
+              outerLipPolygon.count >= 6, innerLipPolygon.count >= 6 else { return }
+
+        var outMinX = Float.greatestFiniteMagnitude, outMaxX = -Float.greatestFiniteMagnitude
+        for p in outerLipPolygon {
+            let px = Float(p.x)
+            if px < outMinX { outMinX = px }
+            if px > outMaxX { outMaxX = px }
+        }
+        let mouthW = max(14.0, outMaxX - outMinX)
+
+        var inMinX = Float.greatestFiniteMagnitude, inMaxX = -Float.greatestFiniteMagnitude
+        var inMinY = Float.greatestFiniteMagnitude, inMaxY = -Float.greatestFiniteMagnitude
+        for p in innerLipPolygon {
+            let px = Float(p.x), py = Float(p.y)
+            if px < inMinX { inMinX = px }; if px > inMaxX { inMaxX = px }
+            if py < inMinY { inMinY = py }; if py > inMaxY { inMaxY = py }
+        }
+        let innerH = max(0.0, inMaxY - inMinY)
+        // Only carve when lips are genuinely parted (protects closed lips 100%)
+        guard innerH > Float(size) * 0.008 else { return }
+
+        func pointInPoly(_ px: Float, _ py: Float, _ poly: [CGPoint]) -> Bool {
+            var inside = false
+            var j = poly.count - 1
+            for i in 0..<poly.count {
+                let xi = Float(poly[i].x), yi = Float(poly[i].y)
+                let xj = Float(poly[j].x), yj = Float(poly[j].y)
+                if ((yi > py) != (yj > py)) && (px < (xj - xi) * (py - yi) / ((yj - yi) + 1e-6) + xi) {
+                    inside.toggle()
+                }
+                j = i
+            }
+            return inside
+        }
+
+        func minDistToPoly(_ px: Float, _ py: Float, _ poly: [CGPoint]) -> Float {
+            var best2: Float = Float.greatestFiniteMagnitude
+            let n = poly.count
+            for k in 0..<n {
+                let a = poly[k], b = poly[(k + 1) % n]
+                let ax = Float(a.x), ay = Float(a.y), bx = Float(b.x), by = Float(b.y)
+                let vx = bx - ax, vy = by - ay
+                let len2 = vx * vx + vy * vy
+                let t = len2 > 1e-4 ? min(max(((px - ax) * vx + (py - ay) * vy) / len2, 0.0), 1.0) : 0.0
+                let dx = px - (ax + t * vx), dy = py - (ay + t * vy)
+                let d2 = dx * dx + dy * dy
+                if d2 < best2 { best2 = d2 }
+            }
+            return sqrt(best2)
+        }
+
+        let scale = Float(size) / 512.0
+        let pad = Int(ceil(5.5 * scale))
+        let bx0 = max(2, Int(inMinX) - pad)
+        let bx1 = min(size - 3, Int(inMaxX) + pad)
+        let by0 = max(2, Int(inMinY) - pad)
+        let by1 = min(size - 3, Int(inMaxY) + pad)
+        let bw = bx1 - bx0 + 1
+        let bh = by1 - by0 + 1
+        guard bw > 2 && bh > 2 else { return }
+
+        var rawCarve = [Float](repeating: 0, count: bw * bh)
+        let wideOpen = innerH > Float(size) * 0.042
+        let vInsetTop = useVideoMouth ? 0.0 : min(innerH * 0.13, 2.4 * scale)
+
+        for y in by0...by1 {
+            let py = Float(y) + 0.5
+            let ly = y - by0
+            let row = y * size
+            for x in bx0...bx1 {
+                let px = Float(x) + 0.5
+                let lx = x - bx0
+
+                // Keep outer mouth corners (u < 0.16 or u > 0.84) at 0% carve so corner-dot eraser stays 100% locked!
+                let u = min(max((px - outMinX) / mouthW, 0.0), 1.0)
+                let cL = min(max((u - 0.16) / 0.10, 0.0), 1.0)
+                let cR = min(max((0.84 - u) / 0.10, 0.0), 1.0)
+                let cornerGuard = min(cL * cL * (3.0 - 2.0 * cL), cR * cR * (3.0 - 2.0 * cR))
+                if cornerGuard <= 0.01 { continue }
+
+                let insideIn = pointInPoly(px, py, innerLipPolygon)
+                let dEdge = minDistToPoly(px, py, innerLipPolygon)
+
+                if useVideoMouth {
+                    // ON mode: carve teeth + inner mouth opening + 2.2px inner wet-lip edges in the center -> 100% raw 1080p HD!
+                    let sd: Float = insideIn ? -dEdge : dEdge
+                    let solidR = 1.6 * scale
+                    let fadeR = 3.8 * scale
+                    if sd <= fadeR {
+                        let t = 1.0 - min(max((sd - solidR) / max(0.8, fadeR - solidR), 0.0), 1.0)
+                        let s = t * t * (3.0 - 2.0 * t)
+                        rawCarve[ly * bw + lx] = s * cornerGuard
+                    }
+                } else {
+                    // OFF mode (preserveInnerMouth): carve strictly on white/ivory teeth + wide-open interior
+                    // while protecting the fuller source upper & lower lips 100%!
+                    if !insideIn { continue }
+                    if py < inMinY + vInsetTop { continue }
+                    let idx = row + x
+                    let oR = orig[idx], oG = orig[plane + idx], oB = orig[2 * plane + idx]
+                    let oLum = 0.299 * oR + 0.587 * oG + 0.114 * oB
+                    let maxC = max(oR, max(oG, oB)), minC = min(oR, min(oG, oB))
+                    let sat = maxC > 1e-4 ? (maxC - minC) / maxC : 0.0
+
+                    let isTeeth = (oLum > 0.42 && sat < 0.25)
+                    let isDeepCavity = (wideOpen && dEdge >= 1.2 * scale && oLum < 0.34)
+                    if isTeeth || isDeepCavity {
+                        let edgeRamp = min(1.0, dEdge / max(0.8, 1.4 * scale))
+                        let toothBoost: Float = isTeeth ? 1.0 : edgeRamp
+                        rawCarve[ly * bw + lx] = toothBoost * cornerGuard
+                    }
+                }
+            }
+        }
+
+        // 1px clean anti-alias pass on the local cutout so teeth/inner-lip transitions are silky-crisp
+        for ly in 0..<bh {
+            let y = by0 + ly
+            let row = y * size
+            let ym = max(0, ly - 1) * bw
+            let y0 = ly * bw
+            let yp = min(bh - 1, ly + 1) * bw
+            for lx in 0..<bw {
+                let xm = max(0, lx - 1)
+                let xp = min(bw - 1, lx + 1)
+                let c = rawCarve[y0 + lx]
+                let avg = (
+                    rawCarve[ym + lx] + rawCarve[yp + lx] +
+                    rawCarve[y0 + xm] + rawCarve[y0 + xp] + c * 4.0
+                ) * 0.125
+                let eff = max(c * 0.85, avg)
+                if eff > 0.005 {
+                    mask[row + (bx0 + lx)] *= (1.0 - min(1.0, eff))
                 }
             }
         }
