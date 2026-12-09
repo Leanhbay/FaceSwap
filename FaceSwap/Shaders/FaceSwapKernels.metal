@@ -405,9 +405,10 @@ kernel void opticalFlowTemporalKernel(
         float motionRelease = smoothstep(0.002f, 0.007f, flowErr);
         effInvA = mix(0.06f, 0.0f, motionRelease);
     } else if (inEyelidRim) {
-        // [v23.6] Crisp instant-release eyelid & eyelash tracking (0.06..0.10) -> ZERO double/blurry lashes during blinks & winks!
-        float motionRelease = smoothstep(0.002f, 0.007f, flowErr);
-        float rimLock = clamp(0.06f + ganFlicker * 0.04f, 0.0f, 0.10f);
+        // [v24.11] 1:1 Per-Strand Eyelash Tracking: instant release on tiny lash flowErr (0.0008..0.0032) OR genMove (0.010..0.028)
+        // so every moving eyelash strand tracks frame-accurately during mid-blink with ZERO lag or ghost smear!
+        float motionRelease = max(smoothstep(0.0008f, 0.0032f, flowErr), smoothstep(0.010f, 0.028f, genMove));
+        float rimLock = clamp(0.045f + ganFlicker * 0.030f, 0.0f, 0.075f);
         effInvA = mix(rimLock, 0.0f, motionRelease);
     } else if (inPhiltrumLipZone) {
         // [v23.9] Zero-Flicker Still Lips (0.14) + Instant Motion Release (0.002..0.006 -> 0.0) when speaking/smiling!
