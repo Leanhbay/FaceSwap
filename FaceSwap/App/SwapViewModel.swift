@@ -47,6 +47,9 @@ struct ExtractedPhotoFace: Identifiable {
     let pitchDeg: Double
     let geometry: FaceGeometryMetrics
     var wideSource256: [Float] = []
+    var lipCrop256: [Float] = []
+    var lipOuter256: [CGPoint] = []
+    var lipInner256: [CGPoint] = []
 }
 
 struct SourceSlotState {
@@ -58,6 +61,9 @@ struct SourceSlotState {
     var statusText: String = ""
     var isValid: Bool = false
     var wideSource256: [Float] = []
+    var lipCrop256: [Float] = []
+    var lipOuter256: [CGPoint] = []
+    var lipInner256: [CGPoint] = []
 }
 
 
@@ -543,7 +549,10 @@ final class SwapViewModel: ObservableObject {
                 geometry: picked.geometry,
                 statusText: "Đã ghép",
                 isValid: true,
-                wideSource256: picked.wideSource256
+                wideSource256: picked.wideSource256,
+                lipCrop256: picked.lipCrop256,
+                lipOuter256: picked.lipOuter256,
+                lipInner256: picked.lipInner256
             )
             selectedIDs.insert(tid)
             LocalVaultStore.shared.saveSingleFace(name: "", thumb: picked.thumb, embedding: picked.embedding, yaw: picked.yawDeg, pitch: picked.pitchDeg, geometry: picked.geometry)
@@ -561,7 +570,10 @@ final class SwapViewModel: ObservableObject {
                 geometry: picked.geometry,
                 statusText: note,
                 isValid: true,
-                wideSource256: picked.wideSource256
+                wideSource256: picked.wideSource256,
+                lipCrop256: picked.lipCrop256,
+                lipOuter256: picked.lipOuter256,
+                lipInner256: picked.lipInner256
             )
             LocalVaultStore.shared.saveFaceProfile(name: "", slots: slots)
             savedFaces = LocalVaultStore.shared.loadFaces()
@@ -649,6 +661,9 @@ final class SwapViewModel: ObservableObject {
 
             // [v21.3] Scan full 478-point 3D facial anatomy (forehead, eyes, cheeks, nose, jaw, chin, lips) on EVERY uploaded source photo!
             var detailedGeo = face.geometry
+            var srcLipCrop256: [Float] = []
+            var srcLipOuter256: [CGPoint] = []
+            var srcLipInner256: [CGPoint] = []
             if let to256 = FaceAlign.similarity(from: face.points, to: FaceAlign.template(size: 256)) {
                 var crop256 = [Float](repeating: 0, count: 256 * 256 * 3)
                 CVPixelBufferLockBaseAddress(buffer, .readOnly)
@@ -661,10 +676,15 @@ final class SwapViewModel: ObservableObject {
                 CVPixelBufferUnlockBaseAddress(buffer, .readOnly)
                 if let lm478 = DenseFaceLandmarker().detect(planarRGB: crop256, size: 256) {
                     detailedGeo = FaceGeometryMetrics.fromMesh478(points: lm478.points, zDepths: lm478.zDepths, fallback: face.geometry)
+                    if lm478.outerLips.count >= 12 && lm478.innerLips.count == lm478.outerLips.count {
+                        srcLipCrop256 = crop256
+                        srcLipOuter256 = lm478.outerLips
+                        srcLipInner256 = lm478.innerLips
+                    }
                 }
             }
             let thumb = FrameImage.thumbnail(from: buffer, face: face.box, size: 220) ?? image
-            results.append(ExtractedPhotoFace(thumb: thumb, embedding: emb, yawDeg: face.yawDeg, pitchDeg: face.pitchDeg, geometry: detailedGeo, wideSource256: wide256))
+            results.append(ExtractedPhotoFace(thumb: thumb, embedding: emb, yawDeg: face.yawDeg, pitchDeg: face.pitchDeg, geometry: detailedGeo, wideSource256: wide256, lipCrop256: srcLipCrop256, lipOuter256: srcLipOuter256, lipInner256: srcLipInner256))
         }
         return results
     }
@@ -856,7 +876,7 @@ final class SwapViewModel: ObservableObject {
         var defaultPoseRefs: [PoseReferenceFace] = []
         for slot in SourceAngleSlot.allCases {
             if let st = slots[slot], st.isValid, let emb = st.embedding {
-                defaultPoseRefs.append(PoseReferenceFace(yawDeg: st.detectedYaw, pitchDeg: st.detectedPitch, embedding: emb, geometry: st.geometry, wideSource256: st.wideSource256))
+                defaultPoseRefs.append(PoseReferenceFace(yawDeg: st.detectedYaw, pitchDeg: st.detectedPitch, embedding: emb, geometry: st.geometry, wideSource256: st.wideSource256, lipCrop256: st.lipCrop256, lipOuter256: st.lipOuter256, lipInner256: st.lipInner256))
             }
         }
         if !harvestedExtraPoses.isEmpty {
@@ -919,7 +939,7 @@ final class SwapViewModel: ObservableObject {
         var defaultPoseRefs: [PoseReferenceFace] = []
         for slot in SourceAngleSlot.allCases {
             if let st = slots[slot], st.isValid, let emb = st.embedding {
-                defaultPoseRefs.append(PoseReferenceFace(yawDeg: st.detectedYaw, pitchDeg: st.detectedPitch, embedding: emb, geometry: st.geometry, wideSource256: st.wideSource256))
+                defaultPoseRefs.append(PoseReferenceFace(yawDeg: st.detectedYaw, pitchDeg: st.detectedPitch, embedding: emb, geometry: st.geometry, wideSource256: st.wideSource256, lipCrop256: st.lipCrop256, lipOuter256: st.lipOuter256, lipInner256: st.lipInner256))
             }
         }
         if !harvestedExtraPoses.isEmpty {
@@ -959,7 +979,7 @@ final class SwapViewModel: ObservableObject {
                 let targets: [FaceTarget] = capturedChosen.compactMap { cand in
                     let poses: [PoseReferenceFace]
                     if let cst = customMap[cand.id], cst.isValid, let emb = cst.embedding {
-                        poses = [PoseReferenceFace(yawDeg: cst.detectedYaw, pitchDeg: cst.detectedPitch, embedding: emb, geometry: cst.geometry, wideSource256: cst.wideSource256)]
+                        poses = [PoseReferenceFace(yawDeg: cst.detectedYaw, pitchDeg: cst.detectedPitch, embedding: emb, geometry: cst.geometry, wideSource256: cst.wideSource256, lipCrop256: cst.lipCrop256, lipOuter256: cst.lipOuter256, lipInner256: cst.lipInner256)]
                     } else {
                         poses = capturedDefaultPoses
                     }
@@ -1098,7 +1118,7 @@ final class SwapViewModel: ObservableObject {
     func renderLivePreviewFrame() {
         let poses: [PoseReferenceFace] = SourceAngleSlot.allCases.compactMap { slot in
             guard let st = slots[slot], st.isValid, let emb = st.embedding else { return nil }
-            return PoseReferenceFace(yawDeg: st.detectedYaw, pitchDeg: st.detectedPitch, embedding: emb, geometry: st.geometry, wideSource256: st.wideSource256)
+            return PoseReferenceFace(yawDeg: st.detectedYaw, pitchDeg: st.detectedPitch, embedding: emb, geometry: st.geometry, wideSource256: st.wideSource256, lipCrop256: st.lipCrop256, lipOuter256: st.lipOuter256, lipInner256: st.lipInner256)
         }
         guard let url = videoURL, !poses.isEmpty, !isRenderingPreview else { return }
         isRenderingPreview = true
