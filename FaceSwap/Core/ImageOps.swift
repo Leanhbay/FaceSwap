@@ -815,6 +815,13 @@ enum ImageOps {
     /// Runs ONLY on `swapInput256` BEFORE `HyperSwap 1A` (never modifies `orig256`).
     /// Uses wider perpendicular sampling (+-3.0px / +-4.5px) + 96% flattening so the old higher lip-parting line
     /// & black corner tips from the original video NEVER leave a static upper ghost ridge above the source lip seam!
+    /// [v25.5] Full Lip-Interior Single-Pillow Pre-Swap Unifier (runs ONLY on `swapInput256` when `!useVideoMouth`):
+    /// Completely removes the original video's high horizontal lip-parting line, dark shadow, upper-vs-lower lip
+    /// brightness/gloss step-edge, and narrow teeth slit inside `outerLipPolygon` on closed or slightly parted mouths
+    /// (`openRatio <= 0.24`), turning the interior into ONE smooth, crease-free rosy lip pillow while keeping the
+    /// outer lip contour & left-right lighting direction 100% intact.
+    /// Result: HyperSwap 256 receives ZERO conflicting high-seam hint, so it generates ONE unbroken source upper lip
+    /// and ONE lower lip at the source person's own natural proportions (ZERO horizontal upper-lip split!).
     static func neutralizePreSwapLipCrease(_ img: inout [Float],
                                            size: Int,
                                            outerLipPolygon: [CGPoint],
@@ -833,6 +840,8 @@ enum ImageOps {
             if py > tMaxY { tMaxY = py }
         }
         let tWidth = max(12.0, tMaxX - tMinX)
+        let tHeight = max(6.0, tMaxY - tMinY)
+        let cx = (tMinX + tMaxX) * 0.5
         let cy = (tMinY + tMaxY) * 0.5
 
         // Mouth roll-invariant perpendicular unit vector pointing downward across the lip seam
@@ -852,9 +861,10 @@ enum ImageOps {
         }
         let innerH = hasInner ? max(0.0, inMaxY - inMinY) : 0.0
         let openRatio = innerH / tWidth
-        // [v24.11] Neutralize dark lip crease & faint video-lip shadow smoothly on closed/slightly parted lips (openRatio <= 0.22)
-        // while keeping real white teeth & inner lip contours 100% razor-sharp!
-        let centerGate = 1.0 - min(max((openRatio - 0.22) / 0.14, 0.0), 1.0)
+        // Full single-pillow unification on closed & gently parted lips (openRatio <= 0.24),
+        // smoothly fading to 0.0 on wide-open talking/laughing mouths (openRatio >= 0.36) so real open cavities stay crisp!
+        let openT = min(max((openRatio - 0.24) / 0.12, 0.0), 1.0)
+        let centerGate = 1.0 - openT * openT * (3.0 - 2.0 * openT)
 
         func pointInPoly(_ px: Float, _ py: Float, _ poly: [CGPoint]) -> Bool {
             var inside = false
@@ -887,11 +897,9 @@ enum ImageOps {
             return sqrt(best2)
         }
 
-        // [v24.15] Precision black-crease band (3.2px at 256px) — completely flattens the dark black video-lip line
-        // before HyperSwap 1A without creating a wide blurry band!
         let scale = Float(size) / 256.0
-        let seamRad = max(2.8, 3.3 * scale)
-        let cornerRad = max(4.2, 5.2 * scale)
+        let cornerRad = max(4.5, 5.5 * scale)
+        let borderFeather = max(2.0, 2.6 * scale)
         let pad = Int(ceil(cornerRad + 5.0))
         let bx0 = max(5, Int(tMinX) - pad)
         let bx1 = min(size - 6, Int(tMaxX) + pad)
@@ -908,9 +916,42 @@ enum ImageOps {
             return (src[idx], src[plane + idx], src[2 * plane + idx])
         }
 
+        // Pass 1: Measure clean rosy lip color + horizontal-only left/right lighting slope
+        // (strictly ignoring dark crease valleys, white teeth, and specular highlights!)
+        var sumR: Float = 0, sumG: Float = 0, sumB: Float = 0, sumC: Float = 0
+        var leftL: Float = 0, leftC: Float = 0, rightL: Float = 0, rightC: Float = 0
+        for y in by0...by1 {
+            let py = Float(y) + 0.5
+            let row = y * size
+            for x in bx0...bx1 {
+                let px = Float(x) + 0.5
+                if !pointInPoly(px, py, outerLipPolygon) { continue }
+                if hasInner && openRatio > 0.08 && pointInPoly(px, py, innerLipPolygon) { continue }
+                let idx = row + x
+                let r = src[idx], g = src[plane + idx], b = src[2 * plane + idx]
+                let lum = 0.299 * r + 0.587 * g + 0.114 * b
+                let maxC = max(r, max(g, b)), minC = min(r, min(g, b))
+                let sat = maxC > 1e-4 ? (maxC - minC) / maxC : 0.0
+                if lum > 0.30 && lum < 0.80 && sat > 0.20 {
+                    sumR += r; sumG += g; sumB += b; sumC += 1.0
+                    if px < cx { leftL += lum; leftC += 1.0 } else { rightL += lum; rightC += 1.0 }
+                }
+            }
+        }
+        let hasLipTone = sumC >= 12.0
+        let lipR = hasLipTone ? (sumR / sumC) : 0.68
+        let lipG = hasLipTone ? (sumG / sumC) : 0.44
+        let lipB = hasLipTone ? (sumB / sumC) : 0.44
+        let meanL = max(0.15, 0.299 * lipR + 0.587 * lipG + 0.114 * lipB)
+        let lAvg = leftC > 4 ? (leftL / leftC) : meanL
+        let rAvg = rightC > 4 ? (rightL / rightC) : meanL
+        let horizSlope = min(max((rAvg - lAvg) / meanL, -0.18), 0.18)
+
         let off1 = max(2.8, 3.0 * scale)
         let off2 = max(4.2, 4.5 * scale)
 
+        // Pass 2: Unify entire lip interior into ONE seamless 3D pillow (when closed/slightly parted)
+        // + neutralize sharp dark outer lip corners so ZERO original-video horizontal seam reaches HyperSwap 256!
         for y in by0...by1 {
             let py = Float(y) + 0.5
             let row = y * size
@@ -920,73 +961,30 @@ enum ImageOps {
                 let r = src[idx], g = src[plane + idx], b = src[2 * plane + idx]
                 let lum = 0.299 * r + 0.587 * g + 0.114 * b
 
-                // [v25.4] Protect teeth ONLY when mouth is truly wide open (openRatio > 0.24 / innerH > 4.2%).
-                // On gently parted lips (e.g. thin 6-8px teeth slit), unifying the high target teeth slit on swapInput256
-                // stops HyperSwap 256 from slicing the source person's fuller upper lip into 3 stacked bands!
-                let maxC = max(r, max(g, b)), minC = min(r, min(g, b))
-                let sat = maxC > 1e-4 ? (maxC - minC) / maxC : 0.0
-                let isInsideInner = hasInner && pointInPoly(px, py, innerLipPolygon)
-                let insideWideTeeth = isInsideInner && openRatio > 0.24 && innerH > Float(size) * 0.042
-                if insideWideTeeth && lum > 0.36 && sat < 0.26 { continue }
-
                 let insideOut = pointInPoly(px, py, outerLipPolygon)
                 let dLC = hypot(px - lcX, py - lcY)
                 let dRC = hypot(px - rcX, py - rcY)
                 let dCorner = min(dLC, dRC)
 
-                if insideOut {
-                    let distSeam = hasInner ? minDistToPoly(px, py, innerLipPolygon) : abs(py - cy)
-                    if !isInsideInner && distSeam > seamRad && dCorner > cornerRad { continue }
-
-                    let u = min(max((px - tMinX) / tWidth, 0.0), 1.0)
-                    let cornerProx = max(1.0 - min(u / 0.30, 1.0), 1.0 - min((1.0 - u) / 0.30, 1.0))
-                    let zoneGate = max(centerGate, cornerProx * cornerProx * (3.0 - 2.0 * cornerProx))
-                    if zoneGate <= 0.02 { continue }
-
-                    let t1 = sampleRGB(px - perpX * off1, py - perpY * off1)
-                    let t2 = sampleRGB(px - perpX * off2, py - perpY * off2)
-                    let b1 = sampleRGB(px + perpX * off1, py + perpY * off1)
-                    let b2 = sampleRGB(px + perpX * off2, py + perpY * off2)
-                    let topR = 0.5 * (t1.0 + t2.0), topG = 0.5 * (t1.1 + t2.1), topB = 0.5 * (t1.2 + t2.2)
-                    let botR = 0.5 * (b1.0 + b2.0), botG = 0.5 * (b1.1 + b2.1), botB = 0.5 * (b1.2 + b2.2)
-                    let topL = 0.299 * topR + 0.587 * topG + 0.114 * topB
-                    let botL = 0.299 * botR + 0.587 * botG + 0.114 * botB
-                    if min(topL, botL) < 0.16 { continue }
-                    let surrL = 0.5 * (topL + botL)
-
-                    // [v25.4] Dual Dark-Crease + Thin-Teeth-Slit Pre-Swap Unifier:
-                    // 1) Dark crease/gap (valleyDrop > 0.010): flattens dark horizontal parting line & inter-tooth shadows.
-                    // 2) Thin bright teeth sliver inside innerLipPolygon (openRatio <= 0.24): fills the narrow high teeth
-                    //    slit with smooth local rosy lip color so HyperSwap 256 NEVER splits the fuller source upper lip into 3 layers!
-                    let valleyDrop = surrL - lum
-                    var strength: Float = 0.0
-                    if valleyDrop > 0.010 {
-                        let vt = min(max((valleyDrop - 0.010) / 0.048, 0.0), 1.0)
-                        strength = vt * vt * (3.0 - 2.0 * vt)
+                if insideOut && hasLipTone && centerGate > 0.02 {
+                    let dOut = minDistToPoly(px, py, outerLipPolygon)
+                    let inT = min(max(dOut / borderFeather, 0.0), 1.0)
+                    let inEnv = inT * inT * (3.0 - 2.0 * inT)
+                    if inEnv > 0.01 {
+                        // Smooth symmetric dome with horizontal-only lighting (ZERO vertical upper/lower lip split!)
+                        let nx = min(max((px - cx) / max(6.0, tWidth * 0.5), -1.0), 1.0)
+                        let ny = min(max((py - cy) / max(3.0, tHeight * 0.5), -1.0), 1.0)
+                        let dome = 1.0 + 0.055 * (1.0 - min(1.0, nx * nx * 0.45 + ny * ny * 0.65)) + horizSlope * nx * 0.45
+                        let pR = min(1.0, max(0.0, lipR * dome))
+                        let pG = min(1.0, max(0.0, lipG * dome))
+                        let pB = min(1.0, max(0.0, lipB * dome))
+                        let w = min(0.95, 0.94 * inEnv * centerGate)
+                        let invW = 1.0 - w
+                        img[idx]             = r * invW + pR * w
+                        img[plane + idx]     = g * invW + pG * w
+                        img[2 * plane + idx] = b * invW + pB * w
                     }
-                    if isInsideInner && centerGate > 0.05 {
-                        // Inside narrow parted mouth slit: unify both white teeth (low sat) and dark/bright edge contrast
-                        let colorDiff = abs(r - 0.5 * (topR + botR)) + abs(g - 0.5 * (topG + botG)) + abs(b - 0.5 * (topB + botB))
-                        let slitS = min(1.0, max(0.0, (colorDiff - 0.04) / 0.14))
-                        let lowSatBoost: Float = (sat < 0.28) ? 0.96 : 0.78
-                        strength = max(strength, max(slitS, lowSatBoost) * centerGate)
-                    }
-                    if strength <= 0.01 { continue }
-
-                    let seamEnv: Float = isInsideInner ? 1.0 : (1.0 - min(max(distSeam / seamRad, 0.0), 1.0))
-                    let cornerEnv = 1.0 - min(max(dCorner / cornerRad, 0.0), 1.0)
-                    let spatial = max(seamEnv * seamEnv * (3.0 - 2.0 * seamEnv), cornerEnv * cornerEnv * (3.0 - 2.0 * cornerEnv))
-
-                    let targetR = min(1.0, 0.5 * (topR + botR) * 0.99)
-                    let targetG = min(1.0, 0.5 * (topG + botG) * 0.96)
-                    let targetB = min(1.0, 0.5 * (topB + botB) * 0.96)
-
-                    let w = min(0.96, strength * spatial * zoneGate)
-                    let invW = 1.0 - w
-                    img[idx]             = r * invW + targetR * w
-                    img[plane + idx]     = g * invW + targetG * w
-                    img[2 * plane + idx] = b * invW + targetB * w
-                } else if dCorner < cornerRad {
+                } else if dCorner < cornerRad && centerGate > 0.05 {
                     let t1 = sampleRGB(px - perpX * off1, py - perpY * off1)
                     let t2 = sampleRGB(px - perpX * off2, py - perpY * off2)
                     let b1 = sampleRGB(px + perpX * off1, py + perpY * off1)
@@ -997,9 +995,9 @@ enum ImageOps {
                     let botL = 0.299 * botR + 0.587 * botG + 0.114 * botB
                     let surrL = 0.5 * (topL + botL)
                     let valleyDrop = surrL - lum
-                    if valleyDrop <= 0.014 { continue }
+                    if valleyDrop <= 0.012 { continue }
 
-                    let vt = min(max((valleyDrop - 0.014) / 0.068, 0.0), 1.0)
+                    let vt = min(max((valleyDrop - 0.012) / 0.065, 0.0), 1.0)
                     let valleyS = vt * vt * (3.0 - 2.0 * vt)
                     let cT = 1.0 - min(max(dCorner / cornerRad, 0.0), 1.0)
                     let cornerEnv = cT * cT * (3.0 - 2.0 * cT)
@@ -1007,7 +1005,7 @@ enum ImageOps {
                     let surrR = 0.5 * (topR + botR)
                     let surrG = 0.5 * (topG + botG)
                     let surrB = 0.5 * (topB + botB)
-                    let w = min(0.98, valleyS * cornerEnv)
+                    let w = min(0.96, valleyS * cornerEnv * centerGate)
                     let invW = 1.0 - w
                     img[idx]             = r * invW + surrR * w
                     img[plane + idx]     = g * invW + surrG * w
@@ -1243,10 +1241,10 @@ enum ImageOps {
                 let oR = orig[idx], oG = orig[plane + idx], oB = orig[2 * plane + idx]
                 let oRedness = oR - (oG * 0.55 + oB * 0.45)
                 let isRealTeethZone = hasInner && innerH > Float(size) * 0.015 && pointInPoly(px, py, innerLipPolygon) && oRedness < 0.055
-                let eraseBand = max(4.2, 5.5 * scale)
+                let eraseBand = max(2.4, 3.2 * scale)
                 if !wideOpen && !isRealTeethZone && distSeam <= eraseBand {
-                    let offA = max(4, Int((5.2 * scale).rounded()))
-                    let offB = max(6, Int((7.8 * scale).rounded()))
+                    let offA = max(3, Int((4.0 * scale).rounded()))
+                    let offB = max(5, Int((6.0 * scale).rounded()))
                     let yU1 = max(0, y - offA), yU2 = max(0, y - offB)
                     let yD1 = min(size - 1, y + offA), yD2 = min(size - 1, y + offB)
                     let iU1 = yU1 * size + x, iU2 = yU2 * size + x
@@ -1262,7 +1260,7 @@ enum ImageOps {
                     let surrB = 0.5 * (upB + dnB)
                     let surrL = 0.299 * surrR + 0.587 * surrG + 0.114 * surrB
                     let darkDrop = surrL - gL
-                    if darkDrop > 0.010 && surrL > 0.26 {
+                    if darkDrop > 0.022 && surrL > 0.26 {
                         let dt = min(max((darkDrop - 0.010) / 0.072, 0.0), 1.0)
                         let dSmooth = dt * dt * (3.0 - 2.0 * dt)
                         let sT = 1.0 - min(max(distSeam / eraseBand, 0.0), 1.0)
@@ -1689,7 +1687,7 @@ enum ImageOps {
                     // Tier 2 (wide-open mouth showing full teeth): only carve strictly BELOW the source upper lip with a 100%
                     //        pink-lip shield across the upper 75% of the inner window so crisp 1080p teeth show cleanly with ZERO split!
                     if !insideIn { continue }
-                    let minOpenFrac: Float = livePortraitActive ? 0.042 : 0.028
+                    let minOpenFrac: Float = 0.042
                     guard innerH > Float(size) * minOpenFrac else { continue }
                     let topProtect = min(innerH * (livePortraitActive ? 0.36 : 0.32), 5.5 * scale)
                     let topFade = max(1.6, 2.4 * scale)

@@ -1489,7 +1489,7 @@ final class VideoPipeline {
                                                 orig: activeOrig, gen: &face, mask: activeMask, size: outSize,
                                                 yawDeg: effYaw256,
                                                 eyeOpenRatio: m.face.expression.eyeOpenRatio,
-                                                mouthOpenRatio: mouthOpenRatio5
+                                                mouthOpenRatio: options.useVideoMouth ? mouthOpenRatio5 : 0.0
                                             )
                                         }
                                         // [07] Eyeglasses Specular Reflection Recovery
