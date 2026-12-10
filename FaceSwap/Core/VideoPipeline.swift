@@ -1786,23 +1786,11 @@ final class VideoPipeline {
                                                 innerLipPolygon: inLipPoly
                                             ) ?? false
                                             if !usedLivePortraitMouth {
-                                                // [v25.3] Primary 0-RAM 40-Landmark Piecewise-Affine Source-Lip Retargeting:
-                                                // Warps pure source upper & lower lips directly onto video expression landmarks (ZERO 3-lip artifact!)
-                                                if !srcInfo.lipCrop256.isEmpty && !srcInfo.lipOuter256.isEmpty {
-                                                    usedSourceLip40 = ImageOps.retargetSourceLips40Pt(
-                                                        srcCrop256: srcInfo.lipCrop256,
-                                                        srcOuterLips: srcInfo.lipOuter256,
-                                                        srcInnerLips: srcInfo.lipInner256,
-                                                        orig: activeOrig,
-                                                        gen: &face,
-                                                        size: outSize,
-                                                        dstOuterLips: outLipPoly,
-                                                        dstInnerLips: inLipPoly
-                                                    )
-                                                }
-                                                if !usedSourceLip40 {
-                                                    ImageOps.warpSourceLipsToVideoContour(orig: activeOrig, gen: &face, size: outSize, outerLipPolygon: outLipPoly, innerLipPolygon: inLipPoly)
-                                                }
+                                                // [v25.4] Pure HyperSwap 256 + RestoreFormer++ 512 3D-lit lips (reverts v25.3 2D sticker warp!)
+                                                // Pre-swap neutralizePreSwapLipCrease v25.4 already unifies both dark creases AND thin bright teeth slits
+                                                // on swapInput256 so HyperSwap natively generates ONE unbroken glossy source upper & lower lip!
+                                                usedSourceLip40 = false
+                                                ImageOps.warpSourceLipsToVideoContour(orig: activeOrig, gen: &face, size: outSize, outerLipPolygon: outLipPoly, innerLipPolygon: inLipPoly)
                                             }
                                         }
                                         // v19.5 Core Face + Eyebrow + Anti-Fake-Lash Solidity Lock:

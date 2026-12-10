@@ -920,12 +920,14 @@ enum ImageOps {
                 let r = src[idx], g = src[plane + idx], b = src[2 * plane + idx]
                 let lum = 0.299 * r + 0.587 * g + 0.114 * b
 
-                // [v24.13] Protect genuine white/ivory teeth STRICTLY inside parted innerLipPolygon
-                // (never skip outside lower-lip gloss or closed-lip dark crease!)
+                // [v25.4] Protect teeth ONLY when mouth is truly wide open (openRatio > 0.24 / innerH > 4.2%).
+                // On gently parted lips (e.g. thin 6-8px teeth slit), unifying the high target teeth slit on swapInput256
+                // stops HyperSwap 256 from slicing the source person's fuller upper lip into 3 stacked bands!
                 let maxC = max(r, max(g, b)), minC = min(r, min(g, b))
                 let sat = maxC > 1e-4 ? (maxC - minC) / maxC : 0.0
-                let insideInnerTeeth = hasInner && innerH > Float(size) * 0.024 && pointInPoly(px, py, innerLipPolygon)
-                if insideInnerTeeth && lum > 0.36 && sat < 0.26 { continue }
+                let isInsideInner = hasInner && pointInPoly(px, py, innerLipPolygon)
+                let insideWideTeeth = isInsideInner && openRatio > 0.24 && innerH > Float(size) * 0.042
+                if insideWideTeeth && lum > 0.36 && sat < 0.26 { continue }
 
                 let insideOut = pointInPoly(px, py, outerLipPolygon)
                 let dLC = hypot(px - lcX, py - lcY)
@@ -934,7 +936,7 @@ enum ImageOps {
 
                 if insideOut {
                     let distSeam = hasInner ? minDistToPoly(px, py, innerLipPolygon) : abs(py - cy)
-                    if distSeam > seamRad && dCorner > cornerRad { continue }
+                    if !isInsideInner && distSeam > seamRad && dCorner > cornerRad { continue }
 
                     let u = min(max((px - tMinX) / tWidth, 0.0), 1.0)
                     let cornerProx = max(1.0 - min(u / 0.30, 1.0), 1.0 - min((1.0 - u) / 0.30, 1.0))
@@ -949,25 +951,37 @@ enum ImageOps {
                     let botR = 0.5 * (b1.0 + b2.0), botG = 0.5 * (b1.1 + b2.1), botB = 0.5 * (b1.2 + b2.2)
                     let topL = 0.299 * topR + 0.587 * topG + 0.114 * topB
                     let botL = 0.299 * botR + 0.587 * botG + 0.114 * botB
-                    // [v24.9] Valley-only dark-crease neutralizer (ZERO blind slit overwrite -> keeps inner lip border & teeth razor-sharp!):
-                    // Softens dark horizontal lip-parting line & dark penumbra (valleyDrop > 0.015) without ever blurring lip edges or teeth.
                     if min(topL, botL) < 0.16 { continue }
                     let surrL = 0.5 * (topL + botL)
-                    let valleyDrop = surrL - lum
-                    if valleyDrop <= 0.012 { continue }
 
-                    let vt = min(max((valleyDrop - 0.012) / 0.052, 0.0), 1.0)
-                    let valleyS = vt * vt * (3.0 - 2.0 * vt)
-                    let seamEnv = 1.0 - min(max(distSeam / seamRad, 0.0), 1.0)
+                    // [v25.4] Dual Dark-Crease + Thin-Teeth-Slit Pre-Swap Unifier:
+                    // 1) Dark crease/gap (valleyDrop > 0.010): flattens dark horizontal parting line & inter-tooth shadows.
+                    // 2) Thin bright teeth sliver inside innerLipPolygon (openRatio <= 0.24): fills the narrow high teeth
+                    //    slit with smooth local rosy lip color so HyperSwap 256 NEVER splits the fuller source upper lip into 3 layers!
+                    let valleyDrop = surrL - lum
+                    var strength: Float = 0.0
+                    if valleyDrop > 0.010 {
+                        let vt = min(max((valleyDrop - 0.010) / 0.048, 0.0), 1.0)
+                        strength = vt * vt * (3.0 - 2.0 * vt)
+                    }
+                    if isInsideInner && centerGate > 0.05 {
+                        // Inside narrow parted mouth slit: unify both white teeth (low sat) and dark/bright edge contrast
+                        let colorDiff = abs(r - 0.5 * (topR + botR)) + abs(g - 0.5 * (topG + botG)) + abs(b - 0.5 * (topB + botB))
+                        let slitS = min(1.0, max(0.0, (colorDiff - 0.04) / 0.14))
+                        let lowSatBoost: Float = (sat < 0.28) ? 0.96 : 0.78
+                        strength = max(strength, max(slitS, lowSatBoost) * centerGate)
+                    }
+                    if strength <= 0.01 { continue }
+
+                    let seamEnv: Float = isInsideInner ? 1.0 : (1.0 - min(max(distSeam / seamRad, 0.0), 1.0))
                     let cornerEnv = 1.0 - min(max(dCorner / cornerRad, 0.0), 1.0)
                     let spatial = max(seamEnv * seamEnv * (3.0 - 2.0 * seamEnv), cornerEnv * cornerEnv * (3.0 - 2.0 * cornerEnv))
 
-                    // [v24.15] Full warm-rosy flattening of the black video-lip crease so HyperSwap 1A NEVER echoes a dark line!
                     let targetR = min(1.0, 0.5 * (topR + botR) * 0.99)
-                    let targetG = min(1.0, 0.5 * (topG + botG) * 0.97)
-                    let targetB = min(1.0, 0.5 * (topB + botB) * 0.97)
+                    let targetG = min(1.0, 0.5 * (topG + botG) * 0.96)
+                    let targetB = min(1.0, 0.5 * (topB + botB) * 0.96)
 
-                    let w = min(0.96, valleyS * spatial * zoneGate)
+                    let w = min(0.96, strength * spatial * zoneGate)
                     let invW = 1.0 - w
                     img[idx]             = r * invW + targetR * w
                     img[plane + idx]     = g * invW + targetG * w
