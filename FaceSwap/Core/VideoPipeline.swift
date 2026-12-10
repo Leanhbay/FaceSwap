@@ -33,13 +33,26 @@ struct PoseReferenceFace {
     let embedding: [Float]
     let geometry: FaceGeometryMetrics
     let wideSource256: [Float]
+    let lipCrop256: [Float]
+    let lipOuter256: [CGPoint]
+    let lipInner256: [CGPoint]
 
-    init(yawDeg: Double, pitchDeg: Double, embedding: [Float], geometry: FaceGeometryMetrics = .neutral, wideSource256: [Float] = []) {
+    init(yawDeg: Double,
+         pitchDeg: Double,
+         embedding: [Float],
+         geometry: FaceGeometryMetrics = .neutral,
+         wideSource256: [Float] = [],
+         lipCrop256: [Float] = [],
+         lipOuter256: [CGPoint] = [],
+         lipInner256: [CGPoint] = []) {
         self.yawDeg = yawDeg
         self.pitchDeg = pitchDeg
         self.embedding = embedding
         self.geometry = geometry
         self.wideSource256 = wideSource256
+        self.lipCrop256 = lipCrop256
+        self.lipOuter256 = lipOuter256
+        self.lipInner256 = lipInner256
     }
 }
 
@@ -648,12 +661,16 @@ final class VideoPipeline {
             let classicLatent: [Float]
             let fusedGeo3D: FaceGeometryMetrics
             let wideSource256: [Float]
+            var lipCrop256: [Float]
+            var lipOuter256: [CGPoint]
+            var lipInner256: [CGPoint]
         }
-        let targetSources: [PreparedSource] = targets.map { t in
+        var targetSources: [PreparedSource] = targets.map { t in
             let p = t.sourcePoses.isEmpty ? sourcePoses : t.sourcePoses
             let emb = p.first?.embedding ?? []
             let fused = FaceGeometryMetrics.fuseMultiAngle(p.map { ($0.geometry, $0.yawDeg, $0.pitchDeg) })
             let wide256 = p.first(where: { $0.wideSource256.count == 256 * 256 * 3 })?.wideSource256 ?? []
+            let lipPose = p.first(where: { $0.lipCrop256.count == 256 * 256 * 3 && $0.lipOuter256.count >= 12 && $0.lipInner256.count == $0.lipOuter256.count })
             return PreparedSource(
                 poses: p,
                 nsEmbs: p.map { $0.embedding.map { NSNumber(value: $0) } },
@@ -662,7 +679,10 @@ final class VideoPipeline {
                 baseEmb: emb,
                 classicLatent: classicSwapper?.latent(from: emb) ?? [],
                 fusedGeo3D: fused,
-                wideSource256: wide256
+                wideSource256: wide256,
+                lipCrop256: lipPose?.lipCrop256 ?? [],
+                lipOuter256: lipPose?.lipOuter256 ?? [],
+                lipInner256: lipPose?.lipInner256 ?? []
             )
         }
 
@@ -671,6 +691,19 @@ final class VideoPipeline {
         // FaceFusion Composable Mask Engine (Box Mask + XSeg Occluder + BiSeNet 19-Class Parser)
         let masker = FaceFusionMasker()
         let landmarker68: DenseFaceLandmarker? = options.dense68Landmarks ? DenseFaceLandmarker() : nil
+        // [v25.3] Ensure every target has 40-pt source lip landmarks (even when loaded from saved Vault faces!)
+        if !options.useVideoMouth, let lmDet = landmarker68 {
+            for idx in 0..<targetSources.count {
+                if targetSources[idx].lipCrop256.isEmpty && targetSources[idx].wideSource256.count == 256 * 256 * 3 {
+                    if let lmSrc = lmDet.detect(planarRGB: targetSources[idx].wideSource256, size: 256),
+                       lmSrc.outerLips.count >= 12, lmSrc.innerLips.count == lmSrc.outerLips.count {
+                        targetSources[idx].lipCrop256 = targetSources[idx].wideSource256
+                        targetSources[idx].lipOuter256 = lmSrc.outerLips
+                        targetSources[idx].lipInner256 = lmSrc.innerLips
+                    }
+                }
+            }
+        }
         // [v22.5] Lazy-load LivePortrait ONLY when manual Face Editor is active (saves ~300MB RAM & prevents 4GB iPhone startup stall!)
         let expressionRestorer: ExpressionRestorer? = (options.expressionRestorer && options.faceEditor.isActive) ? ExpressionRestorer() : nil
         // [v25.2] Defer LivePortrait 2.3x load until AFTER Pass 1 & ONLY on >=6GB RAM iPhones (protects 4GB iPhone 13 mini from 3% GPU freeze/overheat!)
@@ -1723,6 +1756,7 @@ final class VideoPipeline {
                                         // - ON  (useVideoMouth=true):  clears stray corner dots & matches perioral border around native 1080p video lips!
                                         // - OFF (useVideoMouth=false): erases 100% of any residual original video lip-contour line & polishes source lips!
                                         var usedLivePortraitMouth = false
+                                        var usedSourceLip40 = false
                                         if options.useVideoMouth {
                                             let outLipPoly: [CGPoint] = (lm68 != nil && !lm68!.outerLips.isEmpty)
                                                 ? lm68!.outerLips.map { CGPoint(x: $0.x * meshScale, y: $0.y * meshScale) }
@@ -1752,7 +1786,23 @@ final class VideoPipeline {
                                                 innerLipPolygon: inLipPoly
                                             ) ?? false
                                             if !usedLivePortraitMouth {
-                                                ImageOps.warpSourceLipsToVideoContour(orig: activeOrig, gen: &face, size: outSize, outerLipPolygon: outLipPoly, innerLipPolygon: inLipPoly)
+                                                // [v25.3] Primary 0-RAM 40-Landmark Piecewise-Affine Source-Lip Retargeting:
+                                                // Warps pure source upper & lower lips directly onto video expression landmarks (ZERO 3-lip artifact!)
+                                                if !srcInfo.lipCrop256.isEmpty && !srcInfo.lipOuter256.isEmpty {
+                                                    usedSourceLip40 = ImageOps.retargetSourceLips40Pt(
+                                                        srcCrop256: srcInfo.lipCrop256,
+                                                        srcOuterLips: srcInfo.lipOuter256,
+                                                        srcInnerLips: srcInfo.lipInner256,
+                                                        orig: activeOrig,
+                                                        gen: &face,
+                                                        size: outSize,
+                                                        dstOuterLips: outLipPoly,
+                                                        dstInnerLips: inLipPoly
+                                                    )
+                                                }
+                                                if !usedSourceLip40 {
+                                                    ImageOps.warpSourceLipsToVideoContour(orig: activeOrig, gen: &face, size: outSize, outerLipPolygon: outLipPoly, innerLipPolygon: inLipPoly)
+                                                }
                                             }
                                         }
                                         // v19.5 Core Face + Eyebrow + Anti-Fake-Lash Solidity Lock:
@@ -1870,7 +1920,8 @@ final class VideoPipeline {
                                                         orig: activeOrig, gen: face, mask: &activeMask, size: outSize,
                                                         outerLipPolygon: outLipPoly, innerLipPolygon: inLipPoly,
                                                         useVideoMouth: options.useVideoMouth,
-                                                        livePortraitActive: usedLivePortraitMouth
+                                                        livePortraitActive: usedLivePortraitMouth,
+                                                        sourceLipRetargeted: usedSourceLip40
                                                     )
                                                 }
                                             }
