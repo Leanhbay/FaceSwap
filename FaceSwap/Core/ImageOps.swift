@@ -815,202 +815,186 @@ enum ImageOps {
     /// Runs ONLY on `swapInput256` BEFORE `HyperSwap 1A` (never modifies `orig256`).
     /// Uses wider perpendicular sampling (+-3.0px / +-4.5px) + 96% flattening so the old higher lip-parting line
     /// & black corner tips from the original video NEVER leave a static upper ghost ridge above the source lip seam!
-    /// [v25.5] Full Lip-Interior Single-Pillow Pre-Swap Unifier (runs ONLY on `swapInput256` when `!useVideoMouth`):
-    /// Completely removes the original video's high horizontal lip-parting line, dark shadow, upper-vs-lower lip
-    /// brightness/gloss step-edge, and narrow teeth slit inside `outerLipPolygon` on closed or slightly parted mouths
-    /// (`openRatio <= 0.24`), turning the interior into ONE smooth, crease-free rosy lip pillow while keeping the
-    /// outer lip contour & left-right lighting direction 100% intact.
-    /// Result: HyperSwap 256 receives ZERO conflicting high-seam hint, so it generates ONE unbroken source upper lip
-    /// and ONE lower lip at the source person's own natural proportions (ZERO horizontal upper-lip split!).
+    /// [v25.6] Roll-Invariant Pre-Swap Lip-Proportion & Cavity-Shift Warp (runs ONLY on `swapInput256` when `!useVideoMouth`):
+    /// Instead of painting a flat matte pillow (which erased lip gloss & teeth/mouth cavity in v25.5),
+    /// this performs a pure bilinear vertical geometric remap strictly inside `outerLipPolygon`:
+    /// - When the original video has a very thin/high upper lip (`origUpperRatio < 0.40`), it smoothly stretches
+    ///   the upper lip downward toward a balanced anatomical ratio (~0.42), translates the ENTIRE mouth cavity &
+    ///   real white teeth 1:1 rigidly downward (100% preserving teeth & dark cavity!), and gently compresses the
+    ///   lower lip while keeping 100% of real 3D lip gloss, specular reflections, and outer mouth corners intact!
+    /// - Result: `HyperSwap 256` + `RestoreFormer++ 512` receive matching upper-lip height & mouth-opening geometry,
+    ///   synthesizing ONE unbroken glossy source upper lip, ONE crisp open mouth cavity with teeth, and ONE lower lip!
     static func neutralizePreSwapLipCrease(_ img: inout [Float],
                                            size: Int,
                                            outerLipPolygon: [CGPoint],
                                            innerLipPolygon: [CGPoint]) {
         let plane = size * size
-        guard img.count == plane * 3, outerLipPolygon.count >= 6 else { return }
+        guard img.count == plane * 3, outerLipPolygon.count >= 8, innerLipPolygon.count >= 8 else { return }
 
+        // Find left & right outer mouth corners for roll-invariant local coordinate frame (u along mouth, v downward)
+        var lcX = Float.greatestFiniteMagnitude, lcY: Float = 0
+        var rcX = -Float.greatestFiniteMagnitude, rcY: Float = 0
         var tMinX = Float.greatestFiniteMagnitude, tMaxX = -Float.greatestFiniteMagnitude
         var tMinY = Float.greatestFiniteMagnitude, tMaxY = -Float.greatestFiniteMagnitude
-        var lcX: Float = 0, lcY: Float = 0, rcX: Float = 0, rcY: Float = 0
         for p in outerLipPolygon {
             let px = Float(p.x), py = Float(p.y)
-            if px < tMinX { tMinX = px; lcX = px; lcY = py }
-            if px > tMaxX { tMaxX = px; rcX = px; rcY = py }
-            if py < tMinY { tMinY = py }
-            if py > tMaxY { tMaxY = py }
+            if px < lcX { lcX = px; lcY = py }
+            if px > rcX { rcX = px; rcY = py }
+            if px < tMinX { tMinX = px }; if px > tMaxX { tMaxX = px }
+            if py < tMinY { tMinY = py }; if py > tMaxY { tMaxY = py }
         }
-        let tWidth = max(12.0, tMaxX - tMinX)
-        let tHeight = max(6.0, tMaxY - tMinY)
-        let cx = (tMinX + tMaxX) * 0.5
-        let cy = (tMinY + tMaxY) * 0.5
-
-        // Mouth roll-invariant perpendicular unit vector pointing downward across the lip seam
         let mdx = rcX - lcX, mdy = rcY - lcY
-        let mLen = max(1.0, hypot(mdx, mdy))
-        let perpX = -mdy / mLen
-        let perpY =  mdx / mLen
+        let mLen = max(12.0, hypot(mdx, mdy))
+        let ux = mdx / mLen, uy = mdy / mLen
+        let vx = -uy, vy = ux // downward perpendicular unit vector
 
-        let hasInner = innerLipPolygon.count >= 6
-        var inMinY = Float.greatestFiniteMagnitude, inMaxY = -Float.greatestFiniteMagnitude
-        if hasInner {
-            for p in innerLipPolygon {
-                let py = Float(p.y)
-                if py < inMinY { inMinY = py }
-                if py > inMaxY { inMaxY = py }
-            }
+        // Convert outer & inner lip polygons to local (u, v) coordinates
+        var outUV: [(Float, Float)] = []
+        outUV.reserveCapacity(outerLipPolygon.count)
+        for p in outerLipPolygon {
+            let dx = Float(p.x) - lcX, dy = Float(p.y) - lcY
+            outUV.append((dx * ux + dy * uy, dx * vx + dy * vy))
         }
-        let innerH = hasInner ? max(0.0, inMaxY - inMinY) : 0.0
-        let openRatio = innerH / tWidth
-        // Full single-pillow unification on closed & gently parted lips (openRatio <= 0.24),
-        // smoothly fading to 0.0 on wide-open talking/laughing mouths (openRatio >= 0.36) so real open cavities stay crisp!
-        let openT = min(max((openRatio - 0.24) / 0.12, 0.0), 1.0)
-        let centerGate = 1.0 - openT * openT * (3.0 - 2.0 * openT)
-
-        func pointInPoly(_ px: Float, _ py: Float, _ poly: [CGPoint]) -> Bool {
-            var inside = false
-            var j = poly.count - 1
-            for i in 0..<poly.count {
-                let xi = Float(poly[i].x), yi = Float(poly[i].y)
-                let xj = Float(poly[j].x), yj = Float(poly[j].y)
-                if ((yi > py) != (yj > py)) && (px < (xj - xi) * (py - yi) / ((yj - yi) + 1e-6) + xi) {
-                    inside.toggle()
-                }
-                j = i
-            }
-            return inside
+        var inUV: [(Float, Float)] = []
+        inUV.reserveCapacity(innerLipPolygon.count)
+        for p in innerLipPolygon {
+            let dx = Float(p.x) - lcX, dy = Float(p.y) - lcY
+            inUV.append((dx * ux + dy * uy, dx * vx + dy * vy))
         }
 
-        func minDistToPoly(_ px: Float, _ py: Float, _ poly: [CGPoint]) -> Float {
-            var best2: Float = Float.greatestFiniteMagnitude
+        // Helper: find min/max v of a closed polygon at horizontal coordinate `u`
+        func verticalBounds(at u: Float, poly: [(Float, Float)]) -> (Float, Float)? {
+            var vMin = Float.greatestFiniteMagnitude
+            var vMax = -Float.greatestFiniteMagnitude
+            var hits = 0
             let n = poly.count
-            for k in 0..<n {
-                let a = poly[k], b = poly[(k + 1) % n]
-                let ax = Float(a.x), ay = Float(a.y)
-                let bx = Float(b.x), by = Float(b.y)
-                let vx = bx - ax, vy = by - ay
-                let len2 = vx * vx + vy * vy
-                let t = len2 > 1e-4 ? min(max(((px - ax) * vx + (py - ay) * vy) / len2, 0.0), 1.0) : 0.0
-                let dx = px - (ax + t * vx), dy = py - (ay + t * vy)
-                let d2 = dx * dx + dy * dy
-                if d2 < best2 { best2 = d2 }
+            for i in 0..<n {
+                let a = poly[i], b = poly[(i + 1) % n]
+                let u0 = a.0, u1 = b.0
+                if (u0 <= u && u1 >= u) || (u1 <= u && u0 >= u) {
+                    let du = u1 - u0
+                    if abs(du) < 1e-4 { continue }
+                    let t = (u - u0) / du
+                    if t >= 0.0 && t <= 1.0 {
+                        let v = a.1 + t * (b.1 - a.1)
+                        if v < vMin { vMin = v }
+                        if v > vMax { vMax = v }
+                        hits += 1
+                    }
+                }
             }
-            return sqrt(best2)
+            return hits >= 2 ? (vMin, vMax) : nil
         }
 
-        let scale = Float(size) / 256.0
-        let cornerRad = max(4.5, 5.5 * scale)
-        let borderFeather = max(2.0, 2.6 * scale)
-        let pad = Int(ceil(cornerRad + 5.0))
-        let bx0 = max(5, Int(tMinX) - pad)
-        let bx1 = min(size - 6, Int(tMaxX) + pad)
-        let by0 = max(5, Int(tMinY) - pad)
-        let by1 = min(size - 6, Int(tMaxY) + pad)
+        // Build fast 1D lookup table along u in [0 .. mLen] (1-pixel bins)
+        let bins = max(16, Int(ceil(mLen)) + 2)
+        var vTopArr   = [Float](repeating: 0, count: bins)
+        var vBotArr   = [Float](repeating: 0, count: bins)
+        var vInTopArr = [Float](repeating: 0, count: bins)
+        var vInBotArr = [Float](repeating: 0, count: bins)
+        var validArr  = [Bool](repeating: false, count: bins)
+
+        var ratioSum: Float = 0, ratioCnt: Float = 0
+        for b in 0..<bins {
+            let u = Float(b)
+            guard let (ot, ob) = verticalBounds(at: u, poly: outUV), ob - ot > 2.0 else { continue }
+            vTopArr[b] = ot
+            vBotArr[b] = ob
+            if let (it, ib) = verticalBounds(at: u, poly: inUV) {
+                vInTopArr[b] = min(max(it, ot + 0.5), ob - 0.5)
+                vInBotArr[b] = min(max(ib, vInTopArr[b]), ob - 0.5)
+            } else {
+                let mid = 0.5 * (ot + ob)
+                vInTopArr[b] = mid
+                vInBotArr[b] = mid
+            }
+            validArr[b] = true
+            let uNorm = u / mLen
+            if uNorm >= 0.30 && uNorm <= 0.70 {
+                let h = ob - ot
+                ratioSum += (vInTopArr[b] - ot) / h
+                ratioCnt += 1.0
+            }
+        }
+        guard ratioCnt >= 3.0 else { return }
+        let origUpperRatio = ratioSum / ratioCnt
+        // Only warp downward when original video's upper lip is thinner/higher than balanced source proportion (~0.42)
+        let targetUpperRatio: Float = 0.42
+        let deltaRatio = min(0.18, max(0.0, targetUpperRatio - origUpperRatio))
+        guard deltaRatio > 0.015 else { return }
+
+        let pad = 4
+        let bx0 = max(1, Int(floor(tMinX)) - pad)
+        let bx1 = min(size - 2, Int(ceil(tMaxX)) + pad)
+        let by0 = max(1, Int(floor(tMinY)) - pad)
+        let by1 = min(size - 2, Int(ceil(tMaxY)) + pad)
         guard bx1 > bx0 && by1 > by0 else { return }
 
         let src = img
         @inline(__always)
-        func sampleRGB(_ fx: Float, _ fy: Float) -> (Float, Float, Float) {
-            let sx = min(max(Int(fx.rounded()), 0), size - 1)
-            let sy = min(max(Int(fy.rounded()), 0), size - 1)
-            let idx = sy * size + sx
-            return (src[idx], src[plane + idx], src[2 * plane + idx])
+        func sampleBilinear(_ fx: Float, _ fy: Float) -> (Float, Float, Float) {
+            let cx = min(max(fx, 0.0), Float(size - 1) - 1e-3)
+            let cy = min(max(fy, 0.0), Float(size - 1) - 1e-3)
+            let x0 = Int(cx), y0 = Int(cy)
+            let x1 = min(x0 + 1, size - 1), y1 = min(y0 + 1, size - 1)
+            let ax = cx - Float(x0), ay = cy - Float(y0)
+            let w00 = (1.0 - ax) * (1.0 - ay)
+            let w10 = ax * (1.0 - ay)
+            let w01 = (1.0 - ax) * ay
+            let w11 = ax * ay
+            let i00 = y0 * size + x0, i10 = y0 * size + x1
+            let i01 = y1 * size + x0, i11 = y1 * size + x1
+            let r = src[i00] * w00 + src[i10] * w10 + src[i01] * w01 + src[i11] * w11
+            let g = src[plane + i00] * w00 + src[plane + i10] * w10 + src[plane + i01] * w01 + src[plane + i11] * w11
+            let b = src[2 * plane + i00] * w00 + src[2 * plane + i10] * w10 + src[2 * plane + i01] * w01 + src[2 * plane + i11] * w11
+            return (r, g, b)
         }
 
-        // Pass 1: Measure clean rosy lip color + horizontal-only left/right lighting slope
-        // (strictly ignoring dark crease valleys, white teeth, and specular highlights!)
-        var sumR: Float = 0, sumG: Float = 0, sumB: Float = 0, sumC: Float = 0
-        var leftL: Float = 0, leftC: Float = 0, rightL: Float = 0, rightC: Float = 0
         for y in by0...by1 {
             let py = Float(y) + 0.5
             let row = y * size
             for x in bx0...bx1 {
                 let px = Float(x) + 0.5
-                if !pointInPoly(px, py, outerLipPolygon) { continue }
-                if hasInner && openRatio > 0.08 && pointInPoly(px, py, innerLipPolygon) { continue }
-                let idx = row + x
-                let r = src[idx], g = src[plane + idx], b = src[2 * plane + idx]
-                let lum = 0.299 * r + 0.587 * g + 0.114 * b
-                let maxC = max(r, max(g, b)), minC = min(r, min(g, b))
-                let sat = maxC > 1e-4 ? (maxC - minC) / maxC : 0.0
-                if lum > 0.30 && lum < 0.80 && sat > 0.20 {
-                    sumR += r; sumG += g; sumB += b; sumC += 1.0
-                    if px < cx { leftL += lum; leftC += 1.0 } else { rightL += lum; rightC += 1.0 }
+                let dx = px - lcX, dy = py - lcY
+                let u = dx * ux + dy * uy
+                let v = dx * vx + dy * vy
+                let bi = Int(u.rounded())
+                guard bi >= 1 && bi < bins - 1 && validArr[bi] else { continue }
+
+                let vTop = vTopArr[bi], vBot = vBotArr[bi]
+                guard v > vTop && v < vBot else { continue }
+
+                let vInT = vInTopArr[bi], vInB = vInBotArr[bi]
+                let mouthH = vBot - vTop
+                let uNorm = min(max(u / mLen, 0.0), 1.0)
+                let horizEnv = pow(sin(Float.pi * uNorm), 0.78)
+                var sh = deltaRatio * mouthH * horizEnv
+                // Keep lower lip at least 24% of total mouth height so it stays plump & glossy
+                let maxSh = max(0.0, (vBot - 0.24 * mouthH) - vInB)
+                sh = min(sh, maxSh)
+                if sh < 0.15 { continue }
+
+                let dstInT = vInT + sh
+                let dstInB = vInB + sh
+                let vSrc: Float
+                if v < dstInT {
+                    // Upper lip: smoothly stretched downward from [vTop .. vInT] -> [vTop .. dstInT]
+                    vSrc = vTop + (v - vTop) * (vInT - vTop) / max(0.5, dstInT - vTop)
+                } else if v <= dstInB {
+                    // Inner mouth cavity & teeth: 1:1 rigid downward translation (100% crisp teeth & dark cavity!)
+                    vSrc = v - sh
+                } else {
+                    // Lower lip: smoothly compressed into [dstInB .. vBot]
+                    vSrc = vInB + (v - dstInB) * (vBot - vInB) / max(0.5, vBot - dstInB)
                 }
-            }
-        }
-        let hasLipTone = sumC >= 12.0
-        let lipR = hasLipTone ? (sumR / sumC) : 0.68
-        let lipG = hasLipTone ? (sumG / sumC) : 0.44
-        let lipB = hasLipTone ? (sumB / sumC) : 0.44
-        let meanL = max(0.15, 0.299 * lipR + 0.587 * lipG + 0.114 * lipB)
-        let lAvg = leftC > 4 ? (leftL / leftC) : meanL
-        let rAvg = rightC > 4 ? (rightL / rightC) : meanL
-        let horizSlope = min(max((rAvg - lAvg) / meanL, -0.18), 0.18)
 
-        let off1 = max(2.8, 3.0 * scale)
-        let off2 = max(4.2, 4.5 * scale)
-
-        // Pass 2: Unify entire lip interior into ONE seamless 3D pillow (when closed/slightly parted)
-        // + neutralize sharp dark outer lip corners so ZERO original-video horizontal seam reaches HyperSwap 256!
-        for y in by0...by1 {
-            let py = Float(y) + 0.5
-            let row = y * size
-            for x in bx0...bx1 {
-                let px = Float(x) + 0.5
+                let sx = lcX + u * ux + vSrc * vx - 0.5
+                let sy = lcY + u * uy + vSrc * vy - 0.5
+                let (nr, ng, nb) = sampleBilinear(sx, sy)
                 let idx = row + x
-                let r = src[idx], g = src[plane + idx], b = src[2 * plane + idx]
-                let lum = 0.299 * r + 0.587 * g + 0.114 * b
-
-                let insideOut = pointInPoly(px, py, outerLipPolygon)
-                let dLC = hypot(px - lcX, py - lcY)
-                let dRC = hypot(px - rcX, py - rcY)
-                let dCorner = min(dLC, dRC)
-
-                if insideOut && hasLipTone && centerGate > 0.02 {
-                    let dOut = minDistToPoly(px, py, outerLipPolygon)
-                    let inT = min(max(dOut / borderFeather, 0.0), 1.0)
-                    let inEnv = inT * inT * (3.0 - 2.0 * inT)
-                    if inEnv > 0.01 {
-                        // Smooth symmetric dome with horizontal-only lighting (ZERO vertical upper/lower lip split!)
-                        let nx = min(max((px - cx) / max(6.0, tWidth * 0.5), -1.0), 1.0)
-                        let ny = min(max((py - cy) / max(3.0, tHeight * 0.5), -1.0), 1.0)
-                        let dome = 1.0 + 0.055 * (1.0 - min(1.0, nx * nx * 0.45 + ny * ny * 0.65)) + horizSlope * nx * 0.45
-                        let pR = min(1.0, max(0.0, lipR * dome))
-                        let pG = min(1.0, max(0.0, lipG * dome))
-                        let pB = min(1.0, max(0.0, lipB * dome))
-                        let w = min(0.95, 0.94 * inEnv * centerGate)
-                        let invW = 1.0 - w
-                        img[idx]             = r * invW + pR * w
-                        img[plane + idx]     = g * invW + pG * w
-                        img[2 * plane + idx] = b * invW + pB * w
-                    }
-                } else if dCorner < cornerRad && centerGate > 0.05 {
-                    let t1 = sampleRGB(px - perpX * off1, py - perpY * off1)
-                    let t2 = sampleRGB(px - perpX * off2, py - perpY * off2)
-                    let b1 = sampleRGB(px + perpX * off1, py + perpY * off1)
-                    let b2 = sampleRGB(px + perpX * off2, py + perpY * off2)
-                    let topR = 0.5 * (t1.0 + t2.0), topG = 0.5 * (t1.1 + t2.1), topB = 0.5 * (t1.2 + t2.2)
-                    let botR = 0.5 * (b1.0 + b2.0), botG = 0.5 * (b1.1 + b2.1), botB = 0.5 * (b1.2 + b2.2)
-                    let topL = 0.299 * topR + 0.587 * topG + 0.114 * topB
-                    let botL = 0.299 * botR + 0.587 * botG + 0.114 * botB
-                    let surrL = 0.5 * (topL + botL)
-                    let valleyDrop = surrL - lum
-                    if valleyDrop <= 0.012 { continue }
-
-                    let vt = min(max((valleyDrop - 0.012) / 0.065, 0.0), 1.0)
-                    let valleyS = vt * vt * (3.0 - 2.0 * vt)
-                    let cT = 1.0 - min(max(dCorner / cornerRad, 0.0), 1.0)
-                    let cornerEnv = cT * cT * (3.0 - 2.0 * cT)
-
-                    let surrR = 0.5 * (topR + botR)
-                    let surrG = 0.5 * (topG + botG)
-                    let surrB = 0.5 * (topB + botB)
-                    let w = min(0.96, valleyS * cornerEnv * centerGate)
-                    let invW = 1.0 - w
-                    img[idx]             = r * invW + surrR * w
-                    img[plane + idx]     = g * invW + surrG * w
-                    img[2 * plane + idx] = b * invW + surrB * w
-                }
+                img[idx]             = nr
+                img[plane + idx]     = ng
+                img[2 * plane + idx] = nb
             }
         }
     }
@@ -1241,8 +1225,10 @@ enum ImageOps {
                 let oR = orig[idx], oG = orig[plane + idx], oB = orig[2 * plane + idx]
                 let oRedness = oR - (oG * 0.55 + oB * 0.45)
                 let isRealTeethZone = hasInner && innerH > Float(size) * 0.015 && pointInPoly(px, py, innerLipPolygon) && oRedness < 0.055
+                // [v25.6] Pre-swap vertical proportion warp aligns the seam & teeth cleanly before HyperSwap,
+                // so skip erasing along orig's old higher innerLipPolygon (which would soften the upper lip!).
                 let eraseBand = max(2.4, 3.2 * scale)
-                if !wideOpen && !isRealTeethZone && distSeam <= eraseBand {
+                if false && !wideOpen && !isRealTeethZone && distSeam <= eraseBand {
                     let offA = max(3, Int((4.0 * scale).rounded()))
                     let offB = max(5, Int((6.0 * scale).rounded()))
                     let yU1 = max(0, y - offA), yU2 = max(0, y - offB)
@@ -1587,10 +1573,11 @@ enum ImageOps {
             if py < inMinY { inMinY = py }; if py > inMaxY { inMaxY = py }
         }
         let innerH = max(0.0, inMaxY - inMinY)
-        // In OFF mode, only carve when lips are genuinely parted; in ON mode, ALWAYS carve the entire outerLipPolygon!
-        if !useVideoMouth {
-            guard innerH > Float(size) * 0.008 else { return }
-        }
+        // [v25.6] In OFF mode (`!useVideoMouth`), pre-swap lip-proportion warp shifts the real teeth & mouth cavity
+        // cleanly below the fuller source upper lip so HyperSwap + RestoreFormer++ render crisp aligned teeth directly.
+        // Do NOT carve orig's old higher inner-mouth pixels over the swapped source upper lip!
+        // In ON mode (`useVideoMouth == true`), ALWAYS carve the entire outerLipPolygon at native 1080p!
+        if !useVideoMouth { return }
 
         func pointInPoly(_ px: Float, _ py: Float, _ poly: [CGPoint]) -> Bool {
             var inside = false
