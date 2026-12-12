@@ -813,6 +813,7 @@ final class VideoPipeline {
         var prevOrigCache: [Int: [Float]] = [:]
         var prevMaskCache: [Int: [Float]] = [:]
         var prevOccMaskCache: [Int: [Float]] = [:]
+        var prevFinalMaskCache: [Int: [Float]] = [:]
         var cleanOrigCache: [Int: [Float]] = [:]
         var use512State: [Int: Bool] = [:]
         var prevBiRegionCache: [Int: [Float]] = [:]
@@ -893,6 +894,7 @@ final class VideoPipeline {
                                 prevOrigCache.removeAll()
                                 prevMaskCache.removeAll()
                                 prevOccMaskCache.removeAll()
+                                prevFinalMaskCache.removeAll()
                                 cleanOrigCache.removeAll()
                                 use512State.removeAll()
                                 metalProcessor.resetColorTemporalState()
@@ -1532,20 +1534,35 @@ final class VideoPipeline {
                                             let prevO = prevOrigCache[m.targetIndex]
                                             let hasRef = (prevO != nil && prevO!.count == activeOrig.count)
                                             let oPlane = outSize * outSize
-                                            for i in 0..<activeOccMask.count {
-                                                let cur = activeOccMask[i]
-                                                let prv = prevOcc[i]
-                                                var pixDelta: Float = 0.0
-                                                if hasRef, let po = prevO {
-                                                    pixDelta = (abs(activeOrig[i] - po[i]) +
-                                                                abs(activeOrig[oPlane + i] - po[oPlane + i]) +
-                                                                abs(activeOrig[2 * oPlane + i] - po[2 * oPlane + i])) * 0.3333
+                                            // [v25.8] Spatial-Gradient-Normalized Motion Gate:
+                                            // On high-contrast hair-over-skin edges (localGrad ~0.40), a tiny 0.5px breathing shift
+                                            // creates raw pixDelta ~0.20, which previously tricked v25.7 into occAlpha=0.94!
+                                            // Subtracting localGrad * 0.55 keeps steady/slow hair locked at occAlpha=0.28 while
+                                            // real hands / fast hair swings (normMotion > 0.07) still respond instantly at 0.94!
+                                            for y in 0..<outSize {
+                                                let row = y * outSize
+                                                let ym = max(0, y - 1) * outSize
+                                                let yp = min(outSize - 1, y + 1) * outSize
+                                                for x in 0..<outSize {
+                                                    let i = row + x
+                                                    let cur = activeOccMask[i]
+                                                    let prv = prevOcc[i]
+                                                    var normMotion: Float = 0.0
+                                                    if hasRef, let po = prevO {
+                                                        let pixDelta = (abs(activeOrig[i] - po[i]) +
+                                                                        abs(activeOrig[oPlane + i] - po[oPlane + i]) +
+                                                                        abs(activeOrig[2 * oPlane + i] - po[2 * oPlane + i])) * 0.3333
+                                                        let xm = max(0, x - 1), xp = min(outSize - 1, x + 1)
+                                                        let gx = abs(activeOrig[row + xp] - activeOrig[row + xm])
+                                                        let gy = abs(activeOrig[yp + x] - activeOrig[ym + x])
+                                                        let localGrad = max(gx, gy)
+                                                        normMotion = max(0.0, pixDelta - localGrad * 0.55)
+                                                    }
+                                                    let mt = min(max((normMotion - 0.025) / 0.055, 0.0), 1.0)
+                                                    let motionW = mt * mt * (3.0 - 2.0 * mt)
+                                                    let occAlpha: Float = 0.28 + 0.66 * motionW
+                                                    activeOccMask[i] = occAlpha * cur + (1.0 - occAlpha) * prv
                                                 }
-                                                let mt = min(max((pixDelta - 0.025) / 0.045, 0.0), 1.0)
-                                                let motionW = mt * mt * (3.0 - 2.0 * mt)
-                                                // Smooth alpha: 0.36 (rock-solid steady hair) -> 0.94 (fast-moving hair/hand, zero lag!)
-                                                let occAlpha: Float = 0.36 + 0.58 * motionW
-                                                activeOccMask[i] = occAlpha * cur + (1.0 - occAlpha) * prv
                                             }
                                         }
                                         prevOccMaskCache[m.targetIndex] = activeOccMask
@@ -1625,7 +1642,7 @@ final class VideoPipeline {
 
                                         var occSharp = activeOccMask
                                         if speedMode != .turbo {
-                                            FaceFusionMasker.applyGuidedEdgeRefine(mask: &occSharp, orig: activeOrig, size: outSize, radius: outSize >= 512 ? 3 : 2, eps: 0.0025)
+                                            FaceFusionMasker.applyGuidedEdgeRefine(mask: &occSharp, orig: activeOrig, size: outSize, radius: outSize >= 512 ? 3 : 2, eps: 0.008)
                                         }
                                         // [v23.8] Eyebrow Hair-Strand Precision Recovery:
                                         // BiSeNet/XSeg create wide 12-16px blobby holes around thin 3px hair strands crossing the eyebrow tail,
@@ -1741,7 +1758,7 @@ final class VideoPipeline {
                                                 let ocSmooth = ocT * ocT * (3.0 - 2.0 * ocT)
                                                 let softInward = ocT * 0.48 + ocSmooth * 0.52
 
-                                                let sharpVal = (occSharp[i] < 0.48) ? min(occSharp[i], occAA[i]) : occAA[i]
+                                                let sharpVal = occAA[i]
                                                 let occVal = sharpVal * (1.0 - outerW) + softInward * outerW
                                                 let dualMask = min(outerInward, occVal)
                                                 // Smooth temporal blend (no hard occVal < 0.30 binary switch -> zero hair/eyebrow flicker!)
@@ -1878,7 +1895,9 @@ final class VideoPipeline {
                                                 // 2) [v23.5] Pose-Adaptive Eyebrow Solidity Lock (tracks head yaw & pitch at every angle!):
                                                 // Wider arch coverage (rx=0.145) + yaw/pitch shift keeps outer eyebrow tails 100% crisp when turning head,
                                                 // while smoothly yielding to real hair/accessories (occFree <= 0.46 -> 0 boost, smooth 0.46..0.78)!
-                                                if yn >= 0.22 && yn <= 0.36 && occFree > 0.46 && cur < 0.99 {
+                                                // [v25.8] Hair-Safe Eyebrow Solidity Lock: raise occFree floor to 0.72 so bangs crossing
+                                                // eyebrows (occFree 0.0..0.65) NEVER trigger skin-over-hair flashing!
+                                                if yn >= 0.22 && yn <= 0.36 && occFree > 0.72 && cur < 0.99 {
                                                     let yawShift = min(max(Float(effYaw256) * 0.0014, -0.045), 0.045)
                                                     let pitchShift = min(max(Float(effPitch256) * 0.0011, -0.032), 0.032)
                                                     let browY = 0.295 + pitchShift
@@ -1888,9 +1907,9 @@ final class VideoPipeline {
                                                     let bry = (yn - browY) / 0.052
                                                     let br2 = min(blx * blx + bly * bly, brx * brx + bry * bry)
                                                     if br2 < 1.0 {
-                                                        let bt = min(max((occFree - 0.46) / 0.32, 0.0), 1.0)
+                                                        let bt = min(max((occFree - 0.72) / 0.22, 0.0), 1.0)
                                                         let bGate = bt * bt * (3.0 - 2.0 * bt)
-                                                        let bBoost = (1.0 - br2) * 0.92 * bGate
+                                                        let bBoost = (1.0 - br2) * 0.65 * bGate
                                                         cur = min(1.0, cur + (1.0 - cur) * bBoost)
                                                         activeMask[idx] = cur
                                                     }
@@ -1926,6 +1945,41 @@ final class VideoPipeline {
                                                 }
                                             }
                                         }
+                                        // [v25.8] Final Post-Lock Motion-Normalized Mask Stabilizer (runs AFTER GuidedEdgeRefine & Eye/Brow Locks):
+                                        // Eliminates any residual 1-frame shimmering on bangs, eyebrow tails, and bright blonde jaw hair!
+                                        if options.temporalSmooth,
+                                           let prevFM = prevFinalMaskCache[m.targetIndex],
+                                           prevFM.count == activeMask.count {
+                                            let prevO = prevOrigCache[m.targetIndex]
+                                            let hasRef = (prevO != nil && prevO!.count == activeOrig.count)
+                                            let fPlane = outSize * outSize
+                                            for y in 0..<outSize {
+                                                let row = y * outSize
+                                                let ym = max(0, y - 1) * outSize
+                                                let yp = min(outSize - 1, y + 1) * outSize
+                                                for x in 0..<outSize {
+                                                    let i = row + x
+                                                    let cur = activeMask[i]
+                                                    let prv = prevFM[i]
+                                                    var normMotion: Float = 0.0
+                                                    if hasRef, let po = prevO {
+                                                        let pixDelta = (abs(activeOrig[i] - po[i]) +
+                                                                        abs(activeOrig[fPlane + i] - po[fPlane + i]) +
+                                                                        abs(activeOrig[2 * fPlane + i] - po[2 * fPlane + i])) * 0.3333
+                                                        let xm = max(0, x - 1), xp = min(outSize - 1, x + 1)
+                                                        let gx = abs(activeOrig[row + xp] - activeOrig[row + xm])
+                                                        let gy = abs(activeOrig[yp + x] - activeOrig[ym + x])
+                                                        let localGrad = max(gx, gy)
+                                                        normMotion = max(0.0, pixDelta - localGrad * 0.55)
+                                                    }
+                                                    let mt = min(max((normMotion - 0.025) / 0.055, 0.0), 1.0)
+                                                    let motionW = mt * mt * (3.0 - 2.0 * mt)
+                                                    let fAlpha: Float = 0.42 + 0.53 * motionW
+                                                    activeMask[i] = fAlpha * cur + (1.0 - fAlpha) * prv
+                                                }
+                                            }
+                                        }
+                                        prevFinalMaskCache[m.targetIndex] = activeMask
                                         let visRatio = activeMask.reduce(Float(0), +) / Float(max(1, activeMask.count))
                                         // v15.2: NEVER stamp full ellipse256 over hands when occluders cover the face!
                                         if visRatio > 0.04 {
