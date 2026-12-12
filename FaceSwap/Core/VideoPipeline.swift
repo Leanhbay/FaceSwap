@@ -812,6 +812,7 @@ final class VideoPipeline {
         var prev3DPoseCache: [Int: (yaw: Double, pitch: Double)] = [:]
         var prevOrigCache: [Int: [Float]] = [:]
         var prevMaskCache: [Int: [Float]] = [:]
+        var prevOccMaskCache: [Int: [Float]] = [:]
         var cleanOrigCache: [Int: [Float]] = [:]
         var use512State: [Int: Bool] = [:]
         var prevBiRegionCache: [Int: [Float]] = [:]
@@ -891,6 +892,7 @@ final class VideoPipeline {
                                 prevFaceCache.removeAll()
                                 prevOrigCache.removeAll()
                                 prevMaskCache.removeAll()
+                                prevOccMaskCache.removeAll()
                                 cleanOrigCache.removeAll()
                                 use512State.removeAll()
                                 metalProcessor.resetColorTemporalState()
@@ -1122,7 +1124,7 @@ final class VideoPipeline {
                                                         let pixDelta: Float = (dr512 + dg512 + db512) * 0.3333
                                                         if pixDelta > 0.11 { isMovingObstacle = true }
                                                     }
-                                                    let a: Float = isMovingObstacle ? 0.96 : (diff > 0.08 ? 0.92 : baseAlpha)
+                                                    let a: Float = isMovingObstacle ? 0.96 : baseAlpha
                                                     mask[i] = a * cur + (1.0 - a) * prv
                                                 }
                                             }
@@ -1521,6 +1523,32 @@ final class VideoPipeline {
                                         if options.glassesReflection || options.differencingMask {
                                             CinemaVFXEngine.applyThinEyewearEdgeLock(orig: activeOrig, gen: face, mask: &activeOccMask, size: outSize)
                                         }
+                                        // [v25.7] Motion-Gated Temporal Stabilization directly on Tier-2 Occluder Mask (`activeOccMask`):
+                                        // Eliminates 1-frame XSeg/Selfie/BiSeNet hair-strand popping & boiling on static/slow-moving bangs
+                                        // (alpha=0.36 when pixel is steady) while tracking fast-swinging hair & hands instantly (alpha=0.92 when pixDelta>0.065)!
+                                        if options.temporalSmooth,
+                                           let prevOcc = prevOccMaskCache[m.targetIndex],
+                                           prevOcc.count == activeOccMask.count {
+                                            let prevO = prevOrigCache[m.targetIndex]
+                                            let hasRef = (prevO != nil && prevO!.count == activeOrig.count)
+                                            let oPlane = outSize * outSize
+                                            for i in 0..<activeOccMask.count {
+                                                let cur = activeOccMask[i]
+                                                let prv = prevOcc[i]
+                                                var pixDelta: Float = 0.0
+                                                if hasRef, let po = prevO {
+                                                    pixDelta = (abs(activeOrig[i] - po[i]) +
+                                                                abs(activeOrig[oPlane + i] - po[oPlane + i]) +
+                                                                abs(activeOrig[2 * oPlane + i] - po[2 * oPlane + i])) * 0.3333
+                                                }
+                                                let mt = min(max((pixDelta - 0.025) / 0.045, 0.0), 1.0)
+                                                let motionW = mt * mt * (3.0 - 2.0 * mt)
+                                                // Smooth alpha: 0.36 (rock-solid steady hair) -> 0.94 (fast-moving hair/hand, zero lag!)
+                                                let occAlpha: Float = 0.36 + 0.58 * motionW
+                                                activeOccMask[i] = occAlpha * cur + (1.0 - occAlpha) * prv
+                                            }
+                                        }
+                                        prevOccMaskCache[m.targetIndex] = activeOccMask
                                         for i in 0..<activeMask.count {
                                             activeMask[i] = min(activeOuterMask[i], activeOccMask[i])
                                         }
@@ -1530,7 +1558,7 @@ final class VideoPipeline {
                                             let curVis = activeMask.reduce(Float(0), +) / Float(max(1, activeMask.count))
                                             let prevVis = prevM.reduce(Float(0), +) / Float(max(1, prevM.count))
                                             let relSpeed = Float(hypot(m.vx, m.vy) / max(32.0, max(m.face.box.width, m.face.box.height)))
-                                            let baseAlpha: Float = min(0.95, max(0.82, 0.82 + relSpeed * 8.0))
+                                            let baseAlpha: Float = min(0.95, max(0.58, 0.58 + relSpeed * 10.0))
                                             let prevOrig = prevOrigCache[m.targetIndex]
                                             let hasMotionRef = (prevOrig != nil && prevOrig!.count == activeOrig.count)
                                             let mPlane = outSize * outSize
@@ -1613,11 +1641,13 @@ final class VideoPipeline {
                                                 if occSharp[i] < 0.88 && occSharp[i] > 0.06 {
                                                     let oR = activeOrig[i], oG = activeOrig[occPlane + i], oB = activeOrig[2 * occPlane + i]
                                                     let oLum = 0.299 * oR + 0.587 * oG + 0.114 * oB
-                                                    // [v24.7] Strict bright-skin floor (oLum > 0.52, RGB skin gate):
-                                                    // protects warm medium-brown hair highlights (oLum 0.38..0.48) crossing the outer eyebrow tail!
-                                                    if oLum > 0.52 && oR > 0.56 && oG > 0.44 && oB > 0.38 && oR >= oB * 1.02 {
-                                                        let st = min(max((oLum - 0.52) / 0.14, 0.0), 1.0)
-                                                        let rec = st * st * (3.0 - 2.0 * st) * 0.82
+                                                    // [v25.7] Warm-Hair-Safe Skin Gate (protects light-brown/golden bangs crossing the eyebrow tail!):
+                                                    // Real pale eyebrow skin has high luminance (>0.58) AND low yellow/orange saturation ((R-B)/R < 0.28),
+                                                    // whereas warm brown/blonde hair highlights have high saturation (>0.32) or low occSharp (<0.30).
+                                                    let hairSat = (oR - oB) / max(oR, 0.01)
+                                                    if occSharp[i] > 0.32 && oLum > 0.58 && oR > 0.60 && oG > 0.48 && oB > 0.44 && hairSat < 0.28 {
+                                                        let st = min(max((oLum - 0.58) / 0.14, 0.0), 1.0)
+                                                        let rec = st * st * (3.0 - 2.0 * st) * 0.65
                                                         occSharp[i] = min(1.0, occSharp[i] + (1.0 - occSharp[i]) * rec)
                                                     }
                                                 }
@@ -1691,7 +1721,10 @@ final class VideoPipeline {
                                                 let lT = min(max((oLumD - 0.24) / 0.18, 0.0), 1.0)
                                                 let wT = min(max((oR / max(oB, 0.01) - 0.94) / 0.08, 0.0), 1.0)
                                                 let skinRamp = (lT * lT * (3.0 - 2.0 * lT)) * (wT * wT * (3.0 - 2.0 * wT))
-                                                let skinLowerW: Float = skinRamp * lowerFaceW
+                                                // [v25.7] Never apply wide 13px+7px skin feather over warm brown/blonde hair strands (occSharp < 0.55)!
+                                                let maskSkinT = min(max((occSharp[i] - 0.55) / 0.30, 0.0), 1.0)
+                                                let maskSkinGate = maskSkinT * maskSkinT * (3.0 - 2.0 * maskSkinT)
+                                                let skinLowerW: Float = skinRamp * lowerFaceW * maskSkinGate
                                                 let radStart: Float = 0.66 - 0.20 * skinLowerW
                                                 let radSpan: Float  = 0.22 + 0.04 * skinLowerW
                                                 let rt = min(max((rad - radStart) / radSpan, 0.0), 1.0)
@@ -1821,19 +1854,25 @@ final class VideoPipeline {
                                                 // [v24.8] Expanded Upper-Eyelid & Full-Lash Solidity Lock (yn 0.295..0.495):
                                                 // Seals XSeg/Selfie false-eyelash cutouts across the entire lash arc so tall original fake lashes
                                                 // NEVER bleed through or float detached above the swapped eyelid, while real thick bangs/hands still cut cleanly!
-                                                let eyeOccRef = max(occFree, occSoft[idx] * 0.95)
-                                                if inEyeY && eyeOccRef > 0.42 && cur < 0.995 {
+                                                // [v25.7] Hair-Strand-Safe Eye Solidity Lock:
+                                                // Never let blurred `occSoft` paint face skin over thin hair strands crossing the outer eye/temple!
+                                                // Only allow `occSoft` lash-pinhole rescue strictly inside the tight eyeball/lash core (er2 < 0.45)
+                                                // AND only when `occFree > 0.15` (real hair strands with occFree <= 0.15 stay 100% solid hair!).
+                                                if inEyeY && cur < 0.995 {
                                                     let dlx = (xn - 0.345) / 0.156
                                                     let dly = (yn - 0.394) / 0.098
                                                     let drx = (xn - 0.655) / 0.156
                                                     let dry = (yn - 0.394) / 0.098
                                                     let er2 = min(dlx * dlx + dly * dly, drx * drx + dry * dry)
                                                     if er2 < 1.0 {
-                                                        let et = min(max((eyeOccRef - 0.42) / 0.26, 0.0), 1.0)
-                                                        let eGate = et * et * (3.0 - 2.0 * et)
-                                                        let eBoost = (1.0 - er2 * 0.65) * 0.98 * eGate
-                                                        cur = min(1.0, cur + (1.0 - cur) * eBoost)
-                                                        activeMask[idx] = cur
+                                                        let eyeOccRef: Float = (er2 < 0.45 && occFree > 0.15) ? max(occFree, occSoft[idx] * 0.92) : occFree
+                                                        if eyeOccRef > 0.46 {
+                                                            let et = min(max((eyeOccRef - 0.46) / 0.28, 0.0), 1.0)
+                                                            let eGate = et * et * (3.0 - 2.0 * et)
+                                                            let eBoost = (1.0 - er2 * 0.65) * 0.95 * eGate
+                                                            cur = min(1.0, cur + (1.0 - cur) * eBoost)
+                                                            activeMask[idx] = cur
+                                                        }
                                                     }
                                                 }
                                                 // 2) [v23.5] Pose-Adaptive Eyebrow Solidity Lock (tracks head yaw & pitch at every angle!):
