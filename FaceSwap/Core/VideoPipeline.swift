@@ -953,15 +953,7 @@ final class VideoPipeline {
                                 let eyeDist5 = m.smoothPoints.count >= 5 ? hypot(m.smoothPoints[1].x - m.smoothPoints[0].x, m.smoothPoints[1].y - m.smoothPoints[0].y) : 1.0
                                 let mouthMidY5 = m.smoothPoints.count >= 5 ? (m.smoothPoints[3].y + m.smoothPoints[4].y) * 0.5 : 0.0
                                 let noseToMouth5 = m.smoothPoints.count >= 5 ? max(0.0, mouthMidY5 - m.smoothPoints[2].y) : 0.0
-                                let rawMouthOpen5 = max(m.face.expression.mouthOpenRatio, Float(max(0.0, min(1.0, (noseToMouth5 / max(1.0, eyeDist5) - 0.52) * 3.0))))
-                                // [v26.0] Temporal EMA on mouthOpenRatio5 prevents lip-syncing/talking from jerking weightedSimilarity mouthW!
-                                let mouthOpenRatio5: Float
-                                if let prevMO = prevMouthOpenCache[m.targetIndex] {
-                                    mouthOpenRatio5 = prevMO * 0.78 + rawMouthOpen5 * 0.22
-                                } else {
-                                    mouthOpenRatio5 = rawMouthOpen5
-                                }
-                                prevMouthOpenCache[m.targetIndex] = mouthOpenRatio5
+                                let mouthOpenRatio5: Float = Self.smoothedMouthOpen(exprRatio: m.face.expression.mouthOpenRatio, noseToMouth: noseToMouth5, eyeDist: eyeDist5, targetIndex: m.targetIndex, cache: &prevMouthOpenCache)
 
                                 if options.detailBoost2x {
                                     // Exact LiveFaceCam 2x Pixel Boost (512x512 interleaved 4-tile weave!)
@@ -984,11 +976,7 @@ final class VideoPipeline {
                                         if options.xsegOcclusion, let sm = masker.createSelfieMulticlassMask(origPlanarRGB: orig512, size: 512) {
                                             for i in 0..<mask.count { mask[i] = min(mask[i], sm[i]) }
                                         }
-                                        if options.xsegOcclusion && masker.hasHairSegmenter,
-                                           let hRes = masker.createTemporalHairMask512(origPlanarRGB: orig512, size: 512, prevHairProb: prevHairPriorCache[m.targetIndex]) {
-                                            prevHairPriorCache[m.targetIndex] = hRes.hairProb512
-                                            for i in 0..<mask.count { mask[i] = min(mask[i], hRes.keepMask[i]) }
-                                        }
+                                        Self.applyTemporalHair512(enabled: options.xsegOcclusion, masker: masker, orig: orig512, size: 512, targetIndex: m.targetIndex, cache: &prevHairPriorCache, occMask: &mask)
                                         if options.contourMask, let cm = FaceFusionMasker.createLandmarkContourMask(contourPoints: m.face.contourPoints, toFace: to512, size: 512, blur: options.maskBlur) {
                                             for i in 0..<mask.count { mask[i] = min(mask[i], cm[i]) }
                                         }
@@ -1417,15 +1405,7 @@ final class VideoPipeline {
                                                 activeOccMask = FaceFusionMasker.resizeMask(occMask256, fromSize: 256, toSize: 512)
                                             }
                                         }
-                                        // [v26.1] Native 512x512 Temporal Hair Segmenter (4-ch RGB + prev hair prior) directly on sharp activeOrig!
-                                        if options.xsegOcclusion && masker.hasHairSegmenter,
-                                           let hRes = masker.createTemporalHairMask512(origPlanarRGB: activeOrig, size: outSize, prevHairProb: prevHairPriorCache[m.targetIndex]) {
-                                            prevHairPriorCache[m.targetIndex] = hRes.hairProb512
-                                            for i in 0..<activeOccMask.count {
-                                                activeOccMask[i] = min(activeOccMask[i], hRes.keepMask[i])
-                                                activeMask[i] = min(activeMask[i], hRes.keepMask[i])
-                                            }
-                                        }
+                                        Self.applyTemporalHair512Dual(enabled: options.xsegOcclusion, masker: masker, orig: activeOrig, size: outSize, targetIndex: m.targetIndex, cache: &prevHairPriorCache, occMask: &activeOccMask, activeMask: &activeMask)
                                         // [18] Resolve active SceneMarker overrides for current timestamp (if any)
                                         let curSec = CMTimeGetSeconds(outPTS)
                                         let activeMarker = options.sceneMarkers.last(where: { $0.timeSeconds <= curSec })
@@ -2378,6 +2358,37 @@ final class VideoPipeline {
                     out[2 * plane + i] = orig[2 * plane + i] * invW + min(1.0, clean[2 * plane + i] * gain) * fillW
                 }
             }
+        }
+    }
+
+    /// [v26.0/v26.2] Extracted temporal EMA for mouthOpenRatio5 (keeps autoreleasepool closure fast to type-check!)
+    private static func smoothedMouthOpen(exprRatio: Float, noseToMouth: CGFloat, eyeDist: CGFloat, targetIndex: Int, cache: inout [Int: Float]) -> Float {
+        let geom = Float(max(0.0, min(1.0, (noseToMouth / max(1.0, eyeDist) - 0.52) * 3.0)))
+        let raw = max(exprRatio, geom)
+        let smoothed: Float = cache[targetIndex].map { $0 * 0.78 + raw * 0.22 } ?? raw
+        cache[targetIndex] = smoothed
+        return smoothed
+    }
+
+    /// [v26.1/v26.2] Native 512x512 Temporal Hair Segmenter helper (single-mask variant for detailBoost2x)
+    private static func applyTemporalHair512(enabled: Bool, masker: FaceFusionMasker, orig: [Float], size: Int, targetIndex: Int, cache: inout [Int: [Float]], occMask: inout [Float]) {
+        guard enabled && masker.hasHairSegmenter,
+              let hRes = masker.createTemporalHairMask512(origPlanarRGB: orig, size: size, prevHairProb: cache[targetIndex]) else { return }
+        cache[targetIndex] = hRes.hairProb512
+        let n = min(occMask.count, hRes.keepMask.count)
+        for i in 0..<n { occMask[i] = min(occMask[i], hRes.keepMask[i]) }
+    }
+
+    /// [v26.1/v26.2] Native 512x512 Temporal Hair Segmenter helper (dual-mask variant for main HyperSwap path)
+    private static func applyTemporalHair512Dual(enabled: Bool, masker: FaceFusionMasker, orig: [Float], size: Int, targetIndex: Int, cache: inout [Int: [Float]], occMask: inout [Float], activeMask: inout [Float]) {
+        guard enabled && masker.hasHairSegmenter,
+              let hRes = masker.createTemporalHairMask512(origPlanarRGB: orig, size: size, prevHairProb: cache[targetIndex]) else { return }
+        cache[targetIndex] = hRes.hairProb512
+        let n = min(occMask.count, min(activeMask.count, hRes.keepMask.count))
+        for i in 0..<n {
+            let k = hRes.keepMask[i]
+            occMask[i] = min(occMask[i], k)
+            activeMask[i] = min(activeMask[i], k)
         }
     }
 
