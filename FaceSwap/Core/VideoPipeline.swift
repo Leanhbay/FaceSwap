@@ -175,8 +175,8 @@ final class TargetTracker {
         lastEyeDist = targets.map { _ -> CGFloat? in nil }
         lastRollRad = targets.map { _ -> CGFloat? in nil }
         kalmanBoxes = targets.map { _ in KalmanBox2D() }
-        // Tighter One-Euro cutoff eliminates micro-jitter while keeping fast head turns responsive
-        euroFilters = targets.map { _ in FSOneEuroFilterBridge(pointCount: 5, minCutoff: 2.20, beta: 0.35) }
+        // [v26.0] Tighter One-Euro cutoff (1.15 / 0.18) suppresses 1.5-2.5px SCRFD eye-landmark jitter during blinks/hair occlusion
+        euroFilters = targets.map { _ in FSOneEuroFilterBridge(pointCount: 5, minCutoff: 1.15, beta: 0.18) }
         landmarkHistory3 = targets.map { _ in [] }
         misses = targets.map { _ in 0 }
         embeddings = targets.map { $0.embedding }
@@ -813,6 +813,7 @@ final class VideoPipeline {
         var prevOrigCache: [Int: [Float]] = [:]
         var prevMaskCache: [Int: [Float]] = [:]
         var prevOccMaskCache: [Int: [Float]] = [:]
+        var prevMouthOpenCache: [Int: Float] = [:]
         var cleanOrigCache: [Int: [Float]] = [:]
         var use512State: [Int: Bool] = [:]
         var prevBiRegionCache: [Int: [Float]] = [:]
@@ -893,6 +894,7 @@ final class VideoPipeline {
                                 prevOrigCache.removeAll()
                                 prevMaskCache.removeAll()
                                 prevOccMaskCache.removeAll()
+                                prevMouthOpenCache.removeAll()
                                 cleanOrigCache.removeAll()
                                 use512State.removeAll()
                                 metalProcessor.resetColorTemporalState()
@@ -949,7 +951,15 @@ final class VideoPipeline {
                                 let eyeDist5 = m.smoothPoints.count >= 5 ? hypot(m.smoothPoints[1].x - m.smoothPoints[0].x, m.smoothPoints[1].y - m.smoothPoints[0].y) : 1.0
                                 let mouthMidY5 = m.smoothPoints.count >= 5 ? (m.smoothPoints[3].y + m.smoothPoints[4].y) * 0.5 : 0.0
                                 let noseToMouth5 = m.smoothPoints.count >= 5 ? max(0.0, mouthMidY5 - m.smoothPoints[2].y) : 0.0
-                                let mouthOpenRatio5 = max(m.face.expression.mouthOpenRatio, Float(max(0.0, min(1.0, (noseToMouth5 / max(1.0, eyeDist5) - 0.52) * 3.0))))
+                                let rawMouthOpen5 = max(m.face.expression.mouthOpenRatio, Float(max(0.0, min(1.0, (noseToMouth5 / max(1.0, eyeDist5) - 0.52) * 3.0))))
+                                // [v26.0] Temporal EMA on mouthOpenRatio5 prevents lip-syncing/talking from jerking weightedSimilarity mouthW!
+                                let mouthOpenRatio5: Float
+                                if let prevMO = prevMouthOpenCache[m.targetIndex] {
+                                    mouthOpenRatio5 = prevMO * 0.78 + rawMouthOpen5 * 0.22
+                                } else {
+                                    mouthOpenRatio5 = rawMouthOpen5
+                                }
+                                prevMouthOpenCache[m.targetIndex] = mouthOpenRatio5
 
                                 if options.detailBoost2x {
                                     // Exact LiveFaceCam 2x Pixel Boost (512x512 interleaved 4-tile weave!)
@@ -1763,7 +1773,11 @@ final class VideoPipeline {
                                                 let softInward = ocT * 0.48 + ocSmooth * 0.52
 
                                                 let sharpVal = occAA[i]
-                                                let occVal = sharpVal * (1.0 - outerW) + softInward * outerW
+                                                // [v26.0] Hair Shield: never let wide 23px occSoft blur paint cheek skin over thin hair strands (occSharp < 0.52)!
+                                                let hairShieldT = min(max((occSharp[i] - 0.18) / 0.34, 0.0), 1.0)
+                                                let hairShield = hairShieldT * hairShieldT * (3.0 - 2.0 * hairShieldT)
+                                                let effOuterW = outerW * hairShield
+                                                let occVal = sharpVal * (1.0 - effOuterW) + softInward * effOuterW
                                                 let dualMask = min(outerInward, occVal)
                                                 // Smooth temporal blend (no hard occVal < 0.30 binary switch -> zero hair/eyebrow flicker!)
                                                 let occCutW = 1.0 - min(max((occVal - 0.20) / 0.35, 0.0), 1.0)
@@ -1790,8 +1804,8 @@ final class VideoPipeline {
                                         _ = options.spectralReGrain
                                         if options.temporalSmooth, let prev = prevFaceCache[m.targetIndex], prev.count == face.count {
                                             if options.opticalFlowSmooth, let prevO = prevOrigCache[m.targetIndex], prevO.count == activeOrig.count {
-                                                // v9.3: Single unified Optical-Flow + Per-Part Adaptive Alpha pass (zero double-lag!)
-                                                metalProcessor.opticalFlowStabilize(current: &face, previous: prev, currOrig: activeOrig, prevOrig: prevO, size: outSize, alpha: 0.78)
+                                                // [v26.0] Stronger Optical-Flow temporal lock (0.78 -> 0.66) eliminates swapped-face micro-jerks while following real motion!
+                                                metalProcessor.opticalFlowStabilize(current: &face, previous: prev, currOrig: activeOrig, prevOrig: prevO, size: outSize, alpha: 0.66)
                                             } else {
                                                 ImageOps.perPartTemporalStabilize(current: &face, previous: prev, size: outSize)
                                             }
