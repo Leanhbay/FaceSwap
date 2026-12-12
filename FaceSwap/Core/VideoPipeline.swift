@@ -814,6 +814,7 @@ final class VideoPipeline {
         var prevMaskCache: [Int: [Float]] = [:]
         var prevOccMaskCache: [Int: [Float]] = [:]
         var prevMouthOpenCache: [Int: Float] = [:]
+        var prevHairPriorCache: [Int: [Float]] = [:]
         var cleanOrigCache: [Int: [Float]] = [:]
         var use512State: [Int: Bool] = [:]
         var prevBiRegionCache: [Int: [Float]] = [:]
@@ -895,6 +896,7 @@ final class VideoPipeline {
                                 prevMaskCache.removeAll()
                                 prevOccMaskCache.removeAll()
                                 prevMouthOpenCache.removeAll()
+                                prevHairPriorCache.removeAll()
                                 cleanOrigCache.removeAll()
                                 use512State.removeAll()
                                 metalProcessor.resetColorTemporalState()
@@ -981,6 +983,11 @@ final class VideoPipeline {
                                         }
                                         if options.xsegOcclusion, let sm = masker.createSelfieMulticlassMask(origPlanarRGB: orig512, size: 512) {
                                             for i in 0..<mask.count { mask[i] = min(mask[i], sm[i]) }
+                                        }
+                                        if options.xsegOcclusion && masker.hasHairSegmenter,
+                                           let hRes = masker.createTemporalHairMask512(origPlanarRGB: orig512, size: 512, prevHairProb: prevHairPriorCache[m.targetIndex]) {
+                                            prevHairPriorCache[m.targetIndex] = hRes.hairProb512
+                                            for i in 0..<mask.count { mask[i] = min(mask[i], hRes.keepMask[i]) }
                                         }
                                         if options.contourMask, let cm = FaceFusionMasker.createLandmarkContourMask(contourPoints: m.face.contourPoints, toFace: to512, size: 512, blur: options.maskBlur) {
                                             for i in 0..<mask.count { mask[i] = min(mask[i], cm[i]) }
@@ -1408,6 +1415,15 @@ final class VideoPipeline {
                                                 activeMask = FaceFusionMasker.resizeMask(mask, fromSize: 256, toSize: 512)
                                                 activeOuterMask = FaceFusionMasker.resizeMask(outerMask256, fromSize: 256, toSize: 512)
                                                 activeOccMask = FaceFusionMasker.resizeMask(occMask256, fromSize: 256, toSize: 512)
+                                            }
+                                        }
+                                        // [v26.1] Native 512x512 Temporal Hair Segmenter (4-ch RGB + prev hair prior) directly on sharp activeOrig!
+                                        if options.xsegOcclusion && masker.hasHairSegmenter,
+                                           let hRes = masker.createTemporalHairMask512(origPlanarRGB: activeOrig, size: outSize, prevHairProb: prevHairPriorCache[m.targetIndex]) {
+                                            prevHairPriorCache[m.targetIndex] = hRes.hairProb512
+                                            for i in 0..<activeOccMask.count {
+                                                activeOccMask[i] = min(activeOccMask[i], hRes.keepMask[i])
+                                                activeMask[i] = min(activeMask[i], hRes.keepMask[i])
                                             }
                                         }
                                         // [18] Resolve active SceneMarker overrides for current timestamp (if any)
