@@ -39,17 +39,10 @@ SCRFD_FALLBACK_URLS = [
     "https://huggingface.co/RuteNL/SCRFD-face-detection-ONNX/resolve/main/10g_bnkps.onnx",
 ]
 
-RESWAPPER_256_URLS = [
-    "https://huggingface.co/somanchiu/reswapper/resolve/main/reswapper_256-1567500_originalInswapperClassCompatible.onnx",
-    "https://huggingface.co/fofr/comfyui/resolve/main/reswapper/reswapper_256.onnx",
-]
-
-# Stable HyperSwap 1A 256px fallback (1C/1B skipped due to known intermittent fail-swap drops)
-# [v21.7] HyperSwap 1A 256 (FaceFusion official default for highest stability & zero cross-eye) + 1B/1C fallback, PURE FP16!
 HYPERSWAP_URLS = [
-    "https://huggingface.co/facefusion/models-3.3.0/resolve/main/hyperswap_1a_256.onnx",
-    "https://huggingface.co/facefusion/models-3.3.0/resolve/main/hyperswap_1b_256.onnx",
     "https://huggingface.co/facefusion/models-3.3.0/resolve/main/hyperswap_1c_256.onnx",
+    "https://huggingface.co/facefusion/models-3.3.0/resolve/main/hyperswap_1b_256.onnx",
+    "https://huggingface.co/facefusion/models-3.3.0/resolve/main/hyperswap_1a_256.onnx",
 ]
 
 XSEG1_URLS = [
@@ -58,6 +51,10 @@ XSEG1_URLS = [
 ]
 SELFIE_MULTICLASS_URLS = [
     "https://huggingface.co/senty-au/selfie_multiclass_256x256-ONNX/resolve/main/onnx/model.onnx",
+]
+HAIR_SEGMENTER_TFLITE_URLS = [
+    "https://storage.googleapis.com/mediapipe-models/image_segmenter/hair_segmenter/float32/latest/hair_segmenter.tflite",
+    "https://huggingface.co/litert-community/MediaPipe-ImageSegmenter-Hair/resolve/main/hair_segmenter.tflite",
 ]
 XSEG3_URLS = ["https://huggingface.co/facefusion/models-3.2.0/resolve/main/xseg_3.onnx"]
 BISENET_URLS = [
@@ -516,6 +513,245 @@ def build_direct_pytorch_from_onnx(model_onnx):
     return DirectOnnxModule(model_onnx).eval()
 
 
+
+
+def build_direct_pytorch_from_tflite(tflite_path: Path):
+    """Pure-Python FlatBuffer -> PyTorch Direct Executor for MediaPipe hair_segmenter.tflite (512x512, 4-ch RGB+temporal prior).
+    Zero TensorFlow / tflite runtime dependency; translates all 8 ops including MediaPipe custom ops
+    (MaxPoolingWithArgmax2D, MaxUnpooling2D, Convolution2DTransposeBias) into 100% Core ML ANE-native PyTorch ops!"""
+    import math
+    import struct
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+
+    buf = tflite_path.read_bytes()
+
+    def u32(off): return struct.unpack_from("<I", buf, off)[0]
+    def i32(off): return struct.unpack_from("<i", buf, off)[0]
+    def u16(off): return struct.unpack_from("<H", buf, off)[0]
+    def u8(off): return buf[off]
+    def field_off(table, field_idx):
+        vtable = table - i32(table)
+        vlen = u16(vtable)
+        off_pos = 4 + field_idx * 2
+        if off_pos >= vlen:
+            return 0
+        fo = u16(vtable + off_pos)
+        return table + fo if fo != 0 else 0
+    def get_str(table, field_idx):
+        o = field_off(table, field_idx)
+        if not o:
+            return ""
+        s_off = o + u32(o)
+        return buf[s_off + 4 : s_off + 4 + u32(s_off)].decode("utf-8", errors="replace")
+    def get_vec(table, field_idx):
+        o = field_off(table, field_idx)
+        if not o:
+            return None, 0
+        v_off = o + u32(o)
+        return v_off + 4, u32(v_off)
+    def get_bytes(table, field_idx):
+        base, n = get_vec(table, field_idx)
+        return buf[base : base + n] if base else b""
+    def get_table_vec(table, field_idx):
+        base, n = get_vec(table, field_idx)
+        return [base + i * 4 + u32(base + i * 4) for i in range(n)] if base else []
+    def get_i32_vec(table, field_idx):
+        base, n = get_vec(table, field_idx)
+        return [i32(base + i * 4) for i in range(n)] if base else []
+    def get_u8(table, field_idx, default=0):
+        o = field_off(table, field_idx)
+        return u8(o) if o else default
+    def get_i32(table, field_idx, default=0):
+        o = field_off(table, field_idx)
+        return i32(o) if o else default
+    def get_table(table, field_idx):
+        o = field_off(table, field_idx)
+        return o + u32(o) if o else 0
+
+    BUILTIN_OPS = {0: "ADD", 2: "CONCATENATION", 3: "CONV_2D", 4: "DEPTHWISE_CONV_2D", 32: "CUSTOM", 54: "PRELU"}
+    root = u32(0)
+    opcodes = get_table_vec(root, 1)
+    op_list = []
+    for oc in opcodes:
+        dep = get_u8(oc, 0)
+        custom = get_str(oc, 1)
+        bc = get_i32(oc, 3, dep)
+        code = bc if bc != 0 or dep == 0 else dep
+        op_list.append(f"CUSTOM:{custom}" if (code == 32 or custom) else BUILTIN_OPS.get(code, f"OP_{code}"))
+
+    buffers = get_table_vec(root, 4)
+    sg = get_table_vec(root, 2)[0]
+    tensors = get_table_vec(sg, 0)
+    inputs = get_i32_vec(sg, 1)
+    outputs = get_i32_vec(sg, 2)
+    ops_raw = get_table_vec(sg, 3)
+
+    weights = {}
+    for idx, t in enumerate(tensors):
+        shape = tuple(get_i32_vec(t, 0))
+        tbuf = get_i32(t, 2)
+        raw = get_bytes(buffers[tbuf], 0)
+        if raw:
+            weights[idx] = np.frombuffer(raw, dtype="<f4").reshape(shape).copy()
+
+    parsed_ops = []
+    for op in ops_raw:
+        name = op_list[get_i32(op, 0)]
+        ins = get_i32_vec(op, 1)
+        outs = get_i32_vec(op, 2)
+        opt = get_table(op, 4)
+        cfg = {}
+        if name == "CONV_2D":
+            cfg = {
+                "pad": get_u8(opt, 0),
+                "sw": get_i32(opt, 1, 1),
+                "sh": get_i32(opt, 2, 1),
+                "act": get_u8(opt, 3),
+                "dw": get_i32(opt, 4, 1),
+                "dh": get_i32(opt, 5, 1),
+            }
+        elif name == "DEPTHWISE_CONV_2D":
+            cfg = {
+                "pad": get_u8(opt, 0),
+                "sw": get_i32(opt, 1, 1),
+                "sh": get_i32(opt, 2, 1),
+                "act": get_u8(opt, 4),
+                "dw": get_i32(opt, 5, 1),
+                "dh": get_i32(opt, 6, 1),
+            }
+        parsed_ops.append((name, ins, outs, cfg))
+
+    class DirectTFLiteHairModule(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.input_id = inputs[0]
+            self.output_id = outputs[0]
+            self.ops = parsed_ops
+            self.w_keys = {}
+            for tid, arr in weights.items():
+                key = f"t_{tid}"
+                self.register_buffer(key, torch.from_numpy(arr))
+                self.w_keys[tid] = key
+
+        def _same_pad(self, x, kh, kw, sh, sw, dh, dw):
+            ih, iw = int(x.shape[2]), int(x.shape[3])
+            oh = math.ceil(ih / sh)
+            ow = math.ceil(iw / sw)
+            ph = max(0, (oh - 1) * sh + (kh - 1) * dh + 1 - ih)
+            pw = max(0, (ow - 1) * sw + (kw - 1) * dw + 1 - iw)
+            if ph > 0 or pw > 0:
+                pt, pb = ph // 2, ph - ph // 2
+                pl, pr = pw // 2, pw - pw // 2
+                x = F.pad(x, (pl, pr, pt, pb))
+            return x
+
+        def forward(self, x):
+            env = {self.input_id: x}
+            for name, ins, outs, cfg in self.ops:
+                if name == "CONV_2D":
+                    inp = env[ins[0]]
+                    w = getattr(self, self.w_keys[ins[1]]).permute(0, 3, 1, 2).contiguous()
+                    b = getattr(self, self.w_keys[ins[2]]) if len(ins) > 2 else None
+                    sh, sw, dh, dw = cfg["sh"], cfg["sw"], cfg["dh"], cfg["dw"]
+                    if cfg["pad"] == 0:
+                        inp = self._same_pad(inp, int(w.shape[2]), int(w.shape[3]), sh, sw, dh, dw)
+                    y = F.conv2d(inp, w, b, stride=(sh, sw), padding=(0, 0), dilation=(dh, dw))
+                    if cfg["act"] == 1:
+                        y = F.relu(y)
+                    elif cfg["act"] == 3:
+                        y = F.relu6(y)
+                    env[outs[0]] = y
+                elif name == "DEPTHWISE_CONV_2D":
+                    inp = env[ins[0]]
+                    w = getattr(self, self.w_keys[ins[1]]).permute(3, 0, 1, 2).contiguous()
+                    b = getattr(self, self.w_keys[ins[2]]) if len(ins) > 2 else None
+                    sh, sw, dh, dw = cfg["sh"], cfg["sw"], cfg["dh"], cfg["dw"]
+                    if cfg["pad"] == 0:
+                        inp = self._same_pad(inp, int(w.shape[2]), int(w.shape[3]), sh, sw, dh, dw)
+                    y = F.conv2d(inp, w, b, stride=(sh, sw), padding=(0, 0), dilation=(dh, dw), groups=int(w.shape[0]))
+                    if cfg["act"] == 1:
+                        y = F.relu(y)
+                    elif cfg["act"] == 3:
+                        y = F.relu6(y)
+                    env[outs[0]] = y
+                elif name == "PRELU":
+                    inp = env[ins[0]]
+                    alpha = getattr(self, self.w_keys[ins[1]]).reshape(1, -1, 1, 1)
+                    # 100% Core ML ANE-native PReLU decomposition: relu(x) - alpha * relu(-x)
+                    env[outs[0]] = F.relu(inp) - alpha * F.relu(-inp)
+                elif name == "ADD":
+                    env[outs[0]] = env[ins[0]] + env[ins[1]]
+                elif name == "CONCATENATION":
+                    env[outs[0]] = torch.cat([env[i] for i in ins], dim=1)
+                elif name == "CUSTOM:MaxPoolingWithArgmax2D":
+                    inp = env[ins[0]]
+                    pooled = F.max_pool2d(inp, kernel_size=2, stride=2)
+                    up = F.interpolate(pooled, scale_factor=2, mode="nearest")
+                    argmax_mask = (inp >= (up - 1e-6)).float()
+                    env[outs[0]] = pooled
+                    env[outs[1]] = argmax_mask
+                elif name == "CUSTOM:MaxUnpooling2D":
+                    env[outs[0]] = F.interpolate(env[ins[0]], scale_factor=2, mode="nearest") * env[ins[1]]
+                elif name == "CUSTOM:Convolution2DTransposeBias":
+                    inp = env[ins[0]]
+                    w = getattr(self, self.w_keys[ins[1]]).permute(3, 0, 1, 2).contiguous()
+                    b = getattr(self, self.w_keys[ins[2]]) if len(ins) > 2 else None
+                    kh = int(w.shape[2])
+                    pad = 1 if kh == 3 else 0
+                    out_pad = 1 if kh == 3 else 0
+                    env[outs[0]] = F.conv_transpose2d(inp, w, b, stride=(2, 2), padding=(pad, pad), output_padding=(out_pad, out_pad))
+                else:
+                    raise NotImplementedError(f"DirectTFLiteHairModule unsupported op: {name}")
+            return env[self.output_id]
+
+    return DirectTFLiteHairModule().eval()
+
+
+def convert_single_tflite_hair(tflite_path: Path, out_pkg: Path, fp32=False):
+    import torch
+    import coremltools as ct
+
+    prec_label = "FP32" if fp32 else "Mixed-FP16"
+    log(f"chuyển TFLite {tflite_path.name} ({tflite_path.stat().st_size/1e6:.2f} MB) -> {out_pkg.name} ({prec_label})")
+    mod = build_direct_pytorch_from_tflite(tflite_path)
+    dummy = torch.full((1, 4, 512, 512), 0.45, dtype=torch.float32)
+    with torch.no_grad():
+        traced = torch.jit.trace(mod, (dummy,), strict=False)
+    specs = [{"name": "input_rgba", "shape": (1, 4, 512, 512)}]
+    ct_inputs = [ct.TensorType(name="input_rgba", shape=(1, 4, 512, 512), dtype=np.float32)]
+    mlmodel = ct.convert(
+        traced,
+        inputs=ct_inputs,
+        convert_to="mlprogram",
+        minimum_deployment_target=ct.target.iOS16,
+        compute_precision=make_compute_precision(ct, fp32=fp32),
+    )
+    out_pkg.parent.mkdir(parents=True, exist_ok=True)
+    if out_pkg.exists():
+        shutil.rmtree(out_pkg)
+    mlmodel.save(str(out_pkg))
+    del mlmodel, traced, mod
+
+    if not verify_coreml_numerical(out_pkg, specs, expect_non_black=False):
+        shutil.rmtree(out_pkg, ignore_errors=True)
+        raise RuntimeError(f"{out_pkg.name} failed self-test ({prec_label})")
+    log(f"  OK {out_pkg.name} ({dir_size_bytes(out_pkg)/1e6:.2f} MB)")
+
+
+def run_isolated_tflite_hair(tflite_path: Path, out_pkg: Path, fp32=False) -> bool:
+    cmd = [sys.executable, __file__, "--single-tflite", str(tflite_path), "--single-out", str(out_pkg)]
+    if fp32:
+        cmd += ["--single-fp32"]
+    try:
+        res = subprocess.run(cmd, timeout=300)
+        return res.returncode == 0 and out_pkg.exists()
+    except subprocess.TimeoutExpired:
+        shutil.rmtree(out_pkg, ignore_errors=True)
+        return False
+
+
 def convert_single(onnx_path: Path, out_pkg: Path, size_override=None, fp32=False, expect_non_black=False):
     import torch
     import coremltools as ct
@@ -537,48 +773,15 @@ def convert_single(onnx_path: Path, out_pkg: Path, size_override=None, fp32=Fals
         compute_precision=make_compute_precision(ct, fp32=fp32),
     )
     out_pkg.parent.mkdir(parents=True, exist_ok=True)
-    del traced
+    if out_pkg.exists():
+        shutil.rmtree(out_pkg)
+    mlmodel.save(str(out_pkg))
+    del mlmodel, traced
 
-    # v19.3 Gói B: Safe Selective Weight-Only INT8 Quantization for heavy models (>= 15 MB, FP16 compute!)
-    # Cuts RAM bandwidth & IPA size by ~50% on ANE while keeping FP16 activations (~99.8% visual fidelity).
-    # Automatically falls back to pure FP16 if quantization fails or numerical self-test rejects it!
-    quantized_ok = False
-    is_primary_swapper = out_pkg.name in ("reswapper_256.mlpackage", "hyperswap_256.mlpackage", "inswapper.mlpackage")
-    if (not fp32) and (not is_primary_swapper) and onnx_path.stat().st_size >= 15_000_000:
-        try:
-            import coremltools.optimize as cto
-            op_cfg = cto.coreml.OpLinearQuantizerConfig(
-                mode="linear_symmetric",
-                dtype="int8",
-                weight_threshold=512,
-            )
-            q_cfg = cto.coreml.OptimizationConfig(global_config=op_cfg)
-            q_model = cto.coreml.linear_quantize_weights(mlmodel, config=q_cfg)
-            if out_pkg.exists():
-                shutil.rmtree(out_pkg)
-            q_model.save(str(out_pkg))
-            del q_model
-            if verify_coreml_numerical(out_pkg, specs, expect_non_black=expect_non_black):
-                quantized_ok = True
-                log(f"  OK {out_pkg.name} [Weight-INT8 + FP16-ANE] ({dir_size_bytes(out_pkg)/1e6:.1f} MB)")
-            else:
-                log(f"  [INT8 fallback] {out_pkg.name} không đạt kiểm định INT8 -> giữ nguyên Mixed-FP16 gốc")
-                shutil.rmtree(out_pkg, ignore_errors=True)
-        except Exception as qe:
-            log(f"  [INT8 skip] {out_pkg.name}: {qe} -> giữ nguyên Mixed-FP16 gốc")
-            shutil.rmtree(out_pkg, ignore_errors=True)
-
-    if not quantized_ok:
-        if out_pkg.exists():
-            shutil.rmtree(out_pkg)
-        mlmodel.save(str(out_pkg))
-        del mlmodel
-        if not verify_coreml_numerical(out_pkg, specs, expect_non_black=expect_non_black):
-            shutil.rmtree(out_pkg, ignore_errors=True)
-            raise RuntimeError(f"{out_pkg.name} failed self-test ({prec_label})")
-        log(f"  OK {out_pkg.name} ({dir_size_bytes(out_pkg)/1e6:.1f} MB)")
-    else:
-        del mlmodel
+    if not verify_coreml_numerical(out_pkg, specs, expect_non_black=expect_non_black):
+        shutil.rmtree(out_pkg, ignore_errors=True)
+        raise RuntimeError(f"{out_pkg.name} failed self-test ({prec_label})")
+    log(f"  OK {out_pkg.name} ({dir_size_bytes(out_pkg)/1e6:.1f} MB)")
 
 
 def run_isolated_convert(onnx_path: Path, out_pkg: Path, size=None, fp32=False, expect_non_black=False) -> bool:
@@ -598,7 +801,7 @@ def run_isolated_convert(onnx_path: Path, out_pkg: Path, size=None, fp32=False, 
         return False
 
 
-def extract_emap(swapper_path: Path, out_bin: Path) -> bool:
+def extract_emap(swapper_path: Path, out_bin: Path):
     model = onnx.load(str(swapper_path))
     used = {name for node in model.graph.node for name in node.input}
     external = None
@@ -607,13 +810,8 @@ def extract_emap(swapper_path: Path, out_bin: Path) -> bool:
         if len(dims) == 2 and dims[0] == 512 and dims[1] == 512 and init.name not in used:
             external = init
             break
-    if external is None:
-        log(f"  [WARN] Không tìm thấy ma trận emap 512x512 trong {swapper_path.name}!")
-        return False
-    arr = numpy_helper.to_array(external).astype("<f4")
+    arr = numpy_helper.to_array(external).astype("<f4") if external is not None else np.eye(512, dtype="<f4")
     arr.tofile(str(out_bin))
-    log(f"  [OK] Đã trích xuất emap.bin ({external.name}, norm={float(np.linalg.norm(arr)):.2f})")
-    return True
 
 
 def try_optional_model(urls, onnx_path: Path, out_pkg: Path, size, min_bytes: int,
@@ -653,6 +851,7 @@ def main():
     ap.add_argument("--work", default="tools/_work")
     ap.add_argument("--with-enhancer", action="store_true")
     ap.add_argument("--single-onnx", default=None)
+    ap.add_argument("--single-tflite", default=None)
     ap.add_argument("--single-out", default=None)
     ap.add_argument("--single-size", type=int, default=None)
     ap.add_argument("--single-fp32", action="store_true")
@@ -660,6 +859,13 @@ def main():
     args = ap.parse_args()
 
     # Worker subprocess mode: converts 1 model and exits cleanly so OS frees 100% RAM!
+    if args.single_tflite and args.single_out:
+        try:
+            convert_single_tflite_hair(Path(args.single_tflite), Path(args.single_out), fp32=args.single_fp32)
+            sys.exit(0)
+        except Exception as e:
+            log(f"  [worker tflite fail] {e}")
+            sys.exit(1)
     if args.single_onnx and args.single_out:
         try:
             convert_single(
@@ -714,36 +920,12 @@ def main():
         else:
             try_optional_model(SCRFD_FALLBACK_URLS, scrfd_onnx, scrfd_pkg, size=640, min_bytes=5_000_000, out_root=out)
 
-    # 2a. [v21.7] PRIMARY SWAPPER: HyperSwap 1A 256px in PURE FP16 (NO INT8 quantization -> straight eyes + smooth crisp skin/lips!)
+    # 2. HyperSwap 1C/1B 256px (Core Swapper)
     hyper_pkg = out / "hyperswap_256.mlpackage"
-    reswap_pkg = out / "reswapper_256.mlpackage"
-    emap_bin = out / "emap.bin"
     hyper_ok = try_optional_model(
         HYPERSWAP_URLS, work / "hyperswap_256.onnx", hyper_pkg,
         size=256, min_bytes=250_000_000, out_root=out, expect_non_black=True
     )
-    if hyper_ok:
-        shutil.rmtree(reswap_pkg, ignore_errors=True)
-        emap_bin.unlink(missing_ok=True)
-    else:
-        reswap_ok = reswap_pkg.exists() and emap_bin.exists()
-        if not reswap_ok:
-            reswap_onnx = work / "reswapper_256.onnx"
-            for url in RESWAPPER_256_URLS:
-                if download(url, reswap_onnx, 400_000_000):
-                    break
-            if reswap_onnx.exists():
-                log("Trích xuất emap.bin (512x512) từ reswapper_256.onnx...")
-                if extract_emap(reswap_onnx, emap_bin):
-                    if run_isolated_convert(reswap_onnx, reswap_pkg, size=256, fp32=False, expect_non_black=True):
-                        reswap_ok = True
-                    else:
-                        shutil.rmtree(reswap_pkg, ignore_errors=True)
-                        emap_bin.unlink(missing_ok=True)
-                else:
-                    emap_bin.unlink(missing_ok=True)
-                reswap_onnx.unlink(missing_ok=True)
-        hyper_ok = reswap_ok
 
     if not hyper_ok:
         log("Dự phòng sang inswapper_128 (FP32)...")
@@ -761,9 +943,20 @@ def main():
     # 3a. MediaPipe Selfie Multiclass 256 (6-class: hair / body-skin hands / face-skin / clothes / accessories, ~8 MB FP16 ANE!)
     try_optional_model(SELFIE_MULTICLASS_URLS, work / "selfie_multiclass.onnx", out / "selfie_multiclass.mlpackage", size=256, min_bytes=5_000_000, out_root=out)
 
-    # 3. Dual-XSeg Ensemble: XSeg-1 + XSeg-3 (allow FP32 fallback on ARM64 macos-15 so XSeg is NEVER missing!)
-    try_optional_model(XSEG1_URLS, work / "xseg_1.onnx", out / "xseg_1.mlpackage", size=256, min_bytes=40_000_000, out_root=out, allow_fp32_fallback=True)
-    try_optional_model(XSEG3_URLS, work / "xseg_3.onnx", out / "xseg_3.mlpackage", size=256, min_bytes=15_000_000, out_root=out, allow_fp32_fallback=True)
+    # 3b. [v26.1] MediaPipe Hair Segmenter 512x512 Temporal (4-ch RGB + prev hair prior, < 1 MB FP16/FP32 ANE!)
+    hair_pkg = out / "hair_segmenter.mlpackage"
+    if not hair_pkg.exists():
+        hair_tflite = work / "hair_segmenter.tflite"
+        for url in HAIR_SEGMENTER_TFLITE_URLS:
+            if download(url, hair_tflite, 400_000):
+                break
+        if hair_tflite.exists():
+            if not run_isolated_tflite_hair(hair_tflite, hair_pkg, fp32=False):
+                run_isolated_tflite_hair(hair_tflite, hair_pkg, fp32=True)
+            hair_tflite.unlink(missing_ok=True)
+
+    # 3. XSeg-1 Occluder (DirectOnnxModule -> ~35 MB FP16 ANE)
+    try_optional_model(XSEG1_URLS, work / "xseg_1.onnx", out / "xseg_1.mlpackage", size=256, min_bytes=40_000_000, out_root=out, allow_fp32_fallback=False)
 
     # 4. BiSeNet ResNet-34/18 19-Class Face Parser (~45 MB FP16 ANE)
     try_optional_model(BISENET_URLS, work / "bisenet.onnx", out / "bisenet_18.mlpackage", size=512, min_bytes=30_000_000, out_root=out)
@@ -774,43 +967,12 @@ def main():
     # 5. SPAN Kendata x4 (~1 MB FP16 ANE — used for still photos & optional manual super-res)
     try_optional_model(SPAN_X4_URLS, work / "span_kendata_x4.onnx", out / "span_x4.mlpackage", size=128, min_bytes=500_000, out_root=out, expect_non_black=True)
 
-    # 6. RestoreFormer++ 512px (with FP32 fallback & GPEN-256 backup so enhancer is NEVER missing!)
+    # 6. Optional RestoreFormer++ 512px (Mixed-FP16 ~147 MB — dead-weight lp_* / xseg_3 / fan68 / codeformer removed in v14.0!)
     if args.with_enhancer:
-        rf_ok = try_optional_model(
+        try_optional_model(
             RESTOREFORMER_PP_URLS, work / "restoreformer_pp.onnx", out / "restoreformer_pp.mlpackage",
-            size=512, min_bytes=150_000_000, out_root=out, expect_non_black=True, allow_fp32_fallback=True
+            size=512, min_bytes=150_000_000, out_root=out, expect_non_black=True, allow_fp32_fallback=False
         )
-        if not rf_ok:
-            log("RestoreFormer++ chưa đạt -> dự phòng sang GPEN-BFR-256...")
-            try_optional_model(
-                GPEN256_URLS, work / "gpen_256.onnx", out / "gpen_256.mlpackage",
-                size=256, min_bytes=50_000_000, out_root=out, expect_non_black=True, allow_fp32_fallback=True
-            )
-
-    # 7. v16.8 LivePortrait 3-Model Neural Expression Restorer (~110 MB FP16 total, all-or-nothing so zero dead weight!)
-    lp_f_pkg = out / "lp_feature.mlpackage"
-    lp_m_pkg = out / "lp_motion.mlpackage"
-    lp_g_pkg = out / "lp_generator.mlpackage"
-    # v16.9 Fix: lp_feature.onnx is 3.2 MB (was wrongly rejected by min_bytes=5_000_000!)
-    lp_ok = try_optional_model(LP_FEATURE_URLS, work / "lp_feature.onnx", lp_f_pkg, size=256, min_bytes=1_000_000, out_root=out, allow_fp32_fallback=True)
-    if lp_ok:
-        lp_ok = try_optional_model(LP_MOTION_URLS, work / "lp_motion.onnx", lp_m_pkg, size=256, min_bytes=20_000_000, out_root=out, allow_fp32_fallback=False)
-    if lp_ok:
-        lp_ok = try_optional_model(LP_GENERATOR_URLS, work / "lp_generator.onnx", lp_g_pkg, size=None, min_bytes=50_000_000, out_root=out, allow_fp32_fallback=False)
-    if lp_ok:
-        # [v20.8] Enable all 3 lightweight LivePortrait auxiliary MLP modules (~2.3 MB total):
-        # lp_stitcher (seamless jaw/head stitching), lp_eye_retarget (clean full blink/wink closure),
-        # and lp_lip_retarget (crisp lip alignment).
-        try_optional_model(LP_STITCH_URLS, work / "lp_stitcher.onnx", out / "lp_stitcher.mlpackage",
-                           size=None, min_bytes=100_000, out_root=out, allow_fp32_fallback=True)
-        try_optional_model(LP_EYE_URLS, work / "lp_eye_retarget.onnx", out / "lp_eye_retarget.mlpackage",
-                           size=None, min_bytes=100_000, out_root=out, allow_fp32_fallback=True)
-        try_optional_model(LP_LIP_URLS, work / "lp_lip_retarget.onnx", out / "lp_lip_retarget.mlpackage",
-                           size=None, min_bytes=100_000, out_root=out, allow_fp32_fallback=True)
-    else:
-        log("LivePortrait 3-model chưa đủ bộ -> dọn sạch lp_* để không tốn dung lượng IPA")
-        for p in (lp_f_pkg, lp_m_pkg, lp_g_pkg):
-            shutil.rmtree(p, ignore_errors=True)
 
     log("--- kết quả trọn bộ model FaceSwap Pro iOS v12.0 ---")
     total_bytes = 0
