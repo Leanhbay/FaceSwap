@@ -519,14 +519,58 @@ def build_direct_pytorch_from_onnx(model_onnx):
                         x = F.pad(x, (pads[1], pads[3], pads[0], pads[2]), value=-1e9)
                         pad_arg = (0, 0)
                     env[outs[0]] = F.max_pool2d(x, kernel_size=tuple(ks), stride=tuple(strides), padding=pad_arg)
+                elif op == "GlobalAveragePool":
+                    env[outs[0]] = torch.mean(env[ins[0]], dim=(2, 3), keepdim=True)
+                elif op == "AveragePool":
+                    x = env[ins[0]]
+                    ks = attrs.get("kernel_shape", [2, 2])
+                    strides = attrs.get("strides", ks)
+                    auto_pad = attrs.get("auto_pad", "NOTSET")
+                    pads = attrs.get("pads", [0, 0, 0, 0])
+                    if auto_pad in ("SAME_UPPER", "SAME_LOWER"):
+                        x = self._same_pad(x, ks[0], ks[1], strides[0], strides[1], 1, 1, upper=(auto_pad == "SAME_UPPER"))
+                        pad_arg = (0, 0)
+                    elif pads[0] == pads[2] and pads[1] == pads[3]:
+                        pad_arg = (pads[0], pads[1])
+                    else:
+                        x = F.pad(x, (pads[1], pads[3], pads[0], pads[2]))
+                        pad_arg = (0, 0)
+                    env[outs[0]] = F.avg_pool2d(x, kernel_size=tuple(ks), stride=tuple(strides), padding=pad_arg)
+                elif op == "Max":
+                    t = env[ins[0]]
+                    for n in ins[1:]:
+                        t = torch.maximum(t, env[n])
+                    env[outs[0]] = t
+                elif op == "Min":
+                    t = env[ins[0]]
+                    for n in ins[1:]:
+                        t = torch.minimum(t, env[n])
+                    env[outs[0]] = t
+                elif op == "MatMul":
+                    env[outs[0]] = torch.matmul(env[ins[0]], env[ins[1]])
+                elif op == "Neg":
+                    env[outs[0]] = -env[ins[0]]
+                elif op == "Abs":
+                    env[outs[0]] = torch.abs(env[ins[0]])
+                elif op == "Exp":
+                    env[outs[0]] = torch.exp(env[ins[0]])
+                elif op == "Log":
+                    env[outs[0]] = torch.log(torch.clamp(env[ins[0]], min=1e-12))
+                elif op == "Elu":
+                    env[outs[0]] = F.elu(env[ins[0]], alpha=attrs.get("alpha", 1.0))
+                elif op == "HardSigmoid":
+                    alpha = attrs.get("alpha", 0.2)
+                    beta = attrs.get("beta", 0.5)
+                    env[outs[0]] = torch.clamp(alpha * env[ins[0]] + beta, 0.0, 1.0)
                 elif op == "Pad":
                     x = env[ins[0]]
                     pads = attrs.get("pads")
                     if pads is None and len(ins) > 1 and ins[1]:
                         pads = [int(v) for v in env[ins[1]].reshape(-1).tolist()]
+                    cval = float(env[ins[2]].reshape(-1)[0].item()) if (len(ins) > 2 and ins[2]) else float(attrs.get("value", 0.0))
                     if pads and len(pads) == 8:
                         # ONNX pads: [b0, c0, h0, w0, b1, c1, h1, w1] -> F.pad expects (w0, w1, h0, h1)
-                        x = F.pad(x, (pads[3], pads[7], pads[2], pads[6]))
+                        x = F.pad(x, (pads[3], pads[7], pads[2], pads[6]), value=cval)
                     env[outs[0]] = x
                 elif op in ("Resize", "Upsample"):
                     x = env[ins[0]]
