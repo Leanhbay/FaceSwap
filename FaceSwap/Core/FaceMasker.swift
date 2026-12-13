@@ -1009,8 +1009,8 @@ final class FaceFusionMasker {
             let pHair = e1 / max(1e-6, e0 + e1)
             hairProb[i] = pHair
             hairSum += pHair
-            // Smoothstep ramp 0.22..0.58: 1.0 on clean skin, 0.0 on solid hair strands, silky 1-2px anti-aliased edge
-            let t = min(max((pHair - 0.22) / 0.36, 0.0), 1.0)
+            // [v26.3] Crisp thin-strand ramp 0.14..0.42: 1.0 on clean skin, 0.0 on wispy bangs strands -> zero pink cheek halo!
+            let t = min(max((pHair - 0.14) / 0.28, 0.0), 1.0)
             let sT = t * t * (3.0 - 2.0 * t)
             keep512[i] = 1.0 - sT
         }

@@ -1405,6 +1405,7 @@ final class VideoPipeline {
                                                 activeOccMask = FaceFusionMasker.resizeMask(occMask256, fromSize: 256, toSize: 512)
                                             }
                                         }
+                                        Self.promoteToNative512IfNeeded(next512: next512, outSize: &outSize, face: &face, activeOrig: &activeOrig, activeMask: &activeMask, activeOuterMask: &activeOuterMask, activeOccMask: &activeOccMask, activeToFace: &activeToFace, smoothPoints: m.smoothPoints, mouthOpenRatio: mouthOpenRatio5, ptr: UnsafePointer(ptr), outW: outW, outH: outH, bpr: bpr)
                                         Self.applyTemporalHair512Dual(enabled: options.xsegOcclusion, masker: masker, orig: activeOrig, size: outSize, targetIndex: m.targetIndex, cache: &prevHairPriorCache, occMask: &activeOccMask, activeMask: &activeMask)
                                         // [18] Resolve active SceneMarker overrides for current timestamp (if any)
                                         let curSec = CMTimeGetSeconds(outPTS)
@@ -1801,7 +1802,7 @@ final class VideoPipeline {
                                         if options.temporalSmooth, let prev = prevFaceCache[m.targetIndex], prev.count == face.count {
                                             if options.opticalFlowSmooth, let prevO = prevOrigCache[m.targetIndex], prevO.count == activeOrig.count {
                                                 // [v26.0] Stronger Optical-Flow temporal lock (0.78 -> 0.66) eliminates swapped-face micro-jerks while following real motion!
-                                                metalProcessor.opticalFlowStabilize(current: &face, previous: prev, currOrig: activeOrig, prevOrig: prevO, size: outSize, alpha: 0.66)
+                                                metalProcessor.opticalFlowStabilize(current: &face, previous: prev, currOrig: activeOrig, prevOrig: prevO, size: outSize, alpha: 0.58)
                                             } else {
                                                 ImageOps.perPartTemporalStabilize(current: &face, previous: prev, size: outSize)
                                             }
@@ -2377,6 +2378,39 @@ final class VideoPipeline {
         cache[targetIndex] = hRes.hairProb512
         let n = min(occMask.count, hRes.keepMask.count)
         for i in 0..<n { occMask[i] = min(occMask[i], hRes.keepMask[i]) }
+    }
+
+    /// [v26.3] Guarantees true native 512x512 HD warp from 1080p frame for hair_segmenter & compositing
+    /// whenever next512 is active — even if RestoreFormer++ enhancer is unavailable or disabled!
+    private static func promoteToNative512IfNeeded(
+        next512: Bool,
+        outSize: inout Int,
+        face: inout [Float],
+        activeOrig: inout [Float],
+        activeMask: inout [Float],
+        activeOuterMask: inout [Float],
+        activeOccMask: inout [Float],
+        activeToFace: inout Similarity,
+        smoothPoints: [CGPoint],
+        mouthOpenRatio: Float,
+        ptr: UnsafePointer<UInt8>,
+        outW: Int,
+        outH: Int,
+        bpr: Int
+    ) {
+        guard next512 && outSize == 256 else { return }
+        guard let to512 = FaceAlign.weightedSimilarity(from: smoothPoints, to: FaceAlign.template(size: 512), mouthOpenRatio: mouthOpenRatio) else { return }
+        var face512 = [Float](repeating: 0, count: 512 * 512 * 3)
+        ImageOps.upscaleBicubic(src: face, fromSize: 256, toSize: 512, out: &face512)
+        var orig512 = [Float](repeating: 0, count: 512 * 512 * 3)
+        ImageOps.warpToFace(base: ptr, srcWidth: outW, srcHeight: outH, srcBPR: bpr, dstToSrc: to512.inverse(), size: 512, out: &orig512)
+        face = face512
+        activeOrig = orig512
+        activeToFace = to512
+        activeMask = FaceFusionMasker.resizeMask(activeMask, fromSize: 256, toSize: 512)
+        activeOuterMask = FaceFusionMasker.resizeMask(activeOuterMask, fromSize: 256, toSize: 512)
+        activeOccMask = FaceFusionMasker.resizeMask(activeOccMask, fromSize: 256, toSize: 512)
+        outSize = 512
     }
 
     /// [v26.1/v26.2] Native 512x512 Temporal Hair Segmenter helper (dual-mask variant for main HyperSwap path)

@@ -1558,7 +1558,7 @@ extension CinemaVFXEngine {
                     let d2 = Float(hypot(meshPts[11].x - meshPts[5].x, meshPts[11].y - meshPts[5].y))
                     let d3 = Float(hypot(meshPts[13].x - meshPts[3].x, meshPts[13].y - meshPts[3].y))
                     let ear = (d1 + d2 + d3) / (3.0 * w)
-                    meshClosure = min(1.0, max(0.0, (0.185 - ear) / 0.095))
+                    meshClosure = min(1.0, max(0.0, (0.155 - ear) / 0.085))
                     cx = min(max(Float(p0.x + p8.x) * 0.5 * invS, 0.18), 0.82)
                     cy = min(max(Float(p0.y + p8.y) * 0.5 * invS, 0.22), 0.62)
                     rx = min(max(w * invS * 0.70, 0.085), 0.145)
@@ -1579,7 +1579,7 @@ extension CinemaVFXEngine {
                 let h = maxY - minY
                 if w > Float(size) * 0.03 {
                     let earV = h / w
-                    visClosure = min(1.0, max(0.0, (0.215 - earV) / 0.105))
+                    visClosure = min(1.0, max(0.0, (0.185 - earV) / 0.095))
                     if meshClosure == nil {
                         cx = min(max((minX + maxX) * 0.5 * invS, 0.18), 0.82)
                         cy = min(max((minY + maxY) * 0.5 * invS, 0.22), 0.62)
@@ -1726,7 +1726,8 @@ extension CinemaVFXEngine {
 
                                 let env = min(1.0, max(0.0, (1.0 - r2) / 0.50))
                                 let smoothEnv = env * env * (3.0 - 2.0 * env) * lowerBagProtect
-                                let alpha = min(0.96, closureW * smoothEnv * m * 0.96)
+                                // [v26.3] Cap eyelid blend at 0.76 so closed lashes stay soft & natural (no thick black mascara bar!)
+                                let alpha = min(0.76, closureW * smoothEnv * m * 0.76)
                                 let invA = 1.0 - alpha
 
                                 gp[idx]             = gp[idx]             * invA + tr * alpha
