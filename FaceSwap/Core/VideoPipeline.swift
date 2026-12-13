@@ -814,7 +814,6 @@ final class VideoPipeline {
         var prevMaskCache: [Int: [Float]] = [:]
         var prevOccMaskCache: [Int: [Float]] = [:]
         var prevMouthOpenCache: [Int: Float] = [:]
-        var prevEyeNoseRatioCache: [Int: CGFloat] = [:]
         var prevHairPriorCache: [Int: [Float]] = [:]
         var cleanOrigCache: [Int: [Float]] = [:]
         var use512State: [Int: Bool] = [:]
@@ -898,7 +897,6 @@ final class VideoPipeline {
                                 prevOccMaskCache.removeAll()
                                 prevMouthOpenCache.removeAll()
                                 prevHairPriorCache.removeAll()
-                                prevEyeNoseRatioCache.removeAll()
                                 cleanOrigCache.removeAll()
                                 use512State.removeAll()
                                 metalProcessor.resetColorTemporalState()
@@ -956,11 +954,10 @@ final class VideoPipeline {
                                 let mouthMidY5 = m.smoothPoints.count >= 5 ? (m.smoothPoints[3].y + m.smoothPoints[4].y) * 0.5 : 0.0
                                 let noseToMouth5 = m.smoothPoints.count >= 5 ? max(0.0, mouthMidY5 - m.smoothPoints[2].y) : 0.0
                                 let mouthOpenRatio5: Float = Self.smoothedMouthOpen(exprRatio: m.face.expression.mouthOpenRatio, noseToMouth: noseToMouth5, eyeDist: eyeDist5, targetIndex: m.targetIndex, cache: &prevMouthOpenCache)
-                                let alignedPts5 = Self.stabilizeBlinkEyeAnchor(points: m.smoothPoints, eyeOpenRatio: m.face.expression.eyeOpenRatio, targetIndex: m.targetIndex, cache: &prevEyeNoseRatioCache)
 
                                 if options.detailBoost2x {
                                     // Exact LiveFaceCam 2x Pixel Boost (512x512 interleaved 4-tile weave!)
-                                    guard let to512 = FaceAlign.weightedSimilarity(from: alignedPts5, to: FaceAlign.template(size: 512), mouthOpenRatio: mouthOpenRatio5) else { continue }
+                                    guard let to512 = FaceAlign.weightedSimilarity(from: m.smoothPoints, to: FaceAlign.template(size: 512), mouthOpenRatio: mouthOpenRatio5) else { continue }
                                     ImageOps.warpToFace(base: UnsafePointer(ptr), srcWidth: outW, srcHeight: outH, srcBPR: bpr,
                                                         dstToSrc: to512.inverse(), size: 512, out: &orig512)
                                     var swapInput512 = orig512
@@ -1202,7 +1199,7 @@ final class VideoPipeline {
                                     }
                                 } else {
                                     // Native LiveFaceCam HyperSwap 1B 256x256 + AI Occlusion Mask + Optional GPEN-BFR-256
-                                    guard let to256 = FaceAlign.weightedSimilarity(from: alignedPts5, to: FaceAlign.template(size: 256), mouthOpenRatio: mouthOpenRatio5) else { continue }
+                                    guard let to256 = FaceAlign.weightedSimilarity(from: m.smoothPoints, to: FaceAlign.template(size: 256), mouthOpenRatio: mouthOpenRatio5) else { continue }
                                     ImageOps.warpToFace(base: UnsafePointer(ptr), srcWidth: outW, srcHeight: outH, srcBPR: bpr,
                                                         dstToSrc: to256.inverse(), size: 256, out: &orig256)
                                     // v15.0 Anti-Ghost Alignment Guard: if this frame is coasted/bridged (not a real detection)
@@ -1388,7 +1385,7 @@ final class VideoPipeline {
                                             outSize = res.size
                                             if outSize == 512 {
                                                 // [v24.10] Native 512x512 HD warp directly from full-res frame `ptr` (2x sharper teeth, lips, hair & skin!)
-                                                activeToFace = FaceAlign.weightedSimilarity(from: alignedPts5, to: FaceAlign.template(size: 512), mouthOpenRatio: mouthOpenRatio5) ?? to256
+                                                activeToFace = FaceAlign.weightedSimilarity(from: m.smoothPoints, to: FaceAlign.template(size: 512), mouthOpenRatio: mouthOpenRatio5) ?? to256
                                                 activeOrig = [Float](repeating: 0, count: 512 * 512 * 3)
                                                 ImageOps.warpToFace(base: UnsafePointer(ptr), srcWidth: outW, srcHeight: outH, srcBPR: bpr,
                                                                     dstToSrc: activeToFace.inverse(), size: 512, out: &activeOrig)
@@ -1403,7 +1400,7 @@ final class VideoPipeline {
                                             outSize = res.size
                                             if outSize == 512 {
                                                 // [v24.10] Native 512x512 HD warp directly from full-res frame `ptr` (2x sharper teeth, lips, hair & skin!)
-                                                activeToFace = FaceAlign.weightedSimilarity(from: alignedPts5, to: FaceAlign.template(size: 512), mouthOpenRatio: mouthOpenRatio5) ?? to256
+                                                activeToFace = FaceAlign.weightedSimilarity(from: m.smoothPoints, to: FaceAlign.template(size: 512), mouthOpenRatio: mouthOpenRatio5) ?? to256
                                                 activeOrig = [Float](repeating: 0, count: 512 * 512 * 3)
                                                 ImageOps.warpToFace(base: UnsafePointer(ptr), srcWidth: outW, srcHeight: outH, srcBPR: bpr,
                                                                     dstToSrc: activeToFace.inverse(), size: 512, out: &activeOrig)
@@ -1412,7 +1409,7 @@ final class VideoPipeline {
                                                 activeOccMask = FaceFusionMasker.resizeMask(occMask256, fromSize: 256, toSize: 512)
                                             }
                                         }
-                                        Self.promoteToNative512IfNeeded(next512: next512, outSize: &outSize, face: &face, activeOrig: &activeOrig, activeMask: &activeMask, activeOuterMask: &activeOuterMask, activeOccMask: &activeOccMask, activeToFace: &activeToFace, smoothPoints: alignedPts5, mouthOpenRatio: mouthOpenRatio5, ptr: UnsafePointer(ptr), outW: outW, outH: outH, bpr: bpr)
+                                        Self.promoteToNative512IfNeeded(next512: next512, outSize: &outSize, face: &face, activeOrig: &activeOrig, activeMask: &activeMask, activeOuterMask: &activeOuterMask, activeOccMask: &activeOccMask, activeToFace: &activeToFace, smoothPoints: m.smoothPoints, mouthOpenRatio: mouthOpenRatio5, ptr: UnsafePointer(ptr), outW: outW, outH: outH, bpr: bpr)
                                         let hairDecayH = Self.hairMotionDecay(yaw: m.face.yawDeg, pitch: m.face.pitchDeg, prev: prev3DPoseCache[m.targetIndex])
                                         Self.applyTemporalHair512Dual(enabled: options.xsegOcclusion, masker: masker, orig: activeOrig, size: outSize, targetIndex: m.targetIndex, cache: &prevHairPriorCache, occCache: &prevOccMaskCache, occMask: &activeOccMask, activeMask: &activeMask, motionDecay: hairDecayH)
                                         // [18] Resolve active SceneMarker overrides for current timestamp (if any)
@@ -2010,6 +2007,35 @@ final class VideoPipeline {
                                                 }
                                             }
                                         }
+                                        // [v26.10] BiSeNet Original-Eyebrow Tail Seal (eliminates broken/cut eyebrow tail at hair edge!):
+                                        // Any pixel classified by BiSeNet as ORIGINAL eyebrow (classes 2,3) that is NOT covered by a real
+                                        // 512px hair strand (`hairKeep > 0.32`) is sealed cleanly to 1.0, bypassing outer ellipse/contour fade
+                                        // and XSeg edge erosion so the original eyebrow tail NEVER pokes out beside the swapped eyebrow!
+                                        if let browOnly512 = masker.lastBrowOnlyMask512, browOnly512.count == 512 * 512 {
+                                            let browM = (outSize == 512) ? browOnly512 : FaceFusionMasker.resizeMask(browOnly512, fromSize: 512, toSize: outSize)
+                                            let hairK: [Float]? = masker.lastHairKeep512.flatMap { hk in
+                                                guard hk.count == 512 * 512 else { return nil }
+                                                return (outSize == 512) ? hk : FaceFusionMasker.resizeMask(hk, fromSize: 512, toSize: outSize)
+                                            }
+                                            let by0 = Int(Float(outSize) * 0.16), by1 = min(outSize, Int(Float(outSize) * 0.40))
+                                            let bx0 = Int(Float(outSize) * 0.10), bx1 = min(outSize, Int(Float(outSize) * 0.90))
+                                            for y in by0..<by1 {
+                                                let row = y * outSize
+                                                for x in bx0..<bx1 {
+                                                    let idx = row + x
+                                                    let bw = browM[idx]
+                                                    if bw <= 0.14 { continue }
+                                                    let hk = hairK?[idx] ?? occSharp[idx]
+                                                    if hk <= 0.30 { continue }
+                                                    let bt = min(max((bw - 0.14) / 0.36, 0.0), 1.0)
+                                                    let ht = min(max((hk - 0.30) / 0.28, 0.0), 1.0)
+                                                    let seal = (bt * bt * (3.0 - 2.0 * bt)) * (ht * ht * (3.0 - 2.0 * ht))
+                                                    if seal > activeMask[idx] {
+                                                        activeMask[idx] = seal
+                                                    }
+                                                }
+                                            }
+                                        }
                                         let visRatio = activeMask.reduce(Float(0), +) / Float(max(1, activeMask.count))
                                         // v15.2: NEVER stamp full ellipse256 over hands when occluders cover the face!
                                         if visRatio > 0.04 {
@@ -2398,42 +2424,6 @@ final class VideoPipeline {
         let smoothed: Float = cache[targetIndex].map { $0 * 0.78 + raw * 0.22 } ?? raw
         cache[targetIndex] = smoothed
         return smoothed
-    }
-
-    /// [v26.9] Blink-Immune Eye-Landmark Vertical Anchor:
-    /// When blinking, SCRFD's 2 eye landmarks drop 2-4px downward toward the nose, shifting the aligned crop
-    /// and causing the forehead & eyebrows to twitch/flicker on every blink! Learns the rigid skull eye-to-nose
-    /// height ratio when eyes are open (>0.30) and counter-lifts sudden downward blink drops cleanly.
-    private static func stabilizeBlinkEyeAnchor(points: [CGPoint], eyeOpenRatio: Float, targetIndex: Int, cache: inout [Int: CGFloat]) -> [CGPoint] {
-        guard points.count == 5 else { return points }
-        let dx = points[1].x - points[0].x
-        let dy = points[1].y - points[0].y
-        let eyeDist = hypot(dx, dy)
-        guard eyeDist > 12.0 else { return points }
-        // Unit vector pointing from nose UP toward eye midpoint (perpendicular to inter-ocular axis)
-        let upX = dy / eyeDist
-        let upY = -dx / eyeDist
-        let eyeMidX = (points[0].x + points[1].x) * 0.5
-        let eyeMidY = (points[0].y + points[1].y) * 0.5
-        let curHeight = (eyeMidX - points[2].x) * upX + (eyeMidY - points[2].y) * upY
-        let curRatio = curHeight / eyeDist
-        guard curRatio > 0.20 && curRatio < 1.25 else { return points }
-
-        if eyeOpenRatio >= 0.30 {
-            let ema = cache[targetIndex].map { $0 * 0.85 + curRatio * 0.15 } ?? curRatio
-            cache[targetIndex] = ema
-            return points
-        }
-        guard let refRatio = cache[targetIndex] else { return points }
-        // Only counter-lift downward drops (curRatio < refRatio) during blinking/squinting
-        let dropRatio = refRatio - curRatio
-        if dropRatio <= 0.006 || dropRatio > 0.22 { return points }
-        let blinkW = CGFloat(min(1.0, max(0.0, (0.30 - eyeOpenRatio) / 0.16)))
-        let liftPx = min(eyeDist * 0.10, dropRatio * eyeDist * 0.85 * blinkW)
-        var out = points
-        out[0] = CGPoint(x: points[0].x + upX * liftPx, y: points[0].y + upY * liftPx)
-        out[1] = CGPoint(x: points[1].x + upX * liftPx, y: points[1].y + upY * liftPx)
-        return out
     }
 
     /// [v26.1/v26.2] Native 512x512 Temporal Hair Segmenter helper (single-mask variant for detailBoost2x)

@@ -1513,7 +1513,8 @@ extension CinemaVFXEngine {
         let prev = prevEyelidClosure[key] ?? raw
         // [v24.11] Zero-lag 1:1 eyelid & eyelash blink sweep: only damp tiny static jitter (<= 0.10),
         // track real mid-blink closing/opening immediately on the exact frame!
-        let smoothed = (abs(raw - prev) > 0.10) ? raw : (raw * 0.90 + prev * 0.10)
+        // [v26.10] Smooth 2-frame blink glide: prevents abrupt 1-frame eyelid pop while staying 1:1 on fast blinks
+        let smoothed = (abs(raw - prev) > 0.22) ? (raw * 0.85 + prev * 0.15) : (raw * 0.78 + prev * 0.22)
         prevEyelidClosure[key] = smoothed
         return smoothed
     }

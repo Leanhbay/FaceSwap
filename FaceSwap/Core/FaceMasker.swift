@@ -37,6 +37,10 @@ final class FaceFusionMasker {
     private let hairSegNHWC: Bool
     /// [v26.4] Cached 512x512 eyebrow + eye shield from BiSeNet (classes 2,3,4,5) at zero extra inference cost.
     private(set) var lastBrowEyeMask512: [Float]? = nil
+    /// [v26.10] Cached 512x512 ORIGINAL eyebrow-only mask (BiSeNet classes 2,3) so protruding orig brow tails are 100% sealed!
+    private(set) var lastBrowOnlyMask512: [Float]? = nil
+    /// [v26.10] Cached 512x512 crisp hair keepMask (1=not hair, 0=real hair) for 1px hair-vs-eyebrow boundary lock!
+    private(set) var lastHairKeep512: [Float]? = nil
     private var hairSegInput: MLMultiArray?
 
     private func activeSelfieMulticlass() -> BackgroundSafeMLModel? { selfieModel }
@@ -308,6 +312,7 @@ final class FaceFusionMasker {
         let allowedBits: UInt32 = 0x3C3E // bits {1,2,3,4,5,10,11,12,13}
         var rawMask = [Float](repeating: 0, count: outPlane)
         var rawBrowEye = [Float](repeating: 0, count: outPlane)
+        var rawBrowOnly = [Float](repeating: 0, count: outPlane)
         var rawMouth = preserveInnerMouth ? [Float](repeating: 0, count: outPlane) : []
         var rowMouthCounts = preserveInnerMouth ? [Int](repeating: 0, count: outH) : []
         let sC = strides[1], sY = strides[2], sX = strides[3]
@@ -316,10 +321,12 @@ final class FaceFusionMasker {
             let isF16 = (outArr.dataType == .float16)
             rawMask.withUnsafeMutableBufferPointer { rmBuf in
                 rawBrowEye.withUnsafeMutableBufferPointer { beBuf in
+                rawBrowOnly.withUnsafeMutableBufferPointer { boBuf in
                 rawMouth.withUnsafeMutableBufferPointer { mmBuf in
                     rowMouthCounts.withUnsafeMutableBufferPointer { rcBuf in
                         guard let rmp = rmBuf.baseAddress else { return }
                         let bep = beBuf.baseAddress
+                        let bop = boBuf.baseAddress
                         let mmp = mmBuf.baseAddress
                         let rcp = rcBuf.baseAddress
                         if isF16 {
@@ -352,7 +359,8 @@ final class FaceFusionMasker {
                                     var faceProb = sumFace / sumAll
                                     if bestC == 17 { faceProb = min(faceProb, 0.08) }
                                     rmp[i] = faceProb
-                                    if bestC == 2 || bestC == 3 || bestC == 4 || bestC == 5 { bep?[i] = 1.0 }
+                                    if bestC == 2 || bestC == 3 { bep?[i] = 1.0; bop?[i] = 1.0 }
+                                    else if bestC == 4 || bestC == 5 { bep?[i] = 1.0 }
                                 }
                                 if preserveInnerMouth { rcp?[y] = localMouth }
                             }
@@ -386,12 +394,14 @@ final class FaceFusionMasker {
                                     var faceProb = sumFace / sumAll
                                     if bestC == 17 { faceProb = min(faceProb, 0.08) }
                                     rmp[i] = faceProb
-                                    if bestC == 2 || bestC == 3 || bestC == 4 || bestC == 5 { bep?[i] = 1.0 }
+                                    if bestC == 2 || bestC == 3 { bep?[i] = 1.0; bop?[i] = 1.0 }
+                                    else if bestC == 4 || bestC == 5 { bep?[i] = 1.0 }
                                 }
                                 if preserveInnerMouth { rcp?[y] = localMouth }
                             }
                         }
                     }
+                }
                 }
                 }
             }
@@ -419,12 +429,16 @@ final class FaceFusionMasker {
                 var faceProb = sumFace / sumAll
                 if bestC == 17 { faceProb = min(faceProb, 0.08) }
                 rawMask[i] = faceProb
-                if bestC == 2 || bestC == 3 || bestC == 4 || bestC == 5 { rawBrowEye[i] = 1.0 }
+                if bestC == 2 || bestC == 3 { rawBrowEye[i] = 1.0; rawBrowOnly[i] = 1.0 }
+                else if bestC == 4 || bestC == 5 { rawBrowEye[i] = 1.0 }
             }
         }
         // [v26.4] Store dilated 512x512 eyebrow+eye shield for Hair Segmenter & DifferencingMask
         let be512 = (outW == 512 && outH == 512) ? rawBrowEye : Self.resizeMask(rawBrowEye, fromSize: outW, toSize: 512)
         self.lastBrowEyeMask512 = Self.boxBlurMask(be512, size: 512, radius: 2)
+        let bo512 = (outW == 512 && outH == 512) ? rawBrowOnly : Self.resizeMask(rawBrowOnly, fromSize: outW, toSize: 512)
+        let boDil = Self.dilateMask(bo512, size: 512, radius: 2)
+        self.lastBrowOnlyMask512 = Self.boxBlurMask(boDil, size: 512, radius: 1)
         let mouthCount = rowMouthCounts.reduce(0, +)
 
         let resized = (outW == size && outH == size) ? rawMask : Self.resizeMask(rawMask, fromSize: outW, toSize: size)
@@ -1049,6 +1063,7 @@ final class FaceFusionMasker {
         // Guard against degenerate all-hair collapse
         if (hairSum / Float(plane)) > 0.96 { return nil }
 
+        self.lastHairKeep512 = keep512
         let finalKeep = (size == s) ? keep512 : Self.resizeMask(keep512, fromSize: s, toSize: size)
         return (finalKeep, hairProb)
     }
