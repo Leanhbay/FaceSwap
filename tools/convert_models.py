@@ -459,7 +459,10 @@ def build_direct_pytorch_from_onnx(model_onnx):
                     if axes is None and len(ins) > 1 and ins[1]:
                         axes = [int(v) for v in env[ins[1]].reshape(-1).tolist()]
                     x = env[ins[0]]
-                    for ax in sorted(axes): x = torch.unsqueeze(x, dim=ax)
+                    out_rank = x.ndim + len(axes)
+                    norm_axes = sorted([ax + out_rank if ax < 0 else ax for ax in axes])
+                    for ax in norm_axes:
+                        x = torch.unsqueeze(x, dim=ax)
                     env[outs[0]] = x
                 elif op == "Concat":
                     env[outs[0]] = torch.cat([env[n] for n in ins], dim=attrs.get("axis", 1))
@@ -502,7 +505,13 @@ def build_direct_pytorch_from_onnx(model_onnx):
                             y = y[:, :, st:st + th, sl:sl + tw]
                         env[outs[0]] = y
                     else:
-                        y = F.conv_transpose2d(x, w, b, stride=tuple(strides), padding=(pads[0], pads[1]), output_padding=tuple(out_pad), dilation=tuple(dils), groups=groups)
+                        if len(pads) == 4 and (pads[0] != pads[2] or pads[1] != pads[3]):
+                            y = F.conv_transpose2d(x, w, b, stride=tuple(strides), padding=(0, 0), output_padding=tuple(out_pad), dilation=tuple(dils), groups=groups)
+                            eh = int(y.shape[2]) - pads[2]
+                            ew = int(y.shape[3]) - pads[3]
+                            y = y[:, :, pads[0]:eh, pads[1]:ew]
+                        else:
+                            y = F.conv_transpose2d(x, w, b, stride=tuple(strides), padding=(pads[0], pads[1]), output_padding=tuple(out_pad), dilation=tuple(dils), groups=groups)
                         env[outs[0]] = y
                 elif op == "MaxPool":
                     x = env[ins[0]]
@@ -567,10 +576,16 @@ def build_direct_pytorch_from_onnx(model_onnx):
                     pads = attrs.get("pads")
                     if pads is None and len(ins) > 1 and ins[1]:
                         pads = [int(v) for v in env[ins[1]].reshape(-1).tolist()]
+                    mode = attrs.get("mode", "constant")
                     cval = float(env[ins[2]].reshape(-1)[0].item()) if (len(ins) > 2 and ins[2]) else float(attrs.get("value", 0.0))
                     if pads and len(pads) == 8:
-                        # ONNX pads: [b0, c0, h0, w0, b1, c1, h1, w1] -> F.pad expects (w0, w1, h0, h1)
-                        x = F.pad(x, (pads[3], pads[7], pads[2], pads[6]), value=cval)
+                        p4 = (pads[3], pads[7], pads[2], pads[6])
+                        if mode == "reflect":
+                            x = F.pad(x, p4, mode="reflect")
+                        elif mode == "edge":
+                            x = F.pad(x, p4, mode="replicate")
+                        else:
+                            x = F.pad(x, p4, mode="constant", value=cval)
                     env[outs[0]] = x
                 elif op in ("Resize", "Upsample"):
                     x = env[ins[0]]
@@ -587,8 +602,88 @@ def build_direct_pytorch_from_onnx(model_onnx):
                     x, scale, bias, mean, var = env[ins[0]], env[ins[1]], env[ins[2]], env[ins[3]], env[ins[4]]
                     env[outs[0]] = F.batch_norm(x, mean, var, scale, bias, training=False, eps=attrs.get("epsilon", 1e-5))
                 elif op == "Reshape":
-                    shape = [int(v) for v in env[ins[1]].reshape(-1).tolist()]
-                    env[outs[0]] = env[ins[0]].reshape(*shape)
+                    x = env[ins[0]]
+                    raw_shape = [int(v) for v in env[ins[1]].reshape(-1).tolist()]
+                    shape = [int(x.shape[idx]) if (v == 0 and idx < x.ndim) else v for idx, v in enumerate(raw_shape)]
+                    env[outs[0]] = x.reshape(*shape)
+                elif op == "ReduceSum":
+                    axes = attrs.get("axes")
+                    if axes is None and len(ins) > 1 and ins[1]:
+                        axes = [int(v) for v in env[ins[1]].reshape(-1).tolist()]
+                    kd = bool(attrs.get("keepdims", 1))
+                    env[outs[0]] = torch.sum(env[ins[0]], dim=axes, keepdim=kd) if axes else torch.sum(env[ins[0]])
+                elif op == "Gather":
+                    x = env[ins[0]]
+                    axis = int(attrs.get("axis", 0))
+                    if axis < 0:
+                        axis += x.ndim
+                    idx_t = env[ins[1]].long()
+                    if idx_t.ndim == 0:
+                        i_val = int(idx_t.item())
+                        if i_val < 0:
+                            i_val += int(x.shape[axis])
+                        env[outs[0]] = torch.select(x, axis, i_val)
+                    else:
+                        idx_pos = torch.where(idx_t < 0, idx_t + int(x.shape[axis]), idx_t)
+                        env[outs[0]] = torch.index_select(x, axis, idx_pos.reshape(-1)).reshape(*x.shape[:axis], *idx_t.shape, *x.shape[axis+1:])
+                elif op == "Slice":
+                    x = env[ins[0]]
+                    if len(ins) >= 3:
+                        starts = [int(v) for v in env[ins[1]].reshape(-1).tolist()]
+                        ends = [int(v) for v in env[ins[2]].reshape(-1).tolist()]
+                        axes = [int(v) for v in env[ins[3]].reshape(-1).tolist()] if (len(ins) > 3 and ins[3]) else list(range(len(starts)))
+                        steps = [int(v) for v in env[ins[4]].reshape(-1).tolist()] if (len(ins) > 4 and ins[4]) else [1] * len(starts)
+                    else:
+                        starts = attrs.get("starts", [])
+                        ends = attrs.get("ends", [])
+                        axes = attrs.get("axes", list(range(len(starts))))
+                        steps = [1] * len(starts)
+                    sl = [slice(None)] * x.ndim
+                    for st, en, ax, sp in zip(starts, ends, axes, steps):
+                        if ax < 0:
+                            ax += x.ndim
+                        dim = int(x.shape[ax])
+                        if st < 0: st = max(0, st + dim)
+                        if en < 0: en = max(0, en + dim)
+                        en = min(dim, en)
+                        sl[ax] = slice(st, en, sp)
+                    env[outs[0]] = x[tuple(sl)]
+                elif op == "ConstantOfShape":
+                    shp = [int(v) for v in env[ins[0]].reshape(-1).tolist()]
+                    val_t = attrs.get("value", None)
+                    fill_v = float(val_t.reshape(-1)[0].item()) if val_t is not None else 0.0
+                    env[outs[0]] = torch.full(tuple(shp), fill_v, dtype=torch.float32)
+                elif op == "Expand":
+                    shp = [int(v) for v in env[ins[1]].reshape(-1).tolist()]
+                    env[outs[0]] = env[ins[0]].expand(*shp)
+                elif op == "Tile":
+                    reps = [int(v) for v in env[ins[1]].reshape(-1).tolist()]
+                    env[outs[0]] = env[ins[0]].repeat(*reps)
+                elif op == "Shape":
+                    env[outs[0]] = torch.tensor(list(env[ins[0]].shape), dtype=torch.long)
+                elif op == "ArgMin":
+                    x = env[ins[0]]
+                    axis = int(attrs.get("axis", 0))
+                    if axis < 0:
+                        axis += x.ndim
+                    kd = bool(attrs.get("keepdims", 1))
+                    env[outs[0]] = torch.argmin(x, dim=axis, keepdim=kd)
+                elif op == "ArgMax":
+                    x = env[ins[0]]
+                    axis = int(attrs.get("axis", 0))
+                    if axis < 0:
+                        axis += x.ndim
+                    kd = bool(attrs.get("keepdims", 1))
+                    env[outs[0]] = torch.argmax(x, dim=axis, keepdim=kd)
+                elif op == "ScatterElements":
+                    data = env[ins[0]]
+                    indices = env[ins[1]].long()
+                    updates = env[ins[2]]
+                    axis = int(attrs.get("axis", 0))
+                    if axis < 0:
+                        axis += data.ndim
+                    indices = torch.where(indices < 0, indices + int(data.shape[axis]), indices)
+                    env[outs[0]] = data.scatter(axis, indices, updates.to(data.dtype))
                 elif op == "Flatten":
                     env[outs[0]] = torch.flatten(env[ins[0]], start_dim=attrs.get("axis", 1))
                 elif op == "Gemm":
