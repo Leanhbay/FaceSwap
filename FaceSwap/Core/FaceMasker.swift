@@ -35,6 +35,8 @@ final class FaceFusionMasker {
     private let hairSegInName: String?
     private let hairSegOutName: String?
     private let hairSegNHWC: Bool
+    /// [v26.4] Cached 512x512 eyebrow + eye shield from BiSeNet (classes 2,3,4,5) at zero extra inference cost.
+    private(set) var lastBrowEyeMask512: [Float]? = nil
     private var hairSegInput: MLMultiArray?
 
     private func activeSelfieMulticlass() -> BackgroundSafeMLModel? { selfieModel }
@@ -298,6 +300,7 @@ final class FaceFusionMasker {
         // across all 6 CPU cores without allocating or converting a 20MB 5-million-float buffer!
         let allowedBits: UInt32 = 0x3C3E // bits {1,2,3,4,5,10,11,12,13}
         var rawMask = [Float](repeating: 0, count: outPlane)
+        var rawBrowEye = [Float](repeating: 0, count: outPlane)
         var rawMouth = preserveInnerMouth ? [Float](repeating: 0, count: outPlane) : []
         var rowMouthCounts = preserveInnerMouth ? [Int](repeating: 0, count: outH) : []
         let sC = strides[1], sY = strides[2], sX = strides[3]
@@ -305,9 +308,11 @@ final class FaceFusionMasker {
         if outArr.dataType == .float16 || outArr.dataType == .float32 {
             let isF16 = (outArr.dataType == .float16)
             rawMask.withUnsafeMutableBufferPointer { rmBuf in
+                rawBrowEye.withUnsafeMutableBufferPointer { beBuf in
                 rawMouth.withUnsafeMutableBufferPointer { mmBuf in
                     rowMouthCounts.withUnsafeMutableBufferPointer { rcBuf in
                         guard let rmp = rmBuf.baseAddress else { return }
+                        let bep = beBuf.baseAddress
                         let mmp = mmBuf.baseAddress
                         let rcp = rcBuf.baseAddress
                         if isF16 {
@@ -340,6 +345,7 @@ final class FaceFusionMasker {
                                     var faceProb = sumFace / sumAll
                                     if bestC == 17 { faceProb = min(faceProb, 0.08) }
                                     rmp[i] = faceProb
+                                    if bestC == 2 || bestC == 3 || bestC == 4 || bestC == 5 { bep?[i] = 1.0 }
                                 }
                                 if preserveInnerMouth { rcp?[y] = localMouth }
                             }
@@ -373,11 +379,13 @@ final class FaceFusionMasker {
                                     var faceProb = sumFace / sumAll
                                     if bestC == 17 { faceProb = min(faceProb, 0.08) }
                                     rmp[i] = faceProb
+                                    if bestC == 2 || bestC == 3 || bestC == 4 || bestC == 5 { bep?[i] = 1.0 }
                                 }
                                 if preserveInnerMouth { rcp?[y] = localMouth }
                             }
                         }
                     }
+                }
                 }
             }
         } else {
@@ -404,8 +412,12 @@ final class FaceFusionMasker {
                 var faceProb = sumFace / sumAll
                 if bestC == 17 { faceProb = min(faceProb, 0.08) }
                 rawMask[i] = faceProb
+                if bestC == 2 || bestC == 3 || bestC == 4 || bestC == 5 { rawBrowEye[i] = 1.0 }
             }
         }
+        // [v26.4] Store dilated 512x512 eyebrow+eye shield for Hair Segmenter & DifferencingMask
+        let be512 = (outW == 512 && outH == 512) ? rawBrowEye : Self.resizeMask(rawBrowEye, fromSize: outW, toSize: 512)
+        self.lastBrowEyeMask512 = Self.boxBlurMask(be512, size: 512, radius: 5)
         let mouthCount = rowMouthCounts.reduce(0, +)
 
         let resized = (outW == size && outH == size) ? rawMask : Self.resizeMask(rawMask, fromSize: outW, toSize: size)
@@ -936,7 +948,7 @@ final class FaceFusionMasker {
     /// [v26.1] Native 512x512 MediaPipe Hair Segmenter with Recurrent Temporal Prior Channel:
     /// Feeds RGB + previous frame's 512x512 hair probability directly into the 4th input channel so the neural
     /// network itself tracks thin hair strands across frames with ZERO flicker and ZERO 256px downscale blur.
-    func createTemporalHairMask512(origPlanarRGB: [Float], size: Int, prevHairProb: [Float]?) -> (keepMask: [Float], hairProb512: [Float])? {
+    func createTemporalHairMask512(origPlanarRGB: [Float], size: Int, prevHairProb: [Float]?, motionDecay: Float = 0.0) -> (keepMask: [Float], hairProb512: [Float])? {
         guard let hm = activeHairSegmenter(),
               let inName = hairSegInName,
               let outName = hairSegOutName,
@@ -950,7 +962,8 @@ final class FaceFusionMasker {
         }
         guard crop512.count >= plane * 3 else { return nil }
 
-        let hasPrior = (prevHairProb != nil && prevHairProb!.count == plane)
+        let priorWeight = max(0.0, min(1.0, 1.0 - motionDecay))
+        let hasPrior = (prevHairProb != nil && prevHairProb!.count == plane && priorWeight > 0.05)
         if hairSegNHWC {
             var nhwc = [Float](repeating: 0, count: plane * 4)
             if hasPrior, let prior = prevHairProb {
@@ -959,7 +972,7 @@ final class FaceFusionMasker {
                     nhwc[b + 0] = crop512[i]
                     nhwc[b + 1] = crop512[plane + i]
                     nhwc[b + 2] = crop512[plane * 2 + i]
-                    nhwc[b + 3] = min(max(prior[i], 0.0), 1.0)
+                    nhwc[b + 3] = min(max(prior[i] * priorWeight, 0.0), 1.0)
                 }
             } else {
                 for i in 0..<plane {
@@ -976,7 +989,7 @@ final class FaceFusionMasker {
             for i in 0..<(plane * 3) { nchw[i] = crop512[i] }
             if hasPrior, let prior = prevHairProb {
                 let off = plane * 3
-                for i in 0..<plane { nchw[off + i] = min(max(prior[i], 0.0), 1.0) }
+                for i in 0..<plane { nchw[off + i] = min(max(prior[i] * priorWeight, 0.0), 1.0) }
             }
             MLUtil.fill(inArr, with: nchw)
         }
@@ -1009,8 +1022,14 @@ final class FaceFusionMasker {
             let pHair = e1 / max(1e-6, e0 + e1)
             hairProb[i] = pHair
             hairSum += pHair
-            // [v26.3] Crisp thin-strand ramp 0.14..0.42: 1.0 on clean skin, 0.0 on wispy bangs strands -> zero pink cheek halo!
-            let t = min(max((pHair - 0.14) / 0.28, 0.0), 1.0)
+            // [v26.4] Eyebrow & Eye Black-Dot Shield:
+            // Inside BiSeNet brow/eye zone (classes 2,3,4,5), require high confidence (0.74..0.94) so dark eyebrows
+            // are NEVER mistaken for hair (eliminates broken/flickering brows & black dots!), while thick real bangs
+            // crossing the brow (pHair > 0.80) still occlude cleanly! Outside brow/eye, use crisp 0.22..0.52 strand ramp.
+            let browW: Float = (self.lastBrowEyeMask512 != nil && self.lastBrowEyeMask512!.count == plane) ? self.lastBrowEyeMask512![i] : 0.0
+            let loThresh: Float = 0.22 + browW * 0.52
+            let hiThresh: Float = 0.52 + browW * 0.42
+            let t = min(max((pHair - loThresh) / max(0.08, hiThresh - loThresh), 0.0), 1.0)
             let sT = t * t * (3.0 - 2.0 * t)
             keep512[i] = 1.0 - sT
         }

@@ -675,17 +675,25 @@ enum CinemaVFXEngine {
 
     /// Attenuates swap mask wherever `orig` and `gen` diverge sharply near outer contours/accessories
     /// (preserves thin hair strands, nose piercings, and fine shadows missed by XSeg).
-    static func applyDifferencingMask(orig: [Float], gen: [Float], mask: inout [Float], size: Int, threshold: Float = 0.42) {
+    static func applyDifferencingMask(orig: [Float], gen: [Float], mask: inout [Float], size: Int, threshold: Float = 0.42, shieldMask: [Float]? = nil) {
         let plane = size * size
         guard threshold > 0.05, orig.count == plane * 3, gen.count == plane * 3, mask.count == plane else { return }
+        let shield: [Float]? = {
+            guard let sm = shieldMask, !sm.isEmpty else { return nil }
+            if sm.count == plane { return sm }
+            let smSize = Int(sqrt(Double(sm.count)))
+            return smSize * smSize == sm.count ? FaceFusionMasker.resizeMask(sm, fromSize: smSize, toSize: size) : nil
+        }()
         var diffMap = [Float](repeating: 1.0, count: plane)
         let lo = threshold * 0.65
         let hi = min(0.95, threshold * 1.45)
         for i in 0..<plane {
+            let sh = shield != nil ? shield![i] : 0.0
+            if sh > 0.35 { continue }
             let d = (abs(orig[i] - gen[i]) + abs(orig[plane + i] - gen[plane + i]) + abs(orig[2 * plane + i] - gen[2 * plane + i])) / 3.0
             if d > lo {
                 let t = min(1.0, (d - lo) / max(0.05, hi - lo))
-                diffMap[i] = 1.0 - t * 0.65
+                diffMap[i] = 1.0 - t * 0.65 * (1.0 - sh)
             }
         }
         let smooth = FaceFusionMasker.boxBlurMask(diffMap, size: size, radius: max(2, size / 80))
@@ -1518,6 +1526,117 @@ extension CinemaVFXEngine {
     /// - Open eye: 0% touch -> 100% pure ReSwapper iris & gaze.
     /// - Closing/Closed eye (wink/blink): transfers horizontally-smoothed closed eyelid geometry
     ///   from `orig` with periorbital skin-tone adaptation -> 100% sealed, soft eyelid with zero peeking iris.
+    /// [v26.4] Open-Eye Eyelash Dark-Pass Preservation:
+    /// Preserves crisp curled upper eyelashes & eyeliner from `orig` strictly along the upper eyelid rim
+    /// (NEVER touching iris/pupil/sclera), so swapped faces keep natural/glamour eyelashes instead of losing them!
+    static func applyEyelashPreservation(orig: [Float],
+                                         gen: inout [Float],
+                                         mask: [Float],
+                                         size: Int,
+                                         meshLeftEye: [CGPoint] = [],
+                                         meshRightEye: [CGPoint] = [],
+                                         visionLeftEye: [CGPoint] = [],
+                                         visionRightEye: [CGPoint] = []) {
+        let plane = size * size
+        guard size >= 128, orig.count == plane * 3, gen.count == plane * 3, mask.count == plane else { return }
+        let invS = 1.0 / Float(size)
+
+        func processEye(meshPts: [CGPoint], visionPts: [CGPoint], fallbackCX: Float, fallbackCY: Float) {
+            var cx = fallbackCX, cy = fallbackCY
+            var rx: Float = 0.112, ry: Float = 0.052
+            var openRatio: Float = 0.28
+            if meshPts.count >= 16 {
+                let p0 = meshPts[0], p8 = meshPts[8]
+                let w = Float(hypot(p8.x - p0.x, p8.y - p0.y))
+                if w > Float(size) * 0.03 {
+                    let d1 = Float(hypot(meshPts[12].x - meshPts[4].x, meshPts[12].y - meshPts[4].y))
+                    let d2 = Float(hypot(meshPts[11].x - meshPts[5].x, meshPts[11].y - meshPts[5].y))
+                    let d3 = Float(hypot(meshPts[13].x - meshPts[3].x, meshPts[13].y - meshPts[3].y))
+                    openRatio = (d1 + d2 + d3) / (3.0 * w)
+                    cx = min(max(Float(p0.x + p8.x) * 0.5 * invS, 0.18), 0.82)
+                    cy = min(max(Float(p0.y + p8.y) * 0.5 * invS, 0.22), 0.62)
+                    rx = min(max(w * invS * 0.76, 0.085), 0.160)
+                    ry = min(max(w * invS * 0.42, 0.042), 0.075)
+                }
+            } else if visionPts.count >= 4 {
+                var minX = Float.greatestFiniteMagnitude, maxX = -Float.greatestFiniteMagnitude
+                var minY = Float.greatestFiniteMagnitude, maxY = -Float.greatestFiniteMagnitude
+                for p in visionPts {
+                    let x = Float(p.x), y = Float(p.y)
+                    if x < minX { minX = x }; if x > maxX { maxX = x }
+                    if y < minY { minY = y }; if y > maxY { maxY = y }
+                }
+                let w = maxX - minX, h = maxY - minY
+                if w > Float(size) * 0.03 {
+                    openRatio = h / w
+                    cx = min(max((minX + maxX) * 0.5 * invS, 0.18), 0.82)
+                    cy = min(max((minY + maxY) * 0.5 * invS, 0.22), 0.62)
+                    rx = min(max(w * invS * 0.74, 0.085), 0.155)
+                    ry = min(max(w * invS * 0.42, 0.042), 0.075)
+                }
+            }
+            let openW = min(1.0, max(0.0, (openRatio - 0.14) / 0.10))
+            if openW <= 0.05 { return }
+
+            let x0 = max(2, Int((cx - rx * 1.10) * Float(size)))
+            let x1 = min(size - 3, Int((cx + rx * 1.10) * Float(size)))
+            let y0 = max(2, Int((cy - ry * 1.25) * Float(size)))
+            let y1 = min(size - 3, Int((cy + ry * 0.18) * Float(size)))
+            var skinSum: Float = 0, skinCnt: Float = 0
+            let step = max(1, size / 256)
+            for y in stride(from: y0, to: max(y0 + 1, Int((cy - ry * 0.72) * Float(size))), by: step) {
+                let row = y * size
+                for x in stride(from: x0, to: x1, by: step) {
+                    let i = row + x
+                    skinSum += 0.299 * orig[i] + 0.587 * orig[plane + i] + 0.114 * orig[2 * plane + i]
+                    skinCnt += 1
+                }
+            }
+            guard skinCnt >= 4 else { return }
+            let skinL = max(0.18, skinSum / skinCnt)
+
+            for y in y0...y1 {
+                let yn = Float(y) * invS
+                let dy = (yn - cy) / ry
+                if dy < -1.15 || dy > 0.15 { continue }
+                let row = y * size
+                for x in x0...x1 {
+                    let xn = Float(x) * invS
+                    let dx = (xn - cx) / rx
+                    let dx2 = dx * dx
+                    if dx2 >= 1.0 { continue }
+                    let archY = -0.58 * (1.0 - dx2 * 0.85)
+                    let distFromArch = dy - archY
+                    if distFromArch > 0.14 || distFromArch < -0.62 { continue }
+                    let idx = row + x
+                    let m = mask[idx]
+                    if m < 0.20 { continue }
+
+                    let oL = 0.299 * orig[idx] + 0.587 * orig[plane + idx] + 0.114 * orig[2 * plane + idx]
+                    let gL = 0.299 * gen[idx]  + 0.587 * gen[plane + idx]  + 0.114 * gen[2 * plane + idx]
+                    let darkness = (skinL * 0.68 - oL) / max(skinL * 0.42, 0.08)
+                    let darkerThanGen = (gL - oL - 0.055) / 0.18
+                    let lashScore = min(1.0, max(0.0, darkness)) * min(1.0, max(0.0, darkerThanGen))
+                    if lashScore <= 0.02 { continue }
+
+                    let bandEnv: Float = distFromArch >= 0.0
+                        ? max(0.0, 1.0 - distFromArch / 0.14)
+                        : max(0.0, 1.0 - (-distFromArch) / 0.62)
+                    let cornerEnv = min(1.0, max(0.0, (1.0 - dx2) / 0.25))
+                    let w = min(0.74, lashScore * bandEnv * cornerEnv * openW * m * 0.74)
+                    let targetRatio = min(1.0, max(0.22, oL / max(gL, 0.06)))
+                    let scale = 1.0 - w * (1.0 - targetRatio)
+                    gen[idx]             *= scale
+                    gen[plane + idx]     *= scale
+                    gen[2 * plane + idx] *= scale
+                }
+            }
+        }
+
+        processEye(meshPts: meshLeftEye,  visionPts: visionLeftEye,  fallbackCX: 0.362, fallbackCY: 0.404)
+        processEye(meshPts: meshRightEye, visionPts: visionRightEye, fallbackCX: 0.637, fallbackCY: 0.402)
+    }
+
     static func applyEyelidClosureSync(orig: [Float],
                                        gen: inout [Float],
                                        mask: [Float],
@@ -1558,10 +1677,10 @@ extension CinemaVFXEngine {
                     let d2 = Float(hypot(meshPts[11].x - meshPts[5].x, meshPts[11].y - meshPts[5].y))
                     let d3 = Float(hypot(meshPts[13].x - meshPts[3].x, meshPts[13].y - meshPts[3].y))
                     let ear = (d1 + d2 + d3) / (3.0 * w)
-                    meshClosure = min(1.0, max(0.0, (0.155 - ear) / 0.085))
+                    meshClosure = min(1.0, max(0.0, (0.205 - ear) / 0.115))
                     cx = min(max(Float(p0.x + p8.x) * 0.5 * invS, 0.18), 0.82)
                     cy = min(max(Float(p0.y + p8.y) * 0.5 * invS, 0.22), 0.62)
-                    rx = min(max(w * invS * 0.70, 0.085), 0.145)
+                    rx = min(max(w * invS * 0.78, 0.090), 0.168)
                     ry = min(max(w * invS * 0.44, 0.048), 0.082)
                 }
             }
@@ -1579,7 +1698,7 @@ extension CinemaVFXEngine {
                 let h = maxY - minY
                 if w > Float(size) * 0.03 {
                     let earV = h / w
-                    visClosure = min(1.0, max(0.0, (0.185 - earV) / 0.095))
+                    visClosure = min(1.0, max(0.0, (0.235 - earV) / 0.125))
                     if meshClosure == nil {
                         cx = min(max((minX + maxX) * 0.5 * invS, 0.18), 0.82)
                         cy = min(max((minY + maxY) * 0.5 * invS, 0.22), 0.62)
@@ -1727,7 +1846,7 @@ extension CinemaVFXEngine {
                                 let env = min(1.0, max(0.0, (1.0 - r2) / 0.50))
                                 let smoothEnv = env * env * (3.0 - 2.0 * env) * lowerBagProtect
                                 // [v26.3] Cap eyelid blend at 0.76 so closed lashes stay soft & natural (no thick black mascara bar!)
-                                let alpha = min(0.76, closureW * smoothEnv * m * 0.76)
+                                let alpha = min(0.98, closureW * smoothEnv * m * 0.98)
                                 let invA = 1.0 - alpha
 
                                 gp[idx]             = gp[idx]             * invA + tr * alpha
