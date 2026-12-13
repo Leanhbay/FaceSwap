@@ -237,8 +237,12 @@ final class FaceFusionMasker {
             if (sum3 / Float(plane)) >= 0.08 {
                 sumM = 0
                 for i in 0..<plane {
-                    mask256[i] = min(mask256[i], tmp3[i])
-                    sumM += mask256[i]
+                    // [v26.7] Smooth Dual-XSeg consensus (0.55*x1 + 0.45*x3) eliminates single-model brow-hair breaks & flicker
+                    // while still cutting hard when BOTH models agree on real hair/hand occlusion (< 0.25).
+                    let a = mask256[i], b = tmp3[i]
+                    let fused = (a < 0.25 && b < 0.25) ? min(a, b) : (a * 0.55 + b * 0.45)
+                    mask256[i] = fused
+                    sumM += fused
                 }
             }
         }
@@ -247,12 +251,15 @@ final class FaceFusionMasker {
         // Erode occluded areas (hands/glasses/mic/hair) by 2px before feathering so swapped pixels
         // NEVER bleed noisy edges onto foreground accessories!
         // v10.8 Morphological Closing seals expression micro-holes inside XSeg before gentle boundary erosion
-        let closed256 = Self.closeMask(mask256, size: 256, radius: 2)
-        let eroded = Self.erodeMask(closed256, size: 256, radius: 2)
-        let blurred = Self.boxBlurMask(eroded, size: 256, radius: 4)
+        // [v26.8] Razor-Crisp XSeg Hair-Edge Morphology:
+        // radius=1 close/erode/AA eliminates the wide 14-18px blurry halo band around bangs/hair covering the face
+        // while still sealing 1px micro-holes and preventing swap bleed onto foreground hair/hands!
+        let closed256 = Self.closeMask(mask256, size: 256, radius: 1)
+        let eroded = Self.erodeMask(closed256, size: 256, radius: 1)
+        let blurred = Self.boxBlurMask(eroded, size: 256, radius: 1)
         var sharp = [Float](repeating: 0, count: plane)
         for i in 0..<plane {
-            let v = max(0.0, min(1.0, (min(max(blurred[i], 0.42), 1.0) - 0.42) / 0.58))
+            let v = max(0.0, min(1.0, (blurred[i] - 0.34) / 0.48))
             sharp[i] = v * v * (3.0 - 2.0 * v)
         }
         return size == 256 ? sharp : Self.resizeMask(sharp, fromSize: 256, toSize: size)
@@ -417,7 +424,7 @@ final class FaceFusionMasker {
         }
         // [v26.4] Store dilated 512x512 eyebrow+eye shield for Hair Segmenter & DifferencingMask
         let be512 = (outW == 512 && outH == 512) ? rawBrowEye : Self.resizeMask(rawBrowEye, fromSize: outW, toSize: 512)
-        self.lastBrowEyeMask512 = Self.boxBlurMask(be512, size: 512, radius: 5)
+        self.lastBrowEyeMask512 = Self.boxBlurMask(be512, size: 512, radius: 2)
         let mouthCount = rowMouthCounts.reduce(0, +)
 
         let resized = (outW == size && outH == size) ? rawMask : Self.resizeMask(rawMask, fromSize: outW, toSize: size)
@@ -434,7 +441,8 @@ final class FaceFusionMasker {
                 protected[i] = min(resized[i], eroded[i])
             }
         }
-        let blurred = Self.boxBlurMask(protected, size: size, radius: max(1, size / 128))
+        // [v26.8] 1px AA blur keeps BiSeNet forehead/bangs boundary razor-sharp (zero blurry halo band)
+        let blurred = Self.boxBlurMask(protected, size: size, radius: 1)
         var clean = [Float](repeating: 0, count: size * size)
         for i in 0..<(size * size) {
             let v = max(0.0, min(1.0, (blurred[i] - 0.22) / 0.62))
@@ -940,7 +948,8 @@ final class FaceFusionMasker {
             let m = mask[i]
             if m > 0.02 && m < 0.98 {
                 let q = min(max(meanA[i] * guide[i] + meanB[i], 0.0), 1.0)
-                mask[i] = m * 0.45 + q * 0.55
+                // [v26.8] Stronger snap (75%) onto real RGB hair/skin boundary eliminates soft hair-edge halo
+                mask[i] = m * 0.25 + q * 0.75
             }
         }
     }
@@ -1027,8 +1036,10 @@ final class FaceFusionMasker {
             // are NEVER mistaken for hair (eliminates broken/flickering brows & black dots!), while thick real bangs
             // crossing the brow (pHair > 0.80) still occlude cleanly! Outside brow/eye, use crisp 0.22..0.52 strand ramp.
             let browW: Float = (self.lastBrowEyeMask512 != nil && self.lastBrowEyeMask512!.count == plane) ? self.lastBrowEyeMask512![i] : 0.0
-            let loThresh: Float = 0.22 + browW * 0.52
-            let hiThresh: Float = 0.52 + browW * 0.42
+            // [v26.7] Balanced brow-hair ramp: 0.20..0.48 on skin, 0.46..0.72 inside core brow
+            // (stops brow black dots while letting real bangs cross eyebrows smoothly without breaking or flickering!)
+            let loThresh: Float = 0.20 + browW * 0.26
+            let hiThresh: Float = 0.48 + browW * 0.24
             let t = min(max((pHair - loThresh) / max(0.08, hiThresh - loThresh), 0.0), 1.0)
             let sT = t * t * (3.0 - 2.0 * t)
             keep512[i] = 1.0 - sT

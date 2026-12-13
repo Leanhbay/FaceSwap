@@ -1526,9 +1526,64 @@ extension CinemaVFXEngine {
     /// - Open eye: 0% touch -> 100% pure ReSwapper iris & gaze.
     /// - Closing/Closed eye (wink/blink): transfers horizontally-smoothed closed eyelid geometry
     ///   from `orig` with periorbital skin-tone adaptation -> 100% sealed, soft eyelid with zero peeking iris.
-    /// [v26.4] Open-Eye Eyelash Dark-Pass Preservation:
-    /// Preserves crisp curled upper eyelashes & eyeliner from `orig` strictly along the upper eyelid rim
-    /// (NEVER touching iris/pupil/sclera), so swapped faces keep natural/glamour eyelashes instead of losing them!
+    /// [v26.7] Zone-Aware Anti-Lag Restore after strong Optical-Flow skin lock (alpha=0.54):
+    /// Keeps cheeks, forehead, nose, and jaw rock-steady (zero skin twitching/jerking) while restoring
+    /// crisp current-frame responsiveness (effective alpha ~0.81) exclusively on eyes & mouth!
+    static func restoreEyesMouthSharpnessAfterFlow(raw: [Float],
+                                                   stabilized: inout [Float],
+                                                   size: Int,
+                                                   eyeBrowMask: [Float]? = nil) {
+        let plane = size * size
+        guard size >= 128, raw.count == plane * 3, stabilized.count == plane * 3 else { return }
+        let invS = 1.0 / Float(size)
+        let yEye0 = Int(Float(size) * 0.29), yEye1 = min(size - 1, Int(Float(size) * 0.49))
+        let xEye0 = Int(Float(size) * 0.20), xEye1 = min(size - 1, Int(Float(size) * 0.80))
+        // 1. Eyes + Curled Upper-Eyelash band (y: 0.29..0.49)
+        for y in yEye0...yEye1 {
+            let yn = Float(y) * invS
+            let wy = 1.0 - min(1.0, abs(yn - 0.39) / 0.10)
+            if wy <= 0.01 { continue }
+            let row = y * size
+            for x in xEye0...xEye1 {
+                let xn = Float(x) * invS
+                let dL = abs(xn - 0.36) / 0.14
+                let dR = abs(xn - 0.64) / 0.14
+                let wx = 1.0 - min(1.0, min(dL, dR))
+                let w = wx * wy * 0.58
+                if w <= 0.01 { continue }
+                let idx = row + x
+                let invW = 1.0 - w
+                stabilized[idx]             = stabilized[idx]             * invW + raw[idx]             * w
+                stabilized[plane + idx]     = stabilized[plane + idx]     * invW + raw[plane + idx]     * w
+                stabilized[2 * plane + idx] = stabilized[2 * plane + idx] * invW + raw[2 * plane + idx] * w
+            }
+        }
+        // 2. Mouth band (y: 0.62..0.82, x: 0.30..0.70)
+        let yM0 = Int(Float(size) * 0.62), yM1 = min(size - 1, Int(Float(size) * 0.82))
+        let xM0 = Int(Float(size) * 0.30), xM1 = min(size - 1, Int(Float(size) * 0.70))
+        for y in yM0...yM1 {
+            let dy = (Float(y) * invS - 0.72) / 0.10
+            let dy2 = dy * dy
+            let row = y * size
+            for x in xM0...xM1 {
+                let dx = (Float(x) * invS - 0.50) / 0.20
+                let r2 = dx * dx + dy2
+                if r2 >= 1.0 { continue }
+                let w = (1.0 - r2) * 0.60
+                let idx = row + x
+                let invW = 1.0 - w
+                stabilized[idx]             = stabilized[idx]             * invW + raw[idx]             * w
+                stabilized[plane + idx]     = stabilized[plane + idx]     * invW + raw[plane + idx]     * w
+                stabilized[2 * plane + idx] = stabilized[2 * plane + idx] * invW + raw[2 * plane + idx] * w
+            }
+        }
+        _ = eyeBrowMask
+    }
+
+    /// [v26.8] Post-Temporal Crisp Open-Eye Eyelash & Lashline Preservation:
+    /// Tracks the EXACT 16-point 3D upper eyelid contour from `face_mesh_478`, captures the full arc of
+    /// curled upper eyelashes + outer winged lashline (strictly ABOVE the iris/pupil so source eyes stay 100% pure),
+    /// and transfers crisp 1px dark lash detail from native 512px `orig` AFTER optical flow & defocus passes!
     static func applyEyelashPreservation(orig: [Float],
                                          gen: inout [Float],
                                          mask: [Float],
@@ -1539,24 +1594,37 @@ extension CinemaVFXEngine {
                                          visionRightEye: [CGPoint] = []) {
         let plane = size * size
         guard size >= 128, orig.count == plane * 3, gen.count == plane * 3, mask.count == plane else { return }
-        let invS = 1.0 / Float(size)
+        let fSize = Float(size)
+
+        func smoothstep(_ edge0: Float, _ edge1: Float, _ x: Float) -> Float {
+            let t = min(max((x - edge0) / max(1e-5, edge1 - edge0), 0.0), 1.0)
+            return t * t * (3.0 - 2.0 * t)
+        }
 
         func processEye(meshPts: [CGPoint], visionPts: [CGPoint], fallbackCX: Float, fallbackCY: Float) {
-            var cx = fallbackCX, cy = fallbackCY
-            var rx: Float = 0.112, ry: Float = 0.052
+            var cx = fallbackCX * fSize, cy = fallbackCY * fSize
+            var eyeW: Float = 0.165 * fSize
             var openRatio: Float = 0.28
+            // Upper eyelid polyline sorted left-to-right in pixel coordinates
+            var upperArc: [(x: Float, y: Float)] = []
+
             if meshPts.count >= 16 {
                 let p0 = meshPts[0], p8 = meshPts[8]
                 let w = Float(hypot(p8.x - p0.x, p8.y - p0.y))
-                if w > Float(size) * 0.03 {
+                if w > fSize * 0.03 {
                     let d1 = Float(hypot(meshPts[12].x - meshPts[4].x, meshPts[12].y - meshPts[4].y))
                     let d2 = Float(hypot(meshPts[11].x - meshPts[5].x, meshPts[11].y - meshPts[5].y))
                     let d3 = Float(hypot(meshPts[13].x - meshPts[3].x, meshPts[13].y - meshPts[3].y))
                     openRatio = (d1 + d2 + d3) / (3.0 * w)
-                    cx = min(max(Float(p0.x + p8.x) * 0.5 * invS, 0.18), 0.82)
-                    cy = min(max(Float(p0.y + p8.y) * 0.5 * invS, 0.22), 0.62)
-                    rx = min(max(w * invS * 0.76, 0.085), 0.160)
-                    ry = min(max(w * invS * 0.42, 0.042), 0.075)
+                    cx = Float(p0.x + p8.x) * 0.5
+                    cy = Float(p0.y + p8.y) * 0.5
+                    eyeW = w
+                    // Pick whichever of the two 7-point arcs (1...7 vs 9...15) sits higher (smaller Y) as the true upper lid
+                    var yA: Float = 0, yB: Float = 0
+                    for k in 1...7 { yA += Float(meshPts[k].y) }
+                    for k in 9...15 { yB += Float(meshPts[k].y) }
+                    let indices = (yA <= yB) ? [0, 1, 2, 3, 4, 5, 6, 7, 8] : [0, 9, 10, 11, 12, 13, 14, 15, 8]
+                    upperArc = indices.map { (Float(meshPts[$0].x), Float(meshPts[$0].y)) }.sorted { $0.x < $1.x }
                 }
             } else if visionPts.count >= 4 {
                 var minX = Float.greatestFiniteMagnitude, maxX = -Float.greatestFiniteMagnitude
@@ -1567,68 +1635,126 @@ extension CinemaVFXEngine {
                     if y < minY { minY = y }; if y > maxY { maxY = y }
                 }
                 let w = maxX - minX, h = maxY - minY
-                if w > Float(size) * 0.03 {
+                if w > fSize * 0.03 {
                     openRatio = h / w
-                    cx = min(max((minX + maxX) * 0.5 * invS, 0.18), 0.82)
-                    cy = min(max((minY + maxY) * 0.5 * invS, 0.22), 0.62)
-                    rx = min(max(w * invS * 0.74, 0.085), 0.155)
-                    ry = min(max(w * invS * 0.42, 0.042), 0.075)
+                    cx = (minX + maxX) * 0.5
+                    cy = (minY + maxY) * 0.5
+                    eyeW = w
+                    let midY = cy
+                    let topPts = visionPts.filter { Float($0.y) <= midY + h * 0.15 }
+                    if topPts.count >= 3 {
+                        upperArc = topPts.map { (Float($0.x), Float($0.y)) }.sorted { $0.x < $1.x }
+                    }
                 }
             }
-            let openW = min(1.0, max(0.0, (openRatio - 0.14) / 0.10))
-            if openW <= 0.05 { return }
 
-            let x0 = max(2, Int((cx - rx * 1.10) * Float(size)))
-            let x1 = min(size - 3, Int((cx + rx * 1.10) * Float(size)))
-            let y0 = max(2, Int((cy - ry * 1.25) * Float(size)))
-            let y1 = min(size - 3, Int((cy + ry * 0.18) * Float(size)))
+            // Engage whenever eye is opening or open (closed eyes are handled 100% by applyEyelidClosureSync)
+            let openW = smoothstep(0.11, 0.21, openRatio)
+            if openW <= 0.04 { return }
+
+            let halfW = eyeW * 0.64 // extends slightly past outer/inner corners to catch winged eyelashes!
+            let xLeft = cx - halfW
+            let xRight = cx + halfW
+            let x0 = max(2, Int(floor(xLeft)))
+            let x1 = min(size - 3, Int(ceil(xRight)))
+            guard x1 > x0 + 4 else { return }
+
+            // Interpolate exact upper eyelid Y for each column x
+            func upperLidY(at fx: Float) -> Float {
+                if upperArc.count >= 3 {
+                    if fx <= upperArc[0].x {
+                        let dx = (upperArc[0].x - fx) / max(eyeW, 4.0)
+                        return upperArc[0].y + dx * eyeW * 0.12
+                    }
+                    if fx >= upperArc[upperArc.count - 1].x {
+                        let dx = (fx - upperArc[upperArc.count - 1].x) / max(eyeW, 4.0)
+                        return upperArc[upperArc.count - 1].y + dx * eyeW * 0.12
+                    }
+                    for k in 0..<(upperArc.count - 1) {
+                        let a = upperArc[k], b = upperArc[k + 1]
+                        if fx >= a.x && fx <= b.x {
+                            let span = max(1e-4, b.x - a.x)
+                            let t = (fx - a.x) / span
+                            return a.y + (b.y - a.y) * t
+                        }
+                    }
+                }
+                let u = min(max((fx - cx) / max(halfW, 4.0), -1.0), 1.0)
+                return cy - eyeW * 0.22 * (1.0 - u * u * 0.85)
+            }
+
+            // Sample clean upper-eyelid skin reference right above curled lash tips (safe below eyebrow)
+            let lashReachUp = max(4.0, eyeW * 0.40)   // captures full curled upper eyelashes!
+            let lashRootDown = max(1.5, eyeW * 0.085) // hugs upper lash root strictly above iris/pupil!
             var skinSum: Float = 0, skinCnt: Float = 0
             let step = max(1, size / 256)
-            for y in stride(from: y0, to: max(y0 + 1, Int((cy - ry * 0.72) * Float(size))), by: step) {
-                let row = y * size
-                for x in stride(from: x0, to: x1, by: step) {
-                    let i = row + x
-                    skinSum += 0.299 * orig[i] + 0.587 * orig[plane + i] + 0.114 * orig[2 * plane + i]
+            for x in stride(from: x0, to: x1, by: step) {
+                let lidY = upperLidY(at: Float(x))
+                let refY0 = max(2, Int(lidY - lashReachUp * 1.18))
+                let refY1 = max(refY0 + 1, min(size - 3, Int(lidY - lashReachUp * 0.78)))
+                for y in refY0..<refY1 {
+                    let i = y * size + x
+                    let l = 0.299 * orig[i] + 0.587 * orig[plane + i] + 0.114 * orig[2 * plane + i]
+                    skinSum += l
                     skinCnt += 1
                 }
             }
             guard skinCnt >= 4 else { return }
             let skinL = max(0.18, skinSum / skinCnt)
 
-            for y in y0...y1 {
-                let yn = Float(y) * invS
-                let dy = (yn - cy) / ry
-                if dy < -1.15 || dy > 0.15 { continue }
-                let row = y * size
-                for x in x0...x1 {
-                    let xn = Float(x) * invS
-                    let dx = (xn - cx) / rx
-                    let dx2 = dx * dx
-                    if dx2 >= 1.0 { continue }
-                    let archY = -0.58 * (1.0 - dx2 * 0.85)
-                    let distFromArch = dy - archY
-                    if distFromArch > 0.14 || distFromArch < -0.62 { continue }
-                    let idx = row + x
+            for x in x0...x1 {
+                let fx = Float(x)
+                let ux = (fx - cx) / max(halfW, 4.0)
+                let ux2 = ux * ux
+                if ux2 >= 1.0 { continue }
+                let cornerEnv = smoothstep(0.0, 0.22, 1.0 - ux2)
+                let lidY = upperLidY(at: fx)
+                let yTop = max(2, Int(floor(lidY - lashReachUp)))
+                let yBot = min(size - 3, Int(ceil(lidY + lashRootDown)))
+                if yBot <= yTop { continue }
+
+                for y in yTop...yBot {
+                    let dy = Float(y) - lidY // negative = above lid (curled lash tips), positive = on lash root
+                    let bandEnv: Float = dy >= 0.0
+                        ? max(0.0, 1.0 - dy / lashRootDown)
+                        : max(0.0, 1.0 - (-dy) / lashReachUp)
+                    if bandEnv <= 0.02 { continue }
+
+                    let idx = y * size + x
                     let m = mask[idx]
                     if m < 0.20 { continue }
 
-                    let oL = 0.299 * orig[idx] + 0.587 * orig[plane + idx] + 0.114 * orig[2 * plane + idx]
-                    let gL = 0.299 * gen[idx]  + 0.587 * gen[plane + idx]  + 0.114 * gen[2 * plane + idx]
-                    let darkness = (skinL * 0.68 - oL) / max(skinL * 0.42, 0.08)
-                    let darkerThanGen = (gL - oL - 0.055) / 0.18
-                    let lashScore = min(1.0, max(0.0, darkness)) * min(1.0, max(0.0, darkerThanGen))
+                    let oR = orig[idx], oG = orig[plane + idx], oB = orig[2 * plane + idx]
+                    let gR = gen[idx],  gG = gen[plane + idx],  gB = gen[2 * plane + idx]
+                    let oL = 0.299 * oR + 0.587 * oG + 0.114 * oB
+                    let gL = 0.299 * gR + 0.587 * gG + 0.114 * gB
+
+                    // Local 3x3 high-frequency dark-strand cue (catches fine 1-2px curled eyelashes against bright lid skin!)
+                    let lUp = 0.299 * orig[(y - 1) * size + x] + 0.587 * orig[plane + (y - 1) * size + x] + 0.114 * orig[2 * plane + (y - 1) * size + x]
+                    let lDn = 0.299 * orig[(y + 1) * size + x] + 0.587 * orig[plane + (y + 1) * size + x] + 0.114 * orig[2 * plane + (y + 1) * size + x]
+                    let lLt = 0.299 * orig[idx - 1] + 0.587 * orig[plane + idx - 1] + 0.114 * orig[2 * plane + idx - 1]
+                    let lRt = 0.299 * orig[idx + 1] + 0.587 * orig[plane + idx + 1] + 0.114 * orig[2 * plane + idx + 1]
+                    let localMax = max(max(lUp, lDn), max(lLt, lRt))
+                    let fineStrandDip = max(0.0, localMax - oL)
+
+                    let relDark = (skinL * 0.90 - oL) / max(skinL, 0.16)
+                    let darkness = max(smoothstep(0.04, 0.34, relDark), smoothstep(0.035, 0.14, fineStrandDip) * 0.90)
+                    let darkerThanGen = smoothstep(0.015, 0.13, gL - oL)
+                    let lashScore = darkness * darkerThanGen
                     if lashScore <= 0.02 { continue }
 
-                    let bandEnv: Float = distFromArch >= 0.0
-                        ? max(0.0, 1.0 - distFromArch / 0.14)
-                        : max(0.0, 1.0 - (-distFromArch) / 0.62)
-                    let cornerEnv = min(1.0, max(0.0, (1.0 - dx2) / 0.25))
-                    let w = min(0.74, lashScore * bandEnv * cornerEnv * openW * m * 0.74)
-                    let targetRatio = min(1.0, max(0.22, oL / max(gL, 0.06)))
-                    let scale = 1.0 - w * (1.0 - targetRatio)
-                    gen[idx]             *= scale
-                    gen[plane + idx]     *= scale
-                    gen[2 * plane + idx] *= scale
+                    // Stronger envelope at lash root & mid-curl; smooth taper near upper eyebrow
+                    let envBoost = min(1.0, bandEnv * 1.35)
+                    let w = min(0.92, lashScore * envBoost * cornerEnv * openW * m * 0.94)
+                    // Preserve exact crisp dark lash luminance + subtle 1px crispness boost (never washed out or blurry!)
+                    let crispTargetL = max(0.02, oL - fineStrandDip * 0.22)
+                    let ratio = min(1.0, max(0.14, crispTargetL / max(gL, 0.05)))
+                    let scale = 1.0 - w * (1.0 - ratio)
+                    // Blend slightly toward neutral-dark orig lash chroma so colored skin undertone never tints black lashes brown/red
+                    let chromaW = w * 0.45
+                    gen[idx]             = min(max((gR * scale) * (1.0 - chromaW) + oR * chromaW, 0.0), 1.0)
+                    gen[plane + idx]     = min(max((gG * scale) * (1.0 - chromaW) + oG * chromaW, 0.0), 1.0)
+                    gen[2 * plane + idx] = min(max((gB * scale) * (1.0 - chromaW) + oB * chromaW, 0.0), 1.0)
                 }
             }
         }
