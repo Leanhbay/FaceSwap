@@ -1036,10 +1036,12 @@ final class FaceFusionMasker {
             // are NEVER mistaken for hair (eliminates broken/flickering brows & black dots!), while thick real bangs
             // crossing the brow (pHair > 0.80) still occlude cleanly! Outside brow/eye, use crisp 0.22..0.52 strand ramp.
             let browW: Float = (self.lastBrowEyeMask512 != nil && self.lastBrowEyeMask512!.count == plane) ? self.lastBrowEyeMask512![i] : 0.0
-            // [v26.7] Balanced brow-hair ramp: 0.20..0.48 on skin, 0.46..0.72 inside core brow
-            // (stops brow black dots while letting real bangs cross eyebrows smoothly without breaking or flickering!)
-            let loThresh: Float = 0.20 + browW * 0.26
-            let hiThresh: Float = 0.48 + browW * 0.24
+            // [v26.9] Razor-Crisp Brow/Hair Separation Ramp:
+            // Skin: 0.20..0.46; Core brow: 0.50..0.64 (tight 0.14 transition!) so:
+            // - Unoccluded dark eyebrows (pHair < 0.50) stay 100% solid swapped brow (zero brow break/kink!)
+            // - Real bangs crossing the eyebrow (pHair > 0.64) cut cleanly to 0.0 (zero blurry hair over eyebrow!)
+            let loThresh: Float = 0.20 + browW * 0.30
+            let hiThresh: Float = 0.46 + browW * 0.18
             let t = min(max((pHair - loThresh) / max(0.08, hiThresh - loThresh), 0.0), 1.0)
             let sT = t * t * (3.0 - 2.0 * t)
             keep512[i] = 1.0 - sT

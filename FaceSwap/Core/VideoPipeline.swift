@@ -814,6 +814,7 @@ final class VideoPipeline {
         var prevMaskCache: [Int: [Float]] = [:]
         var prevOccMaskCache: [Int: [Float]] = [:]
         var prevMouthOpenCache: [Int: Float] = [:]
+        var prevEyeNoseRatioCache: [Int: CGFloat] = [:]
         var prevHairPriorCache: [Int: [Float]] = [:]
         var cleanOrigCache: [Int: [Float]] = [:]
         var use512State: [Int: Bool] = [:]
@@ -897,6 +898,7 @@ final class VideoPipeline {
                                 prevOccMaskCache.removeAll()
                                 prevMouthOpenCache.removeAll()
                                 prevHairPriorCache.removeAll()
+                                prevEyeNoseRatioCache.removeAll()
                                 cleanOrigCache.removeAll()
                                 use512State.removeAll()
                                 metalProcessor.resetColorTemporalState()
@@ -954,10 +956,11 @@ final class VideoPipeline {
                                 let mouthMidY5 = m.smoothPoints.count >= 5 ? (m.smoothPoints[3].y + m.smoothPoints[4].y) * 0.5 : 0.0
                                 let noseToMouth5 = m.smoothPoints.count >= 5 ? max(0.0, mouthMidY5 - m.smoothPoints[2].y) : 0.0
                                 let mouthOpenRatio5: Float = Self.smoothedMouthOpen(exprRatio: m.face.expression.mouthOpenRatio, noseToMouth: noseToMouth5, eyeDist: eyeDist5, targetIndex: m.targetIndex, cache: &prevMouthOpenCache)
+                                let alignedPts5 = Self.stabilizeBlinkEyeAnchor(points: m.smoothPoints, eyeOpenRatio: m.face.expression.eyeOpenRatio, targetIndex: m.targetIndex, cache: &prevEyeNoseRatioCache)
 
                                 if options.detailBoost2x {
                                     // Exact LiveFaceCam 2x Pixel Boost (512x512 interleaved 4-tile weave!)
-                                    guard let to512 = FaceAlign.weightedSimilarity(from: m.smoothPoints, to: FaceAlign.template(size: 512), mouthOpenRatio: mouthOpenRatio5) else { continue }
+                                    guard let to512 = FaceAlign.weightedSimilarity(from: alignedPts5, to: FaceAlign.template(size: 512), mouthOpenRatio: mouthOpenRatio5) else { continue }
                                     ImageOps.warpToFace(base: UnsafePointer(ptr), srcWidth: outW, srcHeight: outH, srcBPR: bpr,
                                                         dstToSrc: to512.inverse(), size: 512, out: &orig512)
                                     var swapInput512 = orig512
@@ -1199,7 +1202,7 @@ final class VideoPipeline {
                                     }
                                 } else {
                                     // Native LiveFaceCam HyperSwap 1B 256x256 + AI Occlusion Mask + Optional GPEN-BFR-256
-                                    guard let to256 = FaceAlign.weightedSimilarity(from: m.smoothPoints, to: FaceAlign.template(size: 256), mouthOpenRatio: mouthOpenRatio5) else { continue }
+                                    guard let to256 = FaceAlign.weightedSimilarity(from: alignedPts5, to: FaceAlign.template(size: 256), mouthOpenRatio: mouthOpenRatio5) else { continue }
                                     ImageOps.warpToFace(base: UnsafePointer(ptr), srcWidth: outW, srcHeight: outH, srcBPR: bpr,
                                                         dstToSrc: to256.inverse(), size: 256, out: &orig256)
                                     // v15.0 Anti-Ghost Alignment Guard: if this frame is coasted/bridged (not a real detection)
@@ -1385,7 +1388,7 @@ final class VideoPipeline {
                                             outSize = res.size
                                             if outSize == 512 {
                                                 // [v24.10] Native 512x512 HD warp directly from full-res frame `ptr` (2x sharper teeth, lips, hair & skin!)
-                                                activeToFace = FaceAlign.weightedSimilarity(from: m.smoothPoints, to: FaceAlign.template(size: 512), mouthOpenRatio: mouthOpenRatio5) ?? to256
+                                                activeToFace = FaceAlign.weightedSimilarity(from: alignedPts5, to: FaceAlign.template(size: 512), mouthOpenRatio: mouthOpenRatio5) ?? to256
                                                 activeOrig = [Float](repeating: 0, count: 512 * 512 * 3)
                                                 ImageOps.warpToFace(base: UnsafePointer(ptr), srcWidth: outW, srcHeight: outH, srcBPR: bpr,
                                                                     dstToSrc: activeToFace.inverse(), size: 512, out: &activeOrig)
@@ -1400,7 +1403,7 @@ final class VideoPipeline {
                                             outSize = res.size
                                             if outSize == 512 {
                                                 // [v24.10] Native 512x512 HD warp directly from full-res frame `ptr` (2x sharper teeth, lips, hair & skin!)
-                                                activeToFace = FaceAlign.weightedSimilarity(from: m.smoothPoints, to: FaceAlign.template(size: 512), mouthOpenRatio: mouthOpenRatio5) ?? to256
+                                                activeToFace = FaceAlign.weightedSimilarity(from: alignedPts5, to: FaceAlign.template(size: 512), mouthOpenRatio: mouthOpenRatio5) ?? to256
                                                 activeOrig = [Float](repeating: 0, count: 512 * 512 * 3)
                                                 ImageOps.warpToFace(base: UnsafePointer(ptr), srcWidth: outW, srcHeight: outH, srcBPR: bpr,
                                                                     dstToSrc: activeToFace.inverse(), size: 512, out: &activeOrig)
@@ -1409,7 +1412,7 @@ final class VideoPipeline {
                                                 activeOccMask = FaceFusionMasker.resizeMask(occMask256, fromSize: 256, toSize: 512)
                                             }
                                         }
-                                        Self.promoteToNative512IfNeeded(next512: next512, outSize: &outSize, face: &face, activeOrig: &activeOrig, activeMask: &activeMask, activeOuterMask: &activeOuterMask, activeOccMask: &activeOccMask, activeToFace: &activeToFace, smoothPoints: m.smoothPoints, mouthOpenRatio: mouthOpenRatio5, ptr: UnsafePointer(ptr), outW: outW, outH: outH, bpr: bpr)
+                                        Self.promoteToNative512IfNeeded(next512: next512, outSize: &outSize, face: &face, activeOrig: &activeOrig, activeMask: &activeMask, activeOuterMask: &activeOuterMask, activeOccMask: &activeOccMask, activeToFace: &activeToFace, smoothPoints: alignedPts5, mouthOpenRatio: mouthOpenRatio5, ptr: UnsafePointer(ptr), outW: outW, outH: outH, bpr: bpr)
                                         let hairDecayH = Self.hairMotionDecay(yaw: m.face.yawDeg, pitch: m.face.pitchDeg, prev: prev3DPoseCache[m.targetIndex])
                                         Self.applyTemporalHair512Dual(enabled: options.xsegOcclusion, masker: masker, orig: activeOrig, size: outSize, targetIndex: m.targetIndex, cache: &prevHairPriorCache, occCache: &prevOccMaskCache, occMask: &activeOccMask, activeMask: &activeMask, motionDecay: hairDecayH)
                                         // [18] Resolve active SceneMarker overrides for current timestamp (if any)
@@ -1470,9 +1473,7 @@ final class VideoPipeline {
                                                                                meshLeftEye: mEyeL, meshRightEye: mEyeR,
                                                                                visionLeftEye: vEyeL, visionRightEye: vEyeR)
                                         }
-                                        CinemaVFXEngine.applyEyelidClosureSync(orig: activeOrig, gen: &face, mask: activeMask, size: outSize,
-                                                                               meshLeftEye: mEyeL, meshRightEye: mEyeR,
-                                                                               visionLeftEye: vEyeL, visionRightEye: vEyeR, targetIndex: m.targetIndex)
+
                                         // [v21.0] 3D Hybrid Mesh Normal + Spherical Harmonics Relighting & Volume Sculpting
                                         let srcGeo256 = srcInfo.fusedGeo3D
                                         var effYaw256 = m.face.yawDeg
@@ -1554,7 +1555,8 @@ final class VideoPipeline {
                                             let spT = min(max((headSpeed - 0.004) / 0.010, 0.0), 1.0)
                                             let ywT = min(max((yawDelta - 0.6) / 1.4, 0.0), 1.0)
                                             let turnW = max(spT * spT * (3.0 - 2.0 * spT), ywT * ywT * (3.0 - 2.0 * ywT))
-                                            let minOccAlpha: Float = 0.34 + 0.56 * turnW
+                                            // [v26.9] Calmer head-turn mask tracking (0.30..0.72) stops forehead/brow flicker during turns
+                                            let minOccAlpha: Float = 0.30 + 0.42 * turnW
                                             for y in 0..<outSize {
                                                 let row = y * outSize
                                                 let ym = max(0, y - 1) * outSize
@@ -1815,7 +1817,7 @@ final class VideoPipeline {
                                                 // [v26.7] Dual-zone Optical-Flow: rock-steady alpha=0.54 on skin (zero face jitter!)
                                                 // + fast eye/mouth sharpness restore so blinks & talking never ghost!
                                                 let rawBeforeFlow = face
-                                                metalProcessor.opticalFlowStabilize(current: &face, previous: prev, currOrig: activeOrig, prevOrig: prevO, size: outSize, alpha: 0.54)
+                                                metalProcessor.opticalFlowStabilize(current: &face, previous: prev, currOrig: activeOrig, prevOrig: prevO, size: outSize, alpha: 0.50)
                                                 CinemaVFXEngine.restoreEyesMouthSharpnessAfterFlow(raw: rawBeforeFlow, stabilized: &face, size: outSize, eyeBrowMask: masker.lastBrowEyeMask512)
                                             } else {
                                                 ImageOps.perPartTemporalStabilize(current: &face, previous: prev, size: outSize)
@@ -1831,8 +1833,12 @@ final class VideoPipeline {
                                             gen: &face, mask: activeMask, size: outSize,
                                             strength: speedMode == .ultraQuality ? 0.34 : 0.28
                                         )
-                                        // [v26.8] Post-Temporal Crisp Open-Eye Eyelash Preservation (runs AFTER optical flow,
-                                        // defocusMatch & motionBlur so curled upper eyelashes stay 100% razor-sharp like orig!)
+                                        // [v26.9] Post-Temporal Crisp Eyelid Closure + Full Curled Eyelash Preservation:
+                                        // Runs AFTER opticalFlowStabilize, prevFaceCache save & microDetail so blinking eyelids never ghost
+                                        // onto open-eye frames and open/blinking eyelashes stay 100% dense & razor-sharp!
+                                        CinemaVFXEngine.applyEyelidClosureSync(orig: activeOrig, gen: &face, mask: activeMask, size: outSize,
+                                                                               meshLeftEye: mEyeL, meshRightEye: mEyeR,
+                                                                               visionLeftEye: vEyeL, visionRightEye: vEyeR, targetIndex: m.targetIndex)
                                         CinemaVFXEngine.applyEyelashPreservation(orig: activeOrig, gen: &face, mask: activeMask, size: outSize,
                                                                                  meshLeftEye: mEyeL, meshRightEye: mEyeR,
                                                                                  visionLeftEye: vEyeL, visionRightEye: vEyeR)
@@ -1955,16 +1961,20 @@ final class VideoPipeline {
                                                 // Anchored 1:1 to live MediaPipe eyebrow centers (lBrowCX/Y, rBrowCX/Y) with sweet-spot occFree > 0.50:
                                                 // - Unoccluded eyebrows (occFree >= 0.52) lock solidly to 1.0 -> ZERO 50/50 original-eyebrow bleed / broken brow!
                                                 // - Real hair strands crossing the brow (occFree <= 0.35) stay 100% crisp hair!
-                                                if yn >= 0.20 && yn <= 0.38 && occFree > 0.50 && cur < 0.99 {
-                                                    let blx = (xn - lBrowCX) / 0.150
-                                                    let bly = (yn - lBrowCY) / 0.056
-                                                    let brx = (xn - rBrowCX) / 0.150
-                                                    let bry = (yn - rBrowCY) / 0.056
+                                                // [v26.9] Full-Tail Eyebrow Continuity Lock (eliminates broken/stepped outer eyebrow tails!):
+                                                // Covers full brow arch + tail (rx=0.168, ry=0.062) and locks unoccluded brow (occFree > 0.42)
+                                                // cleanly to 1.0 so original higher/darker brow tails never poke out beside swapped brows,
+                                                // while real hair strands (occFree <= 0.36) stay 100% opaque hair!
+                                                if yn >= 0.19 && yn <= 0.38 && occFree > 0.42 && cur < 0.995 {
+                                                    let blx = (xn - lBrowCX) / 0.168
+                                                    let bly = (yn - lBrowCY) / 0.062
+                                                    let brx = (xn - rBrowCX) / 0.168
+                                                    let bry = (yn - rBrowCY) / 0.062
                                                     let br2 = min(blx * blx + bly * bly, brx * brx + bry * bry)
                                                     if br2 < 1.0 {
-                                                        let bt = min(max((occFree - 0.50) / 0.28, 0.0), 1.0)
+                                                        let bt = min(max((occFree - 0.42) / 0.20, 0.0), 1.0)
                                                         let bGate = bt * bt * (3.0 - 2.0 * bt)
-                                                        let bBoost = (1.0 - br2 * 0.75) * 0.88 * bGate
+                                                        let bBoost = (1.0 - br2 * 0.45) * 0.96 * bGate
                                                         cur = min(1.0, cur + (1.0 - cur) * bBoost)
                                                         activeMask[idx] = cur
                                                     }
@@ -2388,6 +2398,42 @@ final class VideoPipeline {
         let smoothed: Float = cache[targetIndex].map { $0 * 0.78 + raw * 0.22 } ?? raw
         cache[targetIndex] = smoothed
         return smoothed
+    }
+
+    /// [v26.9] Blink-Immune Eye-Landmark Vertical Anchor:
+    /// When blinking, SCRFD's 2 eye landmarks drop 2-4px downward toward the nose, shifting the aligned crop
+    /// and causing the forehead & eyebrows to twitch/flicker on every blink! Learns the rigid skull eye-to-nose
+    /// height ratio when eyes are open (>0.30) and counter-lifts sudden downward blink drops cleanly.
+    private static func stabilizeBlinkEyeAnchor(points: [CGPoint], eyeOpenRatio: Float, targetIndex: Int, cache: inout [Int: CGFloat]) -> [CGPoint] {
+        guard points.count == 5 else { return points }
+        let dx = points[1].x - points[0].x
+        let dy = points[1].y - points[0].y
+        let eyeDist = hypot(dx, dy)
+        guard eyeDist > 12.0 else { return points }
+        // Unit vector pointing from nose UP toward eye midpoint (perpendicular to inter-ocular axis)
+        let upX = dy / eyeDist
+        let upY = -dx / eyeDist
+        let eyeMidX = (points[0].x + points[1].x) * 0.5
+        let eyeMidY = (points[0].y + points[1].y) * 0.5
+        let curHeight = (eyeMidX - points[2].x) * upX + (eyeMidY - points[2].y) * upY
+        let curRatio = curHeight / eyeDist
+        guard curRatio > 0.20 && curRatio < 1.25 else { return points }
+
+        if eyeOpenRatio >= 0.30 {
+            let ema = cache[targetIndex].map { $0 * 0.85 + curRatio * 0.15 } ?? curRatio
+            cache[targetIndex] = ema
+            return points
+        }
+        guard let refRatio = cache[targetIndex] else { return points }
+        // Only counter-lift downward drops (curRatio < refRatio) during blinking/squinting
+        let dropRatio = refRatio - curRatio
+        if dropRatio <= 0.006 || dropRatio > 0.22 { return points }
+        let blinkW = CGFloat(min(1.0, max(0.0, (0.30 - eyeOpenRatio) / 0.16)))
+        let liftPx = min(eyeDist * 0.10, dropRatio * eyeDist * 0.85 * blinkW)
+        var out = points
+        out[0] = CGPoint(x: points[0].x + upX * liftPx, y: points[0].y + upY * liftPx)
+        out[1] = CGPoint(x: points[1].x + upX * liftPx, y: points[1].y + upY * liftPx)
+        return out
     }
 
     /// [v26.1/v26.2] Native 512x512 Temporal Hair Segmenter helper (single-mask variant for detailBoost2x)
