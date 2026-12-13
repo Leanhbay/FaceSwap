@@ -1962,14 +1962,17 @@ final class VideoPipeline {
                                                 // Covers full brow arch + tail (rx=0.168, ry=0.062) and locks unoccluded brow (occFree > 0.42)
                                                 // cleanly to 1.0 so original higher/darker brow tails never poke out beside swapped brows,
                                                 // while real hair strands (occFree <= 0.36) stay 100% opaque hair!
-                                                if yn >= 0.19 && yn <= 0.38 && occFree > 0.42 && cur < 0.995 {
+                                                // [v26.11] Hair-Vetoed Eyebrow Solidity Lock:
+                                                // Requires strong occlusion-free consensus (occFree > 0.50) so thin hair strands crossing
+                                                // the eyebrow (occFree 0.42..0.50) are NEVER boosted back to swapped eyebrow!
+                                                if yn >= 0.19 && yn <= 0.38 && occFree > 0.50 && cur < 0.995 {
                                                     let blx = (xn - lBrowCX) / 0.168
                                                     let bly = (yn - lBrowCY) / 0.062
                                                     let brx = (xn - rBrowCX) / 0.168
                                                     let bry = (yn - rBrowCY) / 0.062
                                                     let br2 = min(blx * blx + bly * bly, brx * brx + bry * bry)
                                                     if br2 < 1.0 {
-                                                        let bt = min(max((occFree - 0.42) / 0.20, 0.0), 1.0)
+                                                        let bt = min(max((occFree - 0.50) / 0.22, 0.0), 1.0)
                                                         let bGate = bt * bt * (3.0 - 2.0 * bt)
                                                         let bBoost = (1.0 - br2 * 0.45) * 0.96 * bGate
                                                         cur = min(1.0, cur + (1.0 - cur) * bBoost)
@@ -2007,15 +2010,20 @@ final class VideoPipeline {
                                                 }
                                             }
                                         }
-                                        // [v26.10] BiSeNet Original-Eyebrow Tail Seal (eliminates broken/cut eyebrow tail at hair edge!):
-                                        // Any pixel classified by BiSeNet as ORIGINAL eyebrow (classes 2,3) that is NOT covered by a real
-                                        // 512px hair strand (`hairKeep > 0.32`) is sealed cleanly to 1.0, bypassing outer ellipse/contour fade
-                                        // and XSeg edge erosion so the original eyebrow tail NEVER pokes out beside the swapped eyebrow!
+                                        // [v26.11] Consensus-Gated BiSeNet Original-Eyebrow Tail Seal:
+                                        // Seals unoccluded original eyebrow tails cleanly to 1.0 ONLY when ALL THREE hair/occlusion cues agree
+                                        // the pixel is NOT hair: (1) un-dilated BiSeNet brow core (`bw > 0.24`), (2) low BiSeNet hair prob
+                                        // (`biHair < 0.22`), (3) multi-cue 512px hair keep (`hk > 0.50`) AND XSeg/occlusion (`occSharp > 0.36`).
+                                        // Prevents swapped eyebrows from EVER cutting or erasing real hair strands crossing the brow!
                                         if let browOnly512 = masker.lastBrowOnlyMask512, browOnly512.count == 512 * 512 {
                                             let browM = (outSize == 512) ? browOnly512 : FaceFusionMasker.resizeMask(browOnly512, fromSize: 512, toSize: outSize)
                                             let hairK: [Float]? = masker.lastHairKeep512.flatMap { hk in
                                                 guard hk.count == 512 * 512 else { return nil }
                                                 return (outSize == 512) ? hk : FaceFusionMasker.resizeMask(hk, fromSize: 512, toSize: outSize)
+                                            }
+                                            let biHairM: [Float]? = masker.lastBiSeNetHairProb512.flatMap { bh in
+                                                guard bh.count == 512 * 512 else { return nil }
+                                                return (outSize == 512) ? bh : FaceFusionMasker.resizeMask(bh, fromSize: 512, toSize: outSize)
                                             }
                                             let by0 = Int(Float(outSize) * 0.16), by1 = min(outSize, Int(Float(outSize) * 0.40))
                                             let bx0 = Int(Float(outSize) * 0.10), bx1 = min(outSize, Int(Float(outSize) * 0.90))
@@ -2024,12 +2032,18 @@ final class VideoPipeline {
                                                 for x in bx0..<bx1 {
                                                     let idx = row + x
                                                     let bw = browM[idx]
-                                                    if bw <= 0.14 { continue }
+                                                    if bw <= 0.24 { continue }
+                                                    let biH = biHairM?[idx] ?? 0.0
+                                                    if biH >= 0.22 { continue }
                                                     let hk = hairK?[idx] ?? occSharp[idx]
-                                                    if hk <= 0.30 { continue }
-                                                    let bt = min(max((bw - 0.14) / 0.36, 0.0), 1.0)
-                                                    let ht = min(max((hk - 0.30) / 0.28, 0.0), 1.0)
-                                                    let seal = (bt * bt * (3.0 - 2.0 * bt)) * (ht * ht * (3.0 - 2.0 * ht))
+                                                    if hk <= 0.50 { continue }
+                                                    let occV = occSharp[idx]
+                                                    if occV <= 0.36 { continue }
+                                                    let bt = min(max((bw - 0.24) / 0.32, 0.0), 1.0)
+                                                    let ht = min(max((hk - 0.50) / 0.28, 0.0), 1.0)
+                                                    let ot = min(max((occV - 0.36) / 0.26, 0.0), 1.0)
+                                                    let bhGate = 1.0 - min(1.0, biH / 0.22)
+                                                    let seal = (bt * bt * (3.0 - 2.0 * bt)) * (ht * ht * (3.0 - 2.0 * ht)) * (ot * ot * (3.0 - 2.0 * ot)) * bhGate
                                                     if seal > activeMask[idx] {
                                                         activeMask[idx] = seal
                                                     }

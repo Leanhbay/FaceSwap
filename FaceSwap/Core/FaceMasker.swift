@@ -37,8 +37,10 @@ final class FaceFusionMasker {
     private let hairSegNHWC: Bool
     /// [v26.4] Cached 512x512 eyebrow + eye shield from BiSeNet (classes 2,3,4,5) at zero extra inference cost.
     private(set) var lastBrowEyeMask512: [Float]? = nil
-    /// [v26.10] Cached 512x512 ORIGINAL eyebrow-only mask (BiSeNet classes 2,3) so protruding orig brow tails are 100% sealed!
+    /// [v26.11] Cached 512x512 ORIGINAL eyebrow-only mask (un-dilated BiSeNet classes 2,3 minus hair) so protruding orig brow tails are sealed without spilling into hair!
     private(set) var lastBrowOnlyMask512: [Float]? = nil
+    /// [v26.11] Cached 512x512 BiSeNet continuous class-17 hair probability (0..1) for multi-cue hair-vs-brow disambiguation.
+    private(set) var lastBiSeNetHairProb512: [Float]? = nil
     /// [v26.10] Cached 512x512 crisp hair keepMask (1=not hair, 0=real hair) for 1px hair-vs-eyebrow boundary lock!
     private(set) var lastHairKeep512: [Float]? = nil
     private var hairSegInput: MLMultiArray?
@@ -313,6 +315,7 @@ final class FaceFusionMasker {
         var rawMask = [Float](repeating: 0, count: outPlane)
         var rawBrowEye = [Float](repeating: 0, count: outPlane)
         var rawBrowOnly = [Float](repeating: 0, count: outPlane)
+        var rawBiHair = [Float](repeating: 0, count: outPlane)
         var rawMouth = preserveInnerMouth ? [Float](repeating: 0, count: outPlane) : []
         var rowMouthCounts = preserveInnerMouth ? [Int](repeating: 0, count: outH) : []
         let sC = strides[1], sY = strides[2], sX = strides[3]
@@ -322,11 +325,13 @@ final class FaceFusionMasker {
             rawMask.withUnsafeMutableBufferPointer { rmBuf in
                 rawBrowEye.withUnsafeMutableBufferPointer { beBuf in
                 rawBrowOnly.withUnsafeMutableBufferPointer { boBuf in
+                rawBiHair.withUnsafeMutableBufferPointer { bhBuf in
                 rawMouth.withUnsafeMutableBufferPointer { mmBuf in
                     rowMouthCounts.withUnsafeMutableBufferPointer { rcBuf in
                         guard let rmp = rmBuf.baseAddress else { return }
                         let bep = beBuf.baseAddress
                         let bop = boBuf.baseAddress
+                        let bhp = bhBuf.baseAddress
                         let mmp = mmBuf.baseAddress
                         let rcp = rcBuf.baseAddress
                         if isF16 {
@@ -349,18 +354,29 @@ final class FaceFusionMasker {
                                         localMouth += 1
                                     }
                                     var sumFace: Float = 0
+                                    var sumHair: Float = 0
+                                    var sumBrow: Float = 0
                                     var sumAll: Float = 1e-6
                                     for c in 0..<classes {
                                         let v = Float(p16[c * sC + xyOff])
                                         let e = exp(max(-16.0, (v - maxL) * 2.2))
                                         sumAll += e
                                         if c < 32 && (allowedBits & (1 << UInt32(c))) != 0 { sumFace += e }
+                                        if c == 17 { sumHair = e }
+                                        else if c == 2 || c == 3 { sumBrow += e }
                                     }
                                     var faceProb = sumFace / sumAll
+                                    let hairProb = sumHair / sumAll
+                                    let browProb = sumBrow / sumAll
                                     if bestC == 17 { faceProb = min(faceProb, 0.08) }
                                     rmp[i] = faceProb
-                                    if bestC == 2 || bestC == 3 { bep?[i] = 1.0; bop?[i] = 1.0 }
-                                    else if bestC == 4 || bestC == 5 { bep?[i] = 1.0 }
+                                    bhp?[i] = hairProb
+                                    if bestC == 2 || bestC == 3 {
+                                        bep?[i] = 1.0
+                                        bop?[i] = (hairProb < 0.25) ? browProb : 0.0
+                                    } else if bestC == 4 || bestC == 5 {
+                                        bep?[i] = 1.0
+                                    }
                                 }
                                 if preserveInnerMouth { rcp?[y] = localMouth }
                             }
@@ -384,23 +400,35 @@ final class FaceFusionMasker {
                                         localMouth += 1
                                     }
                                     var sumFace: Float = 0
+                                    var sumHair: Float = 0
+                                    var sumBrow: Float = 0
                                     var sumAll: Float = 1e-6
                                     for c in 0..<classes {
                                         let v = p32[c * sC + xyOff]
                                         let e = exp(max(-16.0, (v - maxL) * 2.2))
                                         sumAll += e
                                         if c < 32 && (allowedBits & (1 << UInt32(c))) != 0 { sumFace += e }
+                                        if c == 17 { sumHair = e }
+                                        else if c == 2 || c == 3 { sumBrow += e }
                                     }
                                     var faceProb = sumFace / sumAll
+                                    let hairProb = sumHair / sumAll
+                                    let browProb = sumBrow / sumAll
                                     if bestC == 17 { faceProb = min(faceProb, 0.08) }
                                     rmp[i] = faceProb
-                                    if bestC == 2 || bestC == 3 { bep?[i] = 1.0; bop?[i] = 1.0 }
-                                    else if bestC == 4 || bestC == 5 { bep?[i] = 1.0 }
+                                    bhp?[i] = hairProb
+                                    if bestC == 2 || bestC == 3 {
+                                        bep?[i] = 1.0
+                                        bop?[i] = (hairProb < 0.25) ? browProb : 0.0
+                                    } else if bestC == 4 || bestC == 5 {
+                                        bep?[i] = 1.0
+                                    }
                                 }
                                 if preserveInnerMouth { rcp?[y] = localMouth }
                             }
                         }
                     }
+                }
                 }
                 }
                 }
@@ -420,25 +448,38 @@ final class FaceFusionMasker {
                     rowMouthCounts[i / outW] += 1
                 }
                 var sumFace: Float = 0
+                var sumHair: Float = 0
+                var sumBrow: Float = 0
                 var sumAll: Float = 1e-6
                 for c in 0..<classes {
                     let e = exp(max(-16.0, (logits[c * outPlane + i] - maxL) * 2.2))
                     sumAll += e
                     if c < 32 && (allowedBits & (1 << UInt32(c))) != 0 { sumFace += e }
+                    if c == 17 { sumHair = e }
+                    else if c == 2 || c == 3 { sumBrow += e }
                 }
                 var faceProb = sumFace / sumAll
+                let hairProb = sumHair / sumAll
+                let browProb = sumBrow / sumAll
                 if bestC == 17 { faceProb = min(faceProb, 0.08) }
                 rawMask[i] = faceProb
-                if bestC == 2 || bestC == 3 { rawBrowEye[i] = 1.0; rawBrowOnly[i] = 1.0 }
-                else if bestC == 4 || bestC == 5 { rawBrowEye[i] = 1.0 }
+                rawBiHair[i] = hairProb
+                if bestC == 2 || bestC == 3 {
+                    rawBrowEye[i] = 1.0
+                    rawBrowOnly[i] = (hairProb < 0.25) ? browProb : 0.0
+                } else if bestC == 4 || bestC == 5 {
+                    rawBrowEye[i] = 1.0
+                }
             }
         }
         // [v26.4] Store dilated 512x512 eyebrow+eye shield for Hair Segmenter & DifferencingMask
         let be512 = (outW == 512 && outH == 512) ? rawBrowEye : Self.resizeMask(rawBrowEye, fromSize: outW, toSize: 512)
         self.lastBrowEyeMask512 = Self.boxBlurMask(be512, size: 512, radius: 2)
         let bo512 = (outW == 512 && outH == 512) ? rawBrowOnly : Self.resizeMask(rawBrowOnly, fromSize: outW, toSize: 512)
-        let boDil = Self.dilateMask(bo512, size: 512, radius: 2)
-        self.lastBrowOnlyMask512 = Self.boxBlurMask(boDil, size: 512, radius: 1)
+        let bh512 = (outW == 512 && outH == 512) ? rawBiHair : Self.resizeMask(rawBiHair, fromSize: outW, toSize: 512)
+        // [v26.11] Zero dilation on lastBrowOnlyMask512: prevents eyebrow seal from spilling onto adjacent hair strands!
+        self.lastBrowOnlyMask512 = Self.boxBlurMask(bo512, size: 512, radius: 1)
+        self.lastBiSeNetHairProb512 = bh512
         let mouthCount = rowMouthCounts.reduce(0, +)
 
         let resized = (outW == size && outH == size) ? rawMask : Self.resizeMask(rawMask, fromSize: outW, toSize: size)
@@ -909,61 +950,94 @@ final class FaceFusionMasker {
         let plane = size * size
         guard mask.count == plane, orig.count >= plane * 3 else { return }
 
-        // Compute luma guide I from orig RGB
-        var guide = [Float](repeating: 0, count: plane)
+        // [v26.11] Dual-Channel RGB-Chroma Guided Filter:
+        // Combines luminance guide (I1) with cool-chroma guide (I2 = 0.42*G + 0.58*B) which has 2-3x sharper
+        // contrast between auburn/brown/reddish bangs and warm peach forehead skin, eliminating 1-2px bright seams!
+        var guide1 = [Float](repeating: 0, count: plane)
+        var guide2 = [Float](repeating: 0, count: plane)
+        var prodI1P = [Float](repeating: 0, count: plane)
+        var prodI1I1 = [Float](repeating: 0, count: plane)
+        var prodI2P = [Float](repeating: 0, count: plane)
+        var prodI2I2 = [Float](repeating: 0, count: plane)
         for i in 0..<plane {
-            guide[i] = 0.299 * orig[i] + 0.587 * orig[plane + i] + 0.114 * orig[2 * plane + i]
+            let r = orig[i]
+            let g = orig[plane + i]
+            let b = orig[2 * plane + i]
+            let g1 = 0.299 * r + 0.587 * g + 0.114 * b
+            let g2 = 0.42 * g + 0.58 * b
+            let m = mask[i]
+            guide1[i] = g1
+            guide2[i] = g2
+            prodI1P[i] = g1 * m
+            prodI1I1[i] = g1 * g1
+            prodI2P[i] = g2 * m
+            prodI2I2[i] = g2 * g2
+        }
+        var meanI1 = [Float]()
+        var meanI2 = [Float]()
+        var meanP = [Float]()
+        var meanI1P = [Float]()
+        var meanI1I1 = [Float]()
+        var meanI2P = [Float]()
+        var meanI2I2 = [Float]()
+        let maskSnap = mask
+        DispatchQueue.concurrentPerform(iterations: 7) { idx in
+            switch idx {
+            case 0: meanI1 = Self.boxBlurMask(guide1, size: size, radius: radius)
+            case 1: meanI2 = Self.boxBlurMask(guide2, size: size, radius: radius)
+            case 2: meanP = Self.boxBlurMask(maskSnap, size: size, radius: radius)
+            case 3: meanI1P = Self.boxBlurMask(prodI1P, size: size, radius: radius)
+            case 4: meanI1I1 = Self.boxBlurMask(prodI1I1, size: size, radius: radius)
+            case 5: meanI2P = Self.boxBlurMask(prodI2P, size: size, radius: radius)
+            default: meanI2I2 = Self.boxBlurMask(prodI2I2, size: size, radius: radius)
+            }
         }
 
-        var prodIP = [Float](repeating: 0, count: plane)
-        var prodII = [Float](repeating: 0, count: plane)
+        var a1Buf = [Float](repeating: 0, count: plane)
+        var b1Buf = [Float](repeating: 0, count: plane)
+        var a2Buf = [Float](repeating: 0, count: plane)
+        var b2Buf = [Float](repeating: 0, count: plane)
+        var var1Buf = [Float](repeating: 0, count: plane)
+        var var2Buf = [Float](repeating: 0, count: plane)
         for i in 0..<plane {
-            let g = guide[i]
-            prodIP[i] = g * mask[i]
-            prodII[i] = g * g
+            let cov1 = meanI1P[i] - meanI1[i] * meanP[i]
+            let v1 = max(0.0, meanI1I1[i] - meanI1[i] * meanI1[i])
+            let a1 = cov1 / (v1 + eps)
+            a1Buf[i] = a1
+            b1Buf[i] = meanP[i] - a1 * meanI1[i]
+            var1Buf[i] = v1
+
+            let cov2 = meanI2P[i] - meanI2[i] * meanP[i]
+            let v2 = max(0.0, meanI2I2[i] - meanI2[i] * meanI2[i])
+            let a2 = cov2 / (v2 + eps)
+            a2Buf[i] = a2
+            b2Buf[i] = meanP[i] - a2 * meanI2[i]
+            var2Buf[i] = v2
         }
-        var meanI = [Float]()
-        var meanP = [Float]()
-        var meanIP = [Float]()
-        var meanII = [Float]()
-        let maskSnap = mask
+        var meanA1 = [Float]()
+        var meanB1 = [Float]()
+        var meanA2 = [Float]()
+        var meanB2 = [Float]()
         DispatchQueue.concurrentPerform(iterations: 4) { idx in
             switch idx {
-            case 0: meanI = Self.boxBlurMask(guide, size: size, radius: radius)
-            case 1: meanP = Self.boxBlurMask(maskSnap, size: size, radius: radius)
-            case 2: meanIP = Self.boxBlurMask(prodIP, size: size, radius: radius)
-            default: meanII = Self.boxBlurMask(prodII, size: size, radius: radius)
+            case 0: meanA1 = Self.boxBlurMask(a1Buf, size: size, radius: radius)
+            case 1: meanB1 = Self.boxBlurMask(b1Buf, size: size, radius: radius)
+            case 2: meanA2 = Self.boxBlurMask(a2Buf, size: size, radius: radius)
+            default: meanB2 = Self.boxBlurMask(b2Buf, size: size, radius: radius)
             }
         }
 
-        var aBuf = [Float](repeating: 0, count: plane)
-        var bBuf = [Float](repeating: 0, count: plane)
-        for i in 0..<plane {
-            let covIP = meanIP[i] - meanI[i] * meanP[i]
-            let varI = max(0.0, meanII[i] - meanI[i] * meanI[i])
-            let a = covIP / (varI + eps)
-            aBuf[i] = a
-            bBuf[i] = meanP[i] - a * meanI[i]
-        }
-        var meanA = [Float]()
-        var meanB = [Float]()
-        DispatchQueue.concurrentPerform(iterations: 2) { idx in
-            if idx == 0 {
-                meanA = Self.boxBlurMask(aBuf, size: size, radius: radius)
-            } else {
-                meanB = Self.boxBlurMask(bBuf, size: size, radius: radius)
-            }
-        }
-
-        // v17.4 Tear-Free Edge-Aware Guided Filter:
-        // Snaps boundary cleanly to real hair/jawline edges WITHOUT hard luminance hole-punching
-        // (eliminates black triangular cheek tears when hair/shadow crosses the cheek!).
+        // v26.11 Variance-Weighted RGB-Chroma Edge Snap:
+        // Automatically trusts whichever channel (luma vs cool-chroma G/B) has stronger local hair-vs-skin contrast!
         for i in 0..<plane {
             let m = mask[i]
             if m > 0.02 && m < 0.98 {
-                let q = min(max(meanA[i] * guide[i] + meanB[i], 0.0), 1.0)
-                // [v26.8] Stronger snap (75%) onto real RGB hair/skin boundary eliminates soft hair-edge halo
-                mask[i] = m * 0.25 + q * 0.75
+                let q1 = min(max(meanA1[i] * guide1[i] + meanB1[i], 0.0), 1.0)
+                let q2 = min(max(meanA2[i] * guide2[i] + meanB2[i], 0.0), 1.0)
+                let w1 = var1Buf[i] + 1e-4
+                let w2 = var2Buf[i] * 1.25 + 1e-4
+                let q = (q1 * w1 + q2 * w2) / (w1 + w2)
+                mask[i] = m * 0.22 + q * 0.78
             }
         }
     }
@@ -1029,6 +1103,7 @@ final class FaceFusionMasker {
         var hairProb = [Float](repeating: 0.0, count: plane)
         var keep512 = [Float](repeating: 1.0, count: plane)
         var hairSum: Float = 0
+        // Pass 1: Compute full 512x512 hair probability map first so Pass 2 can inspect vertical forehead-hair connectivity!
         for i in 0..<plane {
             let c0: Float
             let c1: Float
@@ -1045,24 +1120,75 @@ final class FaceFusionMasker {
             let pHair = e1 / max(1e-6, e0 + e1)
             hairProb[i] = pHair
             hairSum += pHair
-            // [v26.4] Eyebrow & Eye Black-Dot Shield:
-            // Inside BiSeNet brow/eye zone (classes 2,3,4,5), require high confidence (0.74..0.94) so dark eyebrows
-            // are NEVER mistaken for hair (eliminates broken/flickering brows & black dots!), while thick real bangs
-            // crossing the brow (pHair > 0.80) still occlude cleanly! Outside brow/eye, use crisp 0.22..0.52 strand ramp.
-            let browW: Float = (self.lastBrowEyeMask512 != nil && self.lastBrowEyeMask512!.count == plane) ? self.lastBrowEyeMask512![i] : 0.0
-            // [v26.9] Razor-Crisp Brow/Hair Separation Ramp:
-            // Skin: 0.20..0.46; Core brow: 0.50..0.64 (tight 0.14 transition!) so:
-            // - Unoccluded dark eyebrows (pHair < 0.50) stay 100% solid swapped brow (zero brow break/kink!)
-            // - Real bangs crossing the eyebrow (pHair > 0.64) cut cleanly to 0.0 (zero blurry hair over eyebrow!)
-            let loThresh: Float = 0.20 + browW * 0.30
-            let hiThresh: Float = 0.46 + browW * 0.18
-            let t = min(max((pHair - loThresh) / max(0.08, hiThresh - loThresh), 0.0), 1.0)
-            let sT = t * t * (3.0 - 2.0 * t)
-            keep512[i] = 1.0 - sT
         }
         // Guard against degenerate all-hair collapse
         if (hairSum / Float(plane)) > 0.96 { return nil }
 
+        // Pass 2: [v26.11] Multi-Cue Strand-Level Hair-vs-Eyebrow Disambiguation:
+        // Solves BOTH problems at once at 512px resolution (zero extra model!):
+        //   1) Real bangs/strands crossing an eyebrow connect vertically to hair immediately above the brow
+        //      (y-10..y-22) and/or have BiSeNet class-17 hair support -> drop browW penalty so thin strands
+        //      (pHair >= 0.22) cut cleanly to keep=0.0 (NEVER erased by swapped eyebrow!).
+        //   2) Unoccluded outer eyebrow tails at side angles sit below bright forehead skin (aboveHair < 0.30)
+        //      and have BiSeNet brow support with low BiSeNet hair -> raise threshold to 0.66..0.84 so
+        //      hair_segmenter NEVER mistakes the dark outer eyebrow tip for hair (zero protruding orig brow!).
+        let browEyeArr = (self.lastBrowEyeMask512?.count == plane) ? self.lastBrowEyeMask512 : nil
+        let browOnlyArr = (self.lastBrowOnlyMask512?.count == plane) ? self.lastBrowOnlyMask512 : nil
+        let biHairArr = (self.lastBiSeNetHairProb512?.count == plane) ? self.lastBiSeNetHairProb512 : nil
+
+        for y in 0..<s {
+            let row = y * s
+            for x in 0..<s {
+                let i = row + x
+                let pHair = hairProb[i]
+                let browW = browEyeArr?[i] ?? 0.0
+                let biHair = biHairArr?[i] ?? 0.0
+
+                var loThresh: Float = 0.20
+                var hiThresh: Float = 0.44
+
+                if browW > 0.05 {
+                    // Sample vertical connectivity 10..22px above current brow pixel (with ±4px slant for diagonal bangs)
+                    var aboveMax: Float = 0.0
+                    let yA1 = max(0, y - 10)
+                    let yA2 = max(0, y - 16)
+                    let yA3 = max(0, y - 22)
+                    let xL = max(0, x - 4)
+                    let xR = min(s - 1, x + 4)
+                    let samples: [(Int, Int)] = [
+                        (x, yA1), (xL, yA1), (xR, yA1),
+                        (x, yA2), (xL, yA2), (xR, yA2),
+                        (x, yA3)
+                    ]
+                    for (sx, sy) in samples {
+                        let si = sy * s + sx
+                        let hUp = max(hairProb[si], biHairArr?[si] ?? 0.0)
+                        if hUp > aboveMax { aboveMax = hUp }
+                    }
+
+                    // Connectivity factor: 0 = bright forehead skin above brow, 1 = continuous bangs coming down from above!
+                    let connT = min(max((aboveMax - 0.32) / 0.34, 0.0), 1.0)
+                    let connW = connT * connT * (3.0 - 2.0 * connT)
+                    // BiSeNet direct hair cue: 1 when BiSeNet itself sees hair at this pixel
+                    let biHairT = min(max((biHair - 0.18) / 0.28, 0.0), 1.0)
+                    let hairCue = max(connW, biHairT)
+
+                    let effBrowW = browW * (1.0 - hairCue)
+                    let biBrow = browOnlyArr?[i] ?? 0.0
+                    // Extra unoccluded-brow protection ONLY when forehead above is clean skin AND BiSeNet confirms eyebrow
+                    let unoccBrowShield = (biBrow > 0.30 && hairCue < 0.20) ? min(1.0, biBrow) * (1.0 - hairCue * 5.0) : 0.0
+
+                    loThresh = 0.20 + effBrowW * 0.28 + unoccBrowShield * 0.18
+                    hiThresh = 0.44 + effBrowW * 0.20 + unoccBrowShield * 0.20
+                }
+
+                // Fuse BiSeNet hair probability directly for crisp strand preservation where BiSeNet is confident
+                let fusedHair = max(pHair, biHair * 0.88)
+                let t = min(max((fusedHair - loThresh) / max(0.08, hiThresh - loThresh), 0.0), 1.0)
+                let sT = t * t * (3.0 - 2.0 * t)
+                keep512[i] = 1.0 - sT
+            }
+        }
         self.lastHairKeep512 = keep512
         let finalKeep = (size == s) ? keep512 : Self.resizeMask(keep512, fromSize: s, toSize: size)
         return (finalKeep, hairProb)
