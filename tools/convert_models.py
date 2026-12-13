@@ -419,6 +419,48 @@ def build_direct_pytorch_from_onnx(model_onnx):
                     env[outs[0]] = env[ins[0]] - env[ins[1]]
                 elif op == "Mul":
                     env[outs[0]] = env[ins[0]] * env[ins[1]]
+                elif op == "Div":
+                    env[outs[0]] = env[ins[0]] / env[ins[1]]
+                elif op == "Sqrt":
+                    env[outs[0]] = torch.sqrt(torch.clamp(env[ins[0]], min=1e-12))
+                elif op == "Reciprocal":
+                    env[outs[0]] = torch.reciprocal(env[ins[0]])
+                elif op == "Pow":
+                    env[outs[0]] = torch.pow(env[ins[0]], env[ins[1]])
+                elif op == "Tanh":
+                    env[outs[0]] = torch.tanh(env[ins[0]])
+                elif op == "Clip":
+                    x = env[ins[0]]
+                    mn = env[ins[1]] if len(ins) > 1 and ins[1] else attrs.get("min", None)
+                    mx = env[ins[2]] if len(ins) > 2 and ins[2] else attrs.get("max", None)
+                    env[outs[0]] = torch.clamp(x, min=mn, max=mx)
+                elif op == "ReduceMean":
+                    axes = attrs.get("axes")
+                    if axes is None and len(ins) > 1 and ins[1]:
+                        axes = [int(v) for v in env[ins[1]].reshape(-1).tolist()]
+                    kd = bool(attrs.get("keepdims", 1))
+                    env[outs[0]] = torch.mean(env[ins[0]], dim=axes, keepdim=kd) if axes else torch.mean(env[ins[0]])
+                elif op == "Softmax":
+                    env[outs[0]] = F.softmax(env[ins[0]], dim=attrs.get("axis", -1))
+                elif op == "InstanceNormalization":
+                    env[outs[0]] = F.instance_norm(env[ins[0]], weight=env[ins[1]], bias=env[ins[2]], eps=attrs.get("epsilon", 1e-5))
+                elif op == "Squeeze":
+                    axes = attrs.get("axes")
+                    if axes is None and len(ins) > 1 and ins[1]:
+                        axes = [int(v) for v in env[ins[1]].reshape(-1).tolist()]
+                    x = env[ins[0]]
+                    if axes:
+                        for ax in sorted(axes, reverse=True): x = torch.squeeze(x, dim=ax)
+                    else:
+                        x = torch.squeeze(x)
+                    env[outs[0]] = x
+                elif op == "Unsqueeze":
+                    axes = attrs.get("axes")
+                    if axes is None and len(ins) > 1 and ins[1]:
+                        axes = [int(v) for v in env[ins[1]].reshape(-1).tolist()]
+                    x = env[ins[0]]
+                    for ax in sorted(axes): x = torch.unsqueeze(x, dim=ax)
+                    env[outs[0]] = x
                 elif op == "Concat":
                     env[outs[0]] = torch.cat([env[n] for n in ins], dim=attrs.get("axis", 1))
                 elif op == "Conv":
