@@ -1628,7 +1628,10 @@ final class VideoPipeline {
                                                         let pixDelta: Float = (dr256 + dg256 + db256) * 0.3333
                                                         if pixDelta > 0.11 { isMovingObstacle = true }
                                                     }
-                                                    let a: Float = isMovingObstacle ? 0.96 : (diff > 0.08 ? 0.92 : baseAlpha)
+                                                    // [v26.12] Continuous smoothstep temporal EMA (eliminates 1-frame forehead/brow mask flash during blinks!)
+                                                    let dRamp = min(max((diff - 0.06) / 0.28, 0.0), 1.0)
+                                                    let dSmooth = dRamp * dRamp * (3.0 - 2.0 * dRamp)
+                                                    let a: Float = isMovingObstacle ? 0.92 : (baseAlpha + (0.86 - baseAlpha) * dSmooth)
                                                     activeMask[i] = a * cur + (1.0 - a) * prv
                                                 }
                                             }
@@ -1814,7 +1817,7 @@ final class VideoPipeline {
                                                 // [v26.7] Dual-zone Optical-Flow: rock-steady alpha=0.54 on skin (zero face jitter!)
                                                 // + fast eye/mouth sharpness restore so blinks & talking never ghost!
                                                 let rawBeforeFlow = face
-                                                metalProcessor.opticalFlowStabilize(current: &face, previous: prev, currOrig: activeOrig, prevOrig: prevO, size: outSize, alpha: 0.50)
+                                                metalProcessor.opticalFlowStabilize(current: &face, previous: prev, currOrig: activeOrig, prevOrig: prevO, size: outSize, alpha: 0.44)
                                                 CinemaVFXEngine.restoreEyesMouthSharpnessAfterFlow(raw: rawBeforeFlow, stabilized: &face, size: outSize, eyeBrowMask: masker.lastBrowEyeMask512)
                                             } else {
                                                 ImageOps.perPartTemporalStabilize(current: &face, previous: prev, size: outSize)
@@ -1907,6 +1910,14 @@ final class VideoPipeline {
                                                 lBrowCX = c2x; lBrowCY = c2y; rBrowCX = c1x; rBrowCY = c1y
                                             }
                                         }
+                                        let hairKeepForLock: [Float]? = masker.lastHairKeep512.flatMap { hk in
+                                            guard hk.count == 512 * 512 else { return nil }
+                                            return (outSize == 512) ? hk : FaceFusionMasker.resizeMask(hk, fromSize: 512, toSize: outSize)
+                                        }
+                                        let strandMatchForLock: [Float]? = masker.lastHairColorMatch512.flatMap { sm in
+                                            guard sm.count == 512 * 512 else { return nil }
+                                            return (outSize == 512) ? sm : FaceFusionMasker.resizeMask(sm, fromSize: 512, toSize: outSize)
+                                        }
                                         let sy0 = Int(Float(outSize) * 0.20), sy1 = min(outSize, Int(Float(outSize) * 0.80))
                                         let sx0 = Int(Float(outSize) * 0.18), sx1 = min(outSize, Int(Float(outSize) * 0.82))
                                         for y in sy0..<sy1 {
@@ -1962,10 +1973,12 @@ final class VideoPipeline {
                                                 // Covers full brow arch + tail (rx=0.168, ry=0.062) and locks unoccluded brow (occFree > 0.42)
                                                 // cleanly to 1.0 so original higher/darker brow tails never poke out beside swapped brows,
                                                 // while real hair strands (occFree <= 0.36) stay 100% opaque hair!
-                                                // [v26.11] Hair-Vetoed Eyebrow Solidity Lock:
-                                                // Requires strong occlusion-free consensus (occFree > 0.50) so thin hair strands crossing
-                                                // the eyebrow (occFree 0.42..0.50) are NEVER boosted back to swapped eyebrow!
-                                                if yn >= 0.19 && yn <= 0.38 && occFree > 0.50 && cur < 0.995 {
+                                                // [v26.12] Strand-Vetoed Eyebrow Solidity Lock:
+                                                // Vetoes boost whenever 512px hair keep < 0.58 OR RGB-chroma strand detector > 0.22
+                                                // so thin auburn/brown hair strands crossing the brow are NEVER erased!
+                                                let hkLock = hairKeepForLock?[idx] ?? occFree
+                                                let smLock = strandMatchForLock?[idx] ?? 0.0
+                                                if yn >= 0.19 && yn <= 0.38 && occFree > 0.50 && hkLock > 0.58 && smLock < 0.22 && cur < 0.995 {
                                                     let blx = (xn - lBrowCX) / 0.168
                                                     let bly = (yn - lBrowCY) / 0.062
                                                     let brx = (xn - rBrowCX) / 0.168
@@ -1973,8 +1986,9 @@ final class VideoPipeline {
                                                     let br2 = min(blx * blx + bly * bly, brx * brx + bry * bry)
                                                     if br2 < 1.0 {
                                                         let bt = min(max((occFree - 0.50) / 0.22, 0.0), 1.0)
-                                                        let bGate = bt * bt * (3.0 - 2.0 * bt)
-                                                        let bBoost = (1.0 - br2 * 0.45) * 0.96 * bGate
+                                                        let ht = min(max((hkLock - 0.58) / 0.24, 0.0), 1.0)
+                                                        let bGate = (bt * bt * (3.0 - 2.0 * bt)) * (ht * ht * (3.0 - 2.0 * ht)) * (1.0 - smLock * 4.5)
+                                                        let bBoost = (1.0 - br2 * 0.45) * 0.96 * max(0.0, bGate)
                                                         cur = min(1.0, cur + (1.0 - cur) * bBoost)
                                                         activeMask[idx] = cur
                                                     }
@@ -2010,17 +2024,13 @@ final class VideoPipeline {
                                                 }
                                             }
                                         }
-                                        // [v26.11] Consensus-Gated BiSeNet Original-Eyebrow Tail Seal:
-                                        // Seals unoccluded original eyebrow tails cleanly to 1.0 ONLY when ALL THREE hair/occlusion cues agree
-                                        // the pixel is NOT hair: (1) un-dilated BiSeNet brow core (`bw > 0.24`), (2) low BiSeNet hair prob
-                                        // (`biHair < 0.22`), (3) multi-cue 512px hair keep (`hk > 0.50`) AND XSeg/occlusion (`occSharp > 0.36`).
-                                        // Prevents swapped eyebrows from EVER cutting or erasing real hair strands crossing the brow!
+                                        // [v26.12] Hair-Color-Safe BiSeNet Original-Eyebrow Tail Seal:
+                                        // Seals protruding unoccluded original eyebrow tips at side angles (04.51s, 07.04s) cleanly to 1.0
+                                        // whenever BiSeNet confirms eyebrow (`bw > 0.22`), BiSeNet hair is low (`biH < 0.18`), 512px hair keep
+                                        // is clear (`hk > 0.55`), RGB-chroma strand match is clear (`sm < 0.20`), and not blocked by a solid
+                                        // hand/object (`occV > 0.14`). Never overwrites a single hair strand!
                                         if let browOnly512 = masker.lastBrowOnlyMask512, browOnly512.count == 512 * 512 {
                                             let browM = (outSize == 512) ? browOnly512 : FaceFusionMasker.resizeMask(browOnly512, fromSize: 512, toSize: outSize)
-                                            let hairK: [Float]? = masker.lastHairKeep512.flatMap { hk in
-                                                guard hk.count == 512 * 512 else { return nil }
-                                                return (outSize == 512) ? hk : FaceFusionMasker.resizeMask(hk, fromSize: 512, toSize: outSize)
-                                            }
                                             let biHairM: [Float]? = masker.lastBiSeNetHairProb512.flatMap { bh in
                                                 guard bh.count == 512 * 512 else { return nil }
                                                 return (outSize == 512) ? bh : FaceFusionMasker.resizeMask(bh, fromSize: 512, toSize: outSize)
@@ -2032,17 +2042,19 @@ final class VideoPipeline {
                                                 for x in bx0..<bx1 {
                                                     let idx = row + x
                                                     let bw = browM[idx]
-                                                    if bw <= 0.24 { continue }
+                                                    if bw <= 0.22 { continue }
                                                     let biH = biHairM?[idx] ?? 0.0
-                                                    if biH >= 0.22 { continue }
-                                                    let hk = hairK?[idx] ?? occSharp[idx]
-                                                    if hk <= 0.50 { continue }
+                                                    if biH >= 0.18 { continue }
+                                                    let sm = strandMatchForLock?[idx] ?? 0.0
+                                                    if sm >= 0.20 { continue }
+                                                    let hk = hairKeepForLock?[idx] ?? occSharp[idx]
+                                                    if hk <= 0.55 { continue }
                                                     let occV = occSharp[idx]
-                                                    if occV <= 0.36 { continue }
-                                                    let bt = min(max((bw - 0.24) / 0.32, 0.0), 1.0)
-                                                    let ht = min(max((hk - 0.50) / 0.28, 0.0), 1.0)
-                                                    let ot = min(max((occV - 0.36) / 0.26, 0.0), 1.0)
-                                                    let bhGate = 1.0 - min(1.0, biH / 0.22)
+                                                    if occV <= 0.14 { continue }
+                                                    let bt = min(max((bw - 0.22) / 0.30, 0.0), 1.0)
+                                                    let ht = min(max((hk - 0.55) / 0.25, 0.0), 1.0)
+                                                    let ot = min(max((occV - 0.14) / 0.22, 0.0), 1.0)
+                                                    let bhGate = (1.0 - min(1.0, biH / 0.18)) * (1.0 - min(1.0, sm / 0.20))
                                                     let seal = (bt * bt * (3.0 - 2.0 * bt)) * (ht * ht * (3.0 - 2.0 * ht)) * (ot * ot * (3.0 - 2.0 * ot)) * bhGate
                                                     if seal > activeMask[idx] {
                                                         activeMask[idx] = seal
@@ -2500,12 +2512,13 @@ final class VideoPipeline {
         // main pipeline writes prevOccMaskCache once after full occlusion assembly so motion-gated EMA works cleanly!)
         if let prevOcc = occCache[targetIndex], prevOcc.count == occMask.count {
             let adapt = min(0.90, 0.62 + motionDecay * 0.28)
+            // [v26.12] Smooth continuous diff ramp (zero 1-frame occlusion popping when turning head or blinking!)
             for i in 0..<occMask.count {
                 let c = occMask[i], p = prevOcc[i]
                 let diff = abs(c - p)
-                if diff < 0.30 {
-                    occMask[i] = c * adapt + p * (1.0 - adapt)
-                }
+                let dt = min(max((diff - 0.10) / 0.32, 0.0), 1.0)
+                let effAdapt = adapt + (1.0 - adapt) * (dt * dt * (3.0 - 2.0 * dt))
+                occMask[i] = c * effAdapt + p * (1.0 - effAdapt)
             }
         }
         let n2 = min(activeMask.count, occMask.count)

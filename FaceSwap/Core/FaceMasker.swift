@@ -43,6 +43,8 @@ final class FaceFusionMasker {
     private(set) var lastBiSeNetHairProb512: [Float]? = nil
     /// [v26.10] Cached 512x512 crisp hair keepMask (1=not hair, 0=real hair) for 1px hair-vs-eyebrow boundary lock!
     private(set) var lastHairKeep512: [Float]? = nil
+    /// [v26.12] Cached 512x512 strand-level RGB-chroma + vertical-continuity hair confidence (0..1) over brows!
+    private(set) var lastHairColorMatch512: [Float]? = nil
     private var hairSegInput: MLMultiArray?
 
     private func activeSelfieMulticlass() -> BackgroundSafeMLModel? { selfieModel }
@@ -1124,41 +1126,77 @@ final class FaceFusionMasker {
         // Guard against degenerate all-hair collapse
         if (hairSum / Float(plane)) > 0.96 { return nil }
 
-        // Pass 2: [v26.11] Multi-Cue Strand-Level Hair-vs-Eyebrow Disambiguation:
-        // Solves BOTH problems at once at 512px resolution (zero extra model!):
-        //   1) Real bangs/strands crossing an eyebrow connect vertically to hair immediately above the brow
-        //      (y-10..y-22) and/or have BiSeNet class-17 hair support -> drop browW penalty so thin strands
-        //      (pHair >= 0.22) cut cleanly to keep=0.0 (NEVER erased by swapped eyebrow!).
-        //   2) Unoccluded outer eyebrow tails at side angles sit below bright forehead skin (aboveHair < 0.30)
-        //      and have BiSeNet brow support with low BiSeNet hair -> raise threshold to 0.66..0.84 so
-        //      hair_segmenter NEVER mistakes the dark outer eyebrow tip for hair (zero protruding orig brow!).
+        // Pass 2: [v26.12] Strand-Level Forehead-Hair RGB-Chroma + Vertical-Connectivity Disambiguation:
+        // 1) Sample true forehead/bangs hair color right above the brows (y: 12..148) & clean forehead skin color.
+        // 2) For thin wispy strands (2-5px) crossing an eyebrow that neural models under-score (0.15..0.35),
+        //    match pixel RGB & warm chroma directly against forehead hair + vertical hair continuity -> keep512 = 0.0!
+        // 3) For unoccluded outer eyebrow tails (bright forehead skin above, non-hair chroma, BiSeNet brow core),
+        //    raise hair threshold so hair_segmenter never mistakes the dark brow tip for hair!
         let browEyeArr = (self.lastBrowEyeMask512?.count == plane) ? self.lastBrowEyeMask512 : nil
         let browOnlyArr = (self.lastBrowOnlyMask512?.count == plane) ? self.lastBrowOnlyMask512 : nil
         let biHairArr = (self.lastBiSeNetHairProb512?.count == plane) ? self.lastBiSeNetHairProb512 : nil
 
+        var sumHR: Float = 0, sumHG: Float = 0, sumHB: Float = 0, cntH: Float = 0
+        var sumSR: Float = 0, sumSG: Float = 0, sumSB: Float = 0, cntS: Float = 0
+        for y in stride(from: 12, to: 152, by: 2) {
+            let row = y * s
+            for x in stride(from: 48, to: 464, by: 2) {
+                let i = row + x
+                let pH = hairProb[i]
+                let bH = biHairArr?[i] ?? 0.0
+                if pH > 0.72 || bH > 0.65 {
+                    sumHR += crop512[i]
+                    sumHG += crop512[plane + i]
+                    sumHB += crop512[2 * plane + i]
+                    cntH += 1
+                } else if y >= 56 && x >= 160 && x <= 352 && pH < 0.12 && bH < 0.12 {
+                    sumSR += crop512[i]
+                    sumSG += crop512[plane + i]
+                    sumSB += crop512[2 * plane + i]
+                    cntS += 1
+                }
+            }
+        }
+        let hasHairColorRef = (cntH >= 30 && cntS >= 20)
+        let hairR: Float = hasHairColorRef ? (sumHR / cntH) : 0
+        let hairG: Float = hasHairColorRef ? (sumHG / cntH) : 0
+        let hairB: Float = hasHairColorRef ? (sumHB / cntH) : 0
+        let skinR: Float = hasHairColorRef ? (sumSR / cntS) : 0.75
+        let skinG: Float = hasHairColorRef ? (sumSG / cntS) : 0.62
+        let skinB: Float = hasHairColorRef ? (sumSB / cntS) : 0.56
+        let hairRB: Float = hairR - hairB
+        let hairRG: Float = hairR - hairG
+        let hairSkinDist: Float = hasHairColorRef
+            ? sqrt((hairR - skinR) * (hairR - skinR) + (hairG - skinG) * (hairG - skinG) + (hairB - skinB) * (hairB - skinB))
+            : 0.0
+
+        var hairColorMatch512 = [Float](repeating: 0.0, count: plane)
+
         for y in 0..<s {
             let row = y * s
+            let inBrowBand = (y >= 88 && y <= 218)
             for x in 0..<s {
                 let i = row + x
                 let pHair = hairProb[i]
                 let browW = browEyeArr?[i] ?? 0.0
                 let biHair = biHairArr?[i] ?? 0.0
 
-                var loThresh: Float = 0.20
-                var hiThresh: Float = 0.44
+                var loThresh: Float = 0.19
+                var hiThresh: Float = 0.42
+                var strandProb: Float = 0.0
 
-                if browW > 0.05 {
-                    // Sample vertical connectivity 10..22px above current brow pixel (with ±4px slant for diagonal bangs)
+                if browW > 0.04 || inBrowBand {
+                    // Sample vertical connectivity 8..24px above current pixel (with ±5px slant for diagonal bangs)
                     var aboveMax: Float = 0.0
-                    let yA1 = max(0, y - 10)
-                    let yA2 = max(0, y - 16)
-                    let yA3 = max(0, y - 22)
-                    let xL = max(0, x - 4)
-                    let xR = min(s - 1, x + 4)
+                    let yA1 = max(0, y - 8)
+                    let yA2 = max(0, y - 15)
+                    let yA3 = max(0, y - 23)
+                    let xL = max(0, x - 5)
+                    let xR = min(s - 1, x + 5)
                     let samples: [(Int, Int)] = [
                         (x, yA1), (xL, yA1), (xR, yA1),
                         (x, yA2), (xL, yA2), (xR, yA2),
-                        (x, yA3)
+                        (x, yA3), (xL, yA3), (xR, yA3)
                     ]
                     for (sx, sy) in samples {
                         let si = sy * s + sx
@@ -1167,29 +1205,49 @@ final class FaceFusionMasker {
                     }
 
                     // Connectivity factor: 0 = bright forehead skin above brow, 1 = continuous bangs coming down from above!
-                    let connT = min(max((aboveMax - 0.32) / 0.34, 0.0), 1.0)
+                    let connT = min(max((aboveMax - 0.28) / 0.34, 0.0), 1.0)
                     let connW = connT * connT * (3.0 - 2.0 * connT)
-                    // BiSeNet direct hair cue: 1 when BiSeNet itself sees hair at this pixel
-                    let biHairT = min(max((biHair - 0.18) / 0.28, 0.0), 1.0)
-                    let hairCue = max(connW, biHairT)
 
-                    let effBrowW = browW * (1.0 - hairCue)
-                    let biBrow = browOnlyArr?[i] ?? 0.0
-                    // Extra unoccluded-brow protection ONLY when forehead above is clean skin AND BiSeNet confirms eyebrow
-                    let unoccBrowShield = (biBrow > 0.30 && hairCue < 0.20) ? min(1.0, biBrow) * (1.0 - hairCue * 5.0) : 0.0
+                    // [v26.12] Direct 512px RGB-chroma strand matcher for thin wispy bangs over eyebrows!
+                    if hasHairColorRef && hairSkinDist > 0.11 && connW > 0.15 {
+                        let r = crop512[i]
+                        let g = crop512[plane + i]
+                        let b = crop512[2 * plane + i]
+                        let dHair = sqrt((r - hairR) * (r - hairR) + (g - hairG) * (g - hairG) + (b - hairB) * (b - hairB))
+                        let dSkin = sqrt((r - skinR) * (r - skinR) + (g - skinG) * (g - skinG) + (b - skinB) * (b - skinB))
+                        let dChroma = abs((r - b) - hairRB) + 0.5 * abs((r - g) - hairRG)
+                        // Pixel is genuinely closer to forehead hair than forehead skin AND matches hair chroma
+                        if dHair < dSkin * 1.15 && dHair < 0.26 && dChroma < 0.20 {
+                            let dtH = min(max((0.26 - dHair) / 0.16, 0.0), 1.0)
+                            let dtC = min(max((0.20 - dChroma) / 0.12, 0.0), 1.0)
+                            strandProb = (dtH * dtH * (3.0 - 2.0 * dtH)) * (dtC * dtC * (3.0 - 2.0 * dtC)) * connW
+                            hairColorMatch512[i] = strandProb
+                        }
+                    }
 
-                    loThresh = 0.20 + effBrowW * 0.28 + unoccBrowShield * 0.18
-                    hiThresh = 0.44 + effBrowW * 0.20 + unoccBrowShield * 0.20
+                    if browW > 0.05 {
+                        let biHairT = min(max((biHair - 0.16) / 0.26, 0.0), 1.0)
+                        let hairCue = max(connW, max(biHairT, strandProb))
+
+                        let effBrowW = browW * (1.0 - hairCue)
+                        let biBrow = browOnlyArr?[i] ?? 0.0
+                        // Extra unoccluded-brow protection ONLY when forehead above is clean skin AND pixel is NOT hair-colored
+                        let unoccBrowShield = (biBrow > 0.28 && hairCue < 0.18) ? min(1.0, biBrow) * (1.0 - hairCue * 5.5) : 0.0
+
+                        loThresh = 0.19 + effBrowW * 0.28 + unoccBrowShield * 0.20
+                        hiThresh = 0.42 + effBrowW * 0.20 + unoccBrowShield * 0.22
+                    }
                 }
 
-                // Fuse BiSeNet hair probability directly for crisp strand preservation where BiSeNet is confident
-                let fusedHair = max(pHair, biHair * 0.88)
+                // Fuse HairSegmenter + BiSeNet hair + 512px RGB-chroma strand continuity!
+                let fusedHair = max(pHair, max(biHair * 0.88, strandProb * 0.94))
                 let t = min(max((fusedHair - loThresh) / max(0.08, hiThresh - loThresh), 0.0), 1.0)
                 let sT = t * t * (3.0 - 2.0 * t)
                 keep512[i] = 1.0 - sT
             }
         }
         self.lastHairKeep512 = keep512
+        self.lastHairColorMatch512 = hairColorMatch512
         let finalKeep = (size == s) ? keep512 : Self.resizeMask(keep512, fromSize: s, toSize: size)
         return (finalKeep, hairProb)
     }
