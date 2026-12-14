@@ -1336,7 +1336,7 @@ final class FaceFusionMasker {
 
         // Allowed interior face classes for alexkrz/segformer-b0-celebamask_hq:
         // {4=skin, 5=l_brow, 6=r_brow, 7=l_eye, 8=r_eye, 10=nose, 11=u_lip, 12=l_lip, 13=mouth}
-        let allowedBits: UInt32 = (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 8) | (1 << 10) | (1 << 11) | (1 << 12) | (1 << 13)
+        let allowedBits: UInt32 = 0x3DF0
         var rawFace = [Float](repeating: 0, count: outPlane)
         var rawHair = [Float](repeating: 0, count: outPlane)
         var rawBrow = [Float](repeating: 0, count: outPlane)
