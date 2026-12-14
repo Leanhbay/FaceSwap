@@ -46,10 +46,11 @@ RESWAPPER_256_URLS = [
 
 # Stable HyperSwap 1A 256px fallback (1C/1B skipped due to known intermittent fail-swap drops)
 # [v21.7] HyperSwap 1A 256 (FaceFusion official default for highest stability & zero cross-eye) + 1B/1C fallback, PURE FP16!
+# [v27.4] HyperSwap 1C 256 (highest facial-feature likeness & micro-detail in FaceFusion 3.3+) + 1B/1A fallback, PURE FP16!
 HYPERSWAP_URLS = [
-    "https://huggingface.co/facefusion/models-3.3.0/resolve/main/hyperswap_1a_256.onnx",
-    "https://huggingface.co/facefusion/models-3.3.0/resolve/main/hyperswap_1b_256.onnx",
     "https://huggingface.co/facefusion/models-3.3.0/resolve/main/hyperswap_1c_256.onnx",
+    "https://huggingface.co/facefusion/models-3.3.0/resolve/main/hyperswap_1b_256.onnx",
+    "https://huggingface.co/facefusion/models-3.3.0/resolve/main/hyperswap_1a_256.onnx",
 ]
 
 XSEG1_URLS = [
@@ -1288,14 +1289,14 @@ def main():
     # 5. SPAN Kendata x4 (~1 MB FP16 ANE — used for still photos & optional manual super-res)
     try_optional_model(SPAN_X4_URLS, work / "span_kendata_x4.onnx", out / "span_x4.mlpackage", size=128, min_bytes=500_000, out_root=out, expect_non_black=True)
 
-    # 6. RestoreFormer++ 512px (with FP32 fallback & GPEN-256 backup so enhancer is NEVER missing!)
+    # 6. [v27.4] GPEN-BFR-512 FP16 Primary Enhancer (best source-identity preservation & reliable CoreML conversion, ~135MB FP16!)
     if args.with_enhancer:
-        rf_ok = try_optional_model(
-            RESTOREFORMER_PP_URLS, work / "restoreformer_pp.onnx", out / "restoreformer_pp.mlpackage",
-            size=512, min_bytes=150_000_000, out_root=out, expect_non_black=True, allow_fp32_fallback=True
+        gpen512_ok = try_optional_model(
+            GPEN512_URLS, work / "gpen_bfr_512.onnx", out / "gpen_512.mlpackage",
+            size=512, min_bytes=180_000_000, out_root=out, expect_non_black=True, allow_fp32_fallback=True
         )
-        if not rf_ok:
-            log("RestoreFormer++ chưa đạt -> dự phòng sang GPEN-BFR-256...")
+        if not gpen512_ok:
+            log("GPEN-BFR-512 chưa đạt -> dự phòng sang GPEN-BFR-256...")
             try_optional_model(
                 GPEN256_URLS, work / "gpen_256.onnx", out / "gpen_256.mlpackage",
                 size=256, min_bytes=50_000_000, out_root=out, expect_non_black=True, allow_fp32_fallback=True
