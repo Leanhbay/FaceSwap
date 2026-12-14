@@ -1537,21 +1537,24 @@ extension CinemaVFXEngine {
         let plane = size * size
         guard size >= 128, raw.count == plane * 3, stabilized.count == plane * 3 else { return }
         let invS = 1.0 / Float(size)
-        let yEye0 = Int(Float(size) * 0.35), yEye1 = min(size - 1, Int(Float(size) * 0.49))
-        let xEye0 = Int(Float(size) * 0.22), xEye1 = min(size - 1, Int(Float(size) * 0.78))
-        // 1. Eyes band strictly BELOW eyebrows (y: 0.35..0.49) so forehead & eyebrows keep 100% optical-flow lock
-        //    (curled upper lashes & closed eyelids are restored crisp AFTER optical flow anyway!)
+        // [v27.3] Full Orbital Eye & Upper-Eyelid Flow-Bypass (y: 0.30..0.49, flat-top 0.96):
+        // Restores 96% crisp current-frame swapped eyes & eyelids on BOTH open and closed-eye frames
+        // so opticalFlowStabilize NEVER smears open eyes from the previous frame onto a blink!
+        let yEye0 = Int(Float(size) * 0.30), yEye1 = min(size - 1, Int(Float(size) * 0.49))
+        let xEye0 = Int(Float(size) * 0.20), xEye1 = min(size - 1, Int(Float(size) * 0.80))
         for y in yEye0...yEye1 {
             let yn = Float(y) * invS
-            let wy = 1.0 - min(1.0, abs(yn - 0.42) / 0.07)
-            if wy <= 0.01 { continue }
+            let dy = (yn - 0.395) / 0.095
+            let dy2 = dy * dy
             let row = y * size
             for x in xEye0...xEye1 {
                 let xn = Float(x) * invS
-                let dL = abs(xn - 0.36) / 0.14
-                let dR = abs(xn - 0.64) / 0.14
-                let wx = 1.0 - min(1.0, min(dL, dR))
-                let w = wx * wy * 0.58
+                let dL = (xn - 0.355) / 0.155
+                let dR = (xn - 0.645) / 0.155
+                let r2 = min(dL * dL + dy2, dR * dR + dy2)
+                if r2 >= 1.0 { continue }
+                let t = min(max((1.0 - r2) / 0.42, 0.0), 1.0)
+                let w = (t * t * (3.0 - 2.0 * t)) * 0.96
                 if w <= 0.01 { continue }
                 let idx = row + x
                 let invW = 1.0 - w
@@ -1986,9 +1989,9 @@ extension CinemaVFXEngine {
 
                                 let env = min(1.0, max(0.0, (1.0 - r2) / 0.50))
                                 let smoothEnv = env * env * (3.0 - 2.0 * env) * lowerBagProtect
-                                // [v27.2] Dark-lash weighted blend: keep swapped upper-lid skin steady (max 0.36) while closed lashes reach 0.64!
+                                // [v27.3] Lash-Root-Only Closure Sync: ZERO original eyelid skin flash (max 0.06 on skin, up to 0.48 on dark closed lashes!)
                                 let lashDarkness = 1.0 - skinToneW
-                                let targetCap: Float = 0.36 + 0.28 * lashDarkness
+                                let targetCap: Float = 0.06 + 0.42 * lashDarkness * lashDarkness
                                 let alpha = min(targetCap, effClosure * smoothEnv * m * targetCap)
                                 let invA = 1.0 - alpha
 

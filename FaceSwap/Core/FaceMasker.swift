@@ -1218,6 +1218,7 @@ final class FaceFusionMasker {
         let skinB: Float = hasHairColorRef ? (sumSB / cntS) : 0.56
         let hairRB: Float = hairR - hairB
         let hairRG: Float = hairR - hairG
+        let skinRB: Float = skinR - skinB
         let hairSkinDist: Float = hasHairColorRef
             ? sqrt((hairR - skinR) * (hairR - skinR) + (hairG - skinG) * (hairG - skinG) + (hairB - skinB) * (hairB - skinB))
             : 0.0
@@ -1268,11 +1269,15 @@ final class FaceFusionMasker {
                         let dHair = sqrt((r - hairR) * (r - hairR) + (g - hairG) * (g - hairG) + (b - hairB) * (b - hairB))
                         let dSkin = sqrt((r - skinR) * (r - skinR) + (g - skinG) * (g - skinG) + (b - skinB) * (b - skinB))
                         let dChroma = abs((r - b) - hairRB) + 0.5 * abs((r - g) - hairRG)
-                        // Pixel is genuinely closer to forehead hair than forehead skin AND matches hair chroma
-                        if dHair < dSkin * 1.15 && dHair < 0.26 && dChroma < 0.20 {
-                            let dtH = min(max((0.26 - dHair) / 0.16, 0.0), 1.0)
-                            let dtC = min(max((0.20 - dChroma) / 0.12, 0.0), 1.0)
-                            strandProb = (dtH * dtH * (3.0 - 2.0 * dtH)) * (dtC * dtC * (3.0 - 2.0 * dtC)) * connW
+                        // [v27.3] Chroma + Warmth Strand Detector (detects thin 2-3px colored hair strands even when darkened over dark eyebrows!)
+                        let pixRB = r - b
+                        let warmExcess = (hairRB - skinRB) > 0.05 ? max(0.0, (pixRB - skinRB) / max(0.06, hairRB - skinRB)) : 0.0
+                        if (dHair < dSkin * 1.25 && dHair < 0.34 && dChroma < 0.24) || (warmExcess > 0.45 && dHair < 0.38) {
+                            let dtH = min(max((0.34 - dHair) / 0.20, 0.0), 1.0)
+                            let dtC = min(max((0.24 - dChroma) / 0.14, 0.0), 1.0)
+                            let baseMatch = (dtH * dtH * (3.0 - 2.0 * dtH)) * (dtC * dtC * (3.0 - 2.0 * dtC))
+                            let warmMatch = min(1.0, max(0.0, (warmExcess - 0.42) / 0.40)) * 0.85
+                            strandProb = max(baseMatch, warmMatch) * connW
                             hairColorMatch512[i] = strandProb
                         }
                     }

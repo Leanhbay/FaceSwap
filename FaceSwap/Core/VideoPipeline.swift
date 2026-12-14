@@ -2048,23 +2048,9 @@ final class VideoPipeline {
                                                 // [v26.12] Strand-Vetoed Eyebrow Solidity Lock:
                                                 // Vetoes boost whenever 512px hair keep < 0.58 OR RGB-chroma strand detector > 0.22
                                                 // so thin auburn/brown hair strands crossing the brow are NEVER erased!
-                                                let hkLock = hairKeepForLock?[idx] ?? occFree
-                                                let smLock = strandMatchForLock?[idx] ?? 0.0
-                                                if yn >= 0.19 && yn <= 0.38 && occFree > 0.50 && hkLock > 0.58 && smLock < 0.22 && cur < 0.995 {
-                                                    let blx = (xn - lBrowCX) / 0.168
-                                                    let bly = (yn - lBrowCY) / 0.062
-                                                    let brx = (xn - rBrowCX) / 0.168
-                                                    let bry = (yn - rBrowCY) / 0.062
-                                                    let br2 = min(blx * blx + bly * bly, brx * brx + bry * bry)
-                                                    if br2 < 1.0 {
-                                                        let bt = min(max((occFree - 0.50) / 0.22, 0.0), 1.0)
-                                                        let ht = min(max((hkLock - 0.58) / 0.24, 0.0), 1.0)
-                                                        let bGate = (bt * bt * (3.0 - 2.0 * bt)) * (ht * ht * (3.0 - 2.0 * ht)) * (1.0 - smLock * 4.5)
-                                                        let bBoost = (1.0 - br2 * 0.45) * 0.96 * max(0.0, bGate)
-                                                        cur = min(1.0, cur + (1.0 - cur) * bBoost)
-                                                        activeMask[idx] = cur
-                                                    }
-                                                }
+                                                // [v27.3] Eyebrow-vs-Hair authority moved cleanly to Single-Source Stage-2 Hair Matte below
+                                                // (eliminates conflicting lock that previously erased thin 2-3px hair strands crossing the brow!)
+                                                _ = (lBrowCX, lBrowCY, rBrowCX, rBrowCY)
                                                 // 3) [v23.8] Zero-Ghost Solid Lip & Lip-Corner Lock + Nose/Philtrum Lock:
                                                 // XSeg/SelfieMulticlass often dip to 0.15..0.55 on dark lip seams & glossy corners, causing 50/50
                                                 // orig-on-gen double-lip overlap! Use local wide-neighborhood visibility (occSoft[idx] > 0.42)
@@ -2154,8 +2140,8 @@ final class VideoPipeline {
                                             let dualBrow512 = masker.combinedBrowMask512()
                                             if let db512 = dualBrow512 {
                                                 let db = (outSize == 512) ? db512 : FaceFusionMasker.resizeMask(db512, fromSize: 512, toSize: outSize)
-                                                // [v27.2] Wider Stage-1 brow tail lock (radius ~4px at 512px) prevents ellipse/contour dropoff on side turns!
-                                                let dbSoft = FaceFusionMasker.boxBlurMask(FaceFusionMasker.dilateMask(db, size: outSize, radius: max(3, outSize / 128)), size: outSize, radius: max(2, outSize / 180))
+                                                // [v27.3] Full Stage-1 Brow-Tail Envelope (radius ~6px at 512px) guarantees 100% solid coverage across outer brow tails on side turns!
+                                                let dbSoft = FaceFusionMasker.boxBlurMask(FaceFusionMasker.dilateMask(db, size: outSize, radius: max(5, outSize / 88)), size: outSize, radius: max(3, outSize / 160))
                                                 for i in 0..<stage1Mask.count {
                                                     if dbSoft[i] > stage1Mask[i] { stage1Mask[i] = min(1.0, dbSoft[i]) }
                                                 }
@@ -2191,32 +2177,46 @@ final class VideoPipeline {
                                                 return (outSize == 512) ? h : FaceFusionMasker.resizeMask(h, fromSize: 512, toSize: outSize)
                                             } : nil
 
+                                            // [v27.3] Single Authoritative Stage-2 Hair & Occluder Matte:
+                                            // Inside the eyebrow band (y: 0.16..0.38, when keepOriginalEyebrows == false):
+                                            // - Eliminate blurry 256px XSeg/Selfie 15px halos from carving into outer eyebrow tails!
+                                            // - Drive fgKeep strictly by our 3 Native-512px Hair Specialists (hair_segmenter + SegFormer Hair + BiSeNet Hair + RGB-Chroma Strand)
+                                            //   while still allowing solid large hands/phones/glasses (occSoft < 0.12) to cut cleanly!
+                                            let browBandY0 = Int(Float(outSize) * 0.16)
+                                            let browBandY1 = min(outSize, Int(Float(outSize) * 0.38))
                                             var finalMask = [Float](repeating: 0.0, count: outSize * outSize)
-                                            for i in 0..<finalMask.count {
-                                                let s1 = stage1Mask[i]
-                                                let oS = max(outerSilky[i], 1e-4)
-                                                // Pure Stage-2 foreground keep (1 = face visible, 0 = 1080p original hair/occluder on top)
-                                                var fgKeep = min(1.0, max(0.0, activeMask[i] / oS))
-                                                if let dbArr = dbStage2 {
-                                                    let dbV = dbArr[i]
-                                                    let smV = strandMatchForLock?[i] ?? 0.0
-                                                    let sfH = sfHairS2?[i] ?? 0.0
-                                                    let biH = biHairS2?[i] ?? 0.0
-                                                    // [v27.2] If 512px RGB-chroma strand detector confirms real hair strand crossing the brow, keep hair crisp ON TOP!
-                                                    if smV > 0.24 {
-                                                        let strandCut = 1.0 - min(1.0, (smV - 0.24) / 0.28)
-                                                        fgKeep = min(fgKeep, strandCut)
-                                                    } else if dbV > 0.12 && fgKeep < 0.98 {
-                                                        // Confirmed eyebrow tail & NOT real hair strand -> shield from blurry XSeg/HairSegmenter halo!
-                                                        if sfH < 0.48 && biH < 0.42 && occSharp[i] > 0.10 {
-                                                            let bt = min(max((dbV - 0.12) / 0.24, 0.0), 1.0)
-                                                            let hGate = 1.0 - max(max(sfH / 0.48, biH / 0.42), smV / 0.24)
-                                                            let browSeal = (bt * bt * (3.0 - 2.0 * bt)) * max(0.0, hGate)
-                                                            if browSeal > fgKeep { fgKeep = browSeal }
+                                            for y in 0..<outSize {
+                                                let inBrowBand = (y >= browBandY0 && y < browBandY1)
+                                                let row = y * outSize
+                                                for x in 0..<outSize {
+                                                    let i = row + x
+                                                    let s1 = stage1Mask[i]
+                                                    let oS = max(outerSilky[i], 1e-4)
+                                                    var fgKeep = min(1.0, max(0.0, activeMask[i] / oS))
+                                                    if inBrowBand, let dbArr = dbStage2 {
+                                                        let smV = strandMatchForLock?[i] ?? 0.0
+                                                        let hkV = hairKeepForLock?[i] ?? 1.0
+                                                        let sfH = sfHairS2?[i] ?? 0.0
+                                                        let biH = biHairS2?[i] ?? 0.0
+                                                        let dbV = dbArr[i]
+                                                        // 1) Crisp 512px Hair-Only Keep (1 = clean brow/skin, 0 = crisp hair strand ON TOP!)
+                                                        let pureHair = max(1.0 - hkV, max(sfH * 0.90, max(biH * 0.85, smV)))
+                                                        let ht = min(max((pureHair - 0.24) / 0.34, 0.0), 1.0)
+                                                        let hairOnlyKeep = 1.0 - (ht * ht * (3.0 - 2.0 * ht))
+                                                        // Always let confirmed thin hair strands cut cleanly ON TOP of the brow
+                                                        if smV > 0.20 {
+                                                            fgKeep = min(fgKeep, hairOnlyKeep)
+                                                        } else if dbV > 0.10 && occSoft[i] > 0.12 {
+                                                            // Confirmed eyebrow pixel & NOT blocked by a solid hand/phone (occSoft > 0.12):
+                                                            // bypass XSeg 15px halo completely and trust hairOnlyKeep directly!
+                                                            let bwT = min(max((dbV - 0.10) / 0.22, 0.0), 1.0)
+                                                            let bwW = bwT * bwT * (3.0 - 2.0 * bwT)
+                                                            let targetKeep = fgKeep * (1.0 - bwW) + hairOnlyKeep * bwW
+                                                            if targetKeep > fgKeep { fgKeep = targetKeep }
                                                         }
                                                     }
+                                                    finalMask[i] = s1 * fgKeep
                                                 }
-                                                finalMask[i] = s1 * fgKeep
                                             }
 
                                             // [v24.11] True Zero-Resample Native 1080p Teeth & Inner-Lip Passthrough right before PasteBack:
