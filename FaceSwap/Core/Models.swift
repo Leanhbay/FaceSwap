@@ -250,6 +250,68 @@ final class HyperSwapper {
         }
     }
 
+    /// [v27.4] True FaceFusion 512x512 Pixel Boost (2x2 Interleaved Sub-Pixel Unshuffle -> 4x HyperSwap 1C -> Shuffle):
+    /// Quadruples native swap resolution (256x256 -> 512x512) for razor-sharp eyes, brows, nose & skin micro-detail
+    /// with ZERO extra model RAM and ZERO tile seams (every 256x256 pass sees the full global face!).
+    func swapPixelBoost512(targetPlanarRGB512 rgb512: [Float]) throws -> (face512: [Float], aiMask256: [Float]?) {
+        let s512 = 512
+        let p512 = s512 * s512
+        let s256 = Self.faceSize
+        let p256 = s256 * s256
+        guard rgb512.count >= p512 * 3 else { throw ModelError.badIO("hyperswap pixelboost512 input") }
+
+        var subIn = [Float](repeating: 0, count: p256 * 3)
+        var out512 = [Float](repeating: 0, count: p512 * 3)
+        var maskAccum: [Float]? = nil
+        var maskCount: Float = 0
+
+        for oy in 0..<2 {
+            for ox in 0..<2 {
+                // Implode 512x512 -> 256x256 interleaved sub-grid (oy, ox)
+                for c in 0..<3 {
+                    let srcBase = c * p512
+                    let dstBase = c * p256
+                    for y in 0..<s256 {
+                        let sy = (y << 1) + oy
+                        let sRow = srcBase + sy * s512 + ox
+                        let dRow = dstBase + y * s256
+                        for x in 0..<s256 {
+                            subIn[dRow + x] = rgb512[sRow + (x << 1)]
+                        }
+                    }
+                }
+                let (subFace, subMask) = try swap(targetPlanarRGB: subIn)
+                // Explode 256x256 swapped sub-grid back into native 512x512
+                for c in 0..<3 {
+                    let srcBase = c * p256
+                    let dstBase = c * p512
+                    for y in 0..<s256 {
+                        let dy = (y << 1) + oy
+                        let sRow = srcBase + y * s256
+                        let dRow = dstBase + dy * s512 + ox
+                        for x in 0..<s256 {
+                            out512[dRow + (x << 1)] = subFace[sRow + x]
+                        }
+                    }
+                }
+                if let sm = subMask, sm.count == p256 {
+                    if maskAccum == nil {
+                        maskAccum = sm
+                    } else {
+                        for i in 0..<p256 { maskAccum![i] += sm[i] }
+                    }
+                    maskCount += 1.0
+                }
+            }
+        }
+        if maskCount > 1.0, var ma = maskAccum {
+            let inv = 1.0 / maskCount
+            for i in 0..<p256 { ma[i] *= inv }
+            maskAccum = ma
+        }
+        return (out512, maskAccum)
+    }
+
     /// `targetPlanarRGB` is in [0...1], 256*256*3.
     /// Returns `(swappedPlanarRGB [0...1], optional AI occlusion mask [0...1] of size 256*256)`.
     func swap(targetPlanarRGB rgb: [Float]) throws -> (face: [Float], aiMask: [Float]?) {

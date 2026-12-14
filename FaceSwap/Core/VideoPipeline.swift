@@ -177,7 +177,8 @@ final class TargetTracker {
         lastRollRad = targets.map { _ -> CGFloat? in nil }
         kalmanBoxes = targets.map { _ in KalmanBox2D() }
         // [v26.0] Tighter One-Euro cutoff (1.15 / 0.18) suppresses 1.5-2.5px SCRFD eye-landmark jitter during blinks/hair occlusion
-        euroFilters = targets.map { _ in FSOneEuroFilterBridge(pointCount: 5, minCutoff: 1.15, beta: 0.18) }
+        // [v27.4] Anti-Blink-Jitter One-Euro Filter: prevents 1.5-3px SCRFD eye-center drop on blinks from shifting eyes/brows/cheeks!
+        euroFilters = targets.map { _ in FSOneEuroFilterBridge(pointCount: 5, minCutoff: 0.85, beta: 0.065) }
         landmarkHistory3 = targets.map { _ in [] }
         misses = targets.map { _ in 0 }
         embeddings = targets.map { $0.embedding }
@@ -1246,7 +1247,7 @@ final class VideoPipeline {
                                     let runSegFormer = masker.hasSegFormer && (options.bisenetRegion || options.xsegOcclusion || options.keepOriginalEyebrows)
                                     // [v27.2] Native 512x512 1080p HD warp for SegFormer-B0 & BiSeNet-18 so 2-3px hair strands & brow edges are NEVER blurred by 256px upscale!
                                     let origSnap512: [Float]? = {
-                                        guard (runBi || runSegFormer),
+                                        guard (runBi || runSegFormer || speedMode != .turbo),
                                               let to512HD = FaceAlign.weightedSimilarity(from: m.smoothPoints, to: FaceAlign.template(size: 512), mouthOpenRatio: mouthOpenRatio5) else { return nil }
                                         var hd512 = [Float](repeating: 0, count: 512 * 512 * 3)
                                         ImageOps.warpToFace(base: UnsafePointer(ptr), srcWidth: outW, srcHeight: outH, srcBPR: bpr,
@@ -1314,7 +1315,29 @@ final class VideoPipeline {
                                     // the source lash body and left a pale gap below tall lash tips!). Instead, preserve 100% full lash density
                                     // into HyperSwap 1A and seal XSeg/Selfie lash-tip holes cleanly in the upper-eyelid mask lock below.
 
+                                    // [v27.4] Scene-Locked True 512x512 Pixel Boost (HyperSwap 1C 2x2 Interleaved Sub-Pixel):
+                                    // Quadruples real facial-feature detail (eyes, brows, nose, lips) with 0 MB extra model RAM!
+                                    let faceMaxDimPre = max(m.face.box.width, m.face.box.height)
+                                    let wantPB512: Bool = {
+                                        if let locked = use512State[m.targetIndex] { return locked }
+                                        let v: Bool
+                                        switch speedMode {
+                                        case .turbo:        v = false
+                                        case .balanced:     v = (faceMaxDimPre >= 260.0)
+                                        case .ultraQuality: v = (faceMaxDimPre >= 180.0)
+                                        }
+                                        use512State[m.targetIndex] = v
+                                        return v
+                                    }()
+                                    var usedPixelBoost512 = false
+                                    var pbFace512: [Float]? = nil
                                     let swapRes256: ([Float], [Float]?)? = {
+                                        if wantPB512, !hSwap.isReSwapper, let hd512 = origSnap512,
+                                           let pb = try? hSwap.swapPixelBoost512(targetPlanarRGB512: hd512) {
+                                            usedPixelBoost512 = true
+                                            pbFace512 = pb.face512
+                                            return ([], pb.aiMask256)
+                                        }
                                         if let ok = try? hSwap.swap(targetPlanarRGB: swapInput256) { return ok }
                                         guard let prev = prevFaceCache[m.targetIndex] else { return nil }
                                         if prev.count == 256 * 256 * 3 { return (prev, nil) }
@@ -1411,18 +1434,27 @@ final class VideoPipeline {
                                         }
                                         let allow512Enhancer = (speedMode != .turbo) && ((enhancer?.inputSize ?? 256) <= 256 || next512)
                                         let visScale = min(1.0, max(0.0, (preVis - 0.12) / 0.12))
-                                        let effectiveGpenWeight: Float = allow512Enhancer ? (options.enhancerBlend * visScale) : 0.0
+                                        let rawGpenW: Float = allow512Enhancer ? (options.enhancerBlend * visScale) : 0.0
+                                        // [v27.4] When native 512x512 Pixel Boost already rendered crisp facial features,
+                                        // keep GPEN-512 blend gentle (<= 0.32) so pores sharpen WITHOUT altering source facial identity!
+                                        let effectiveGpenWeight: Float = usedPixelBoost512 ? min(rawGpenW, 0.32) : rawGpenW
                                         var activeOrig = orig256
                                         var activeMask = mask
                                         var activeOuterMask = outerMask256
                                         var activeOccMask = occMask256
                                         var activeToFace = to256
-                                        // [v22.4] Bypass LivePortrait on tight ArcFace 256 crops during normal video swap:
-                                        // LivePortrait is trained on 2.3x wide head crops; running it on tight 1.0x ArcFace crops
-                                        // caused pinched/blurry double-lip edges, left-temple dark smudge, and dark cheek/chin rims!
-                                        // HyperSwap 1A Pure FP16 + applyEyelidClosureSync already transfers 1:1 natural expressions cleanly.
+                                        if usedPixelBoost512, let f512 = pbFace512, let hd512 = origSnap512 {
+                                            face = f512
+                                            outSize = 512
+                                            activeOrig = hd512
+                                            activeToFace = FaceAlign.weightedSimilarity(from: m.smoothPoints, to: FaceAlign.template(size: 512), mouthOpenRatio: mouthOpenRatio5) ?? to256
+                                            activeMask = FaceFusionMasker.resizeMask(mask, fromSize: 256, toSize: 512)
+                                            activeOuterMask = FaceFusionMasker.resizeMask(outerMask256, fromSize: 256, toSize: 512)
+                                            activeOccMask = FaceFusionMasker.resizeMask(occMask256, fromSize: 256, toSize: 512)
+                                        }
+                                        // [v22.4] Bypass LivePortrait on tight ArcFace 256 crops during normal video swap.
                                         // Keep LivePortrait active ONLY when user explicitly uses manual Face Editor sliders.
-                                        if speedMode != .turbo, let expRestorer = expressionRestorer, options.faceEditor.isActive {
+                                        if !usedPixelBoost512, speedMode != .turbo, let expRestorer = expressionRestorer, options.faceEditor.isActive {
                                             face = expRestorer.restore(origPlanarRGB: orig256,
                                                                        swappedPlanarRGB: face,
                                                                        size: 256,
@@ -1432,11 +1464,10 @@ final class VideoPipeline {
                                                                        editor: options.faceEditor)
                                         }
                                         if let cf = codeFormer, effectiveGpenWeight > 0.05,
-                                           let res = try? cf.restore(face: face, srcSize: 256, fidelity: options.codeFormerFidelity, blend: effectiveGpenWeight) {
+                                           let res = try? cf.restore(face: face, srcSize: outSize, fidelity: options.codeFormerFidelity, blend: effectiveGpenWeight) {
                                             face = res.pixels
-                                            outSize = res.size
-                                            if outSize == 512 {
-                                                // [v24.10] Native 512x512 HD warp directly from full-res frame `ptr` (2x sharper teeth, lips, hair & skin!)
+                                            if res.size == 512 && outSize != 512 {
+                                                outSize = 512
                                                 activeToFace = FaceAlign.weightedSimilarity(from: m.smoothPoints, to: FaceAlign.template(size: 512), mouthOpenRatio: mouthOpenRatio5) ?? to256
                                                 activeOrig = [Float](repeating: 0, count: 512 * 512 * 3)
                                                 ImageOps.warpToFace(base: UnsafePointer(ptr), srcWidth: outW, srcHeight: outH, srcBPR: bpr,
@@ -1446,11 +1477,12 @@ final class VideoPipeline {
                                                 activeOccMask = FaceFusionMasker.resizeMask(occMask256, fromSize: 256, toSize: 512)
                                             }
                                         } else if let enh = enhancer, effectiveGpenWeight > 0.05,
-                                           let res = try? enh.enhance(face: face, srcSize: 256, weight: effectiveGpenWeight),
+                                           let res = try? enh.enhance(face: face, srcSize: outSize, weight: effectiveGpenWeight),
                                            (res.size == 256 || res.size == 512) {
+                                            let prevOutSize = outSize
                                             face = res.pixels
                                             outSize = res.size
-                                            if outSize == 512 {
+                                            if outSize == 512 && prevOutSize != 512 {
                                                 // [v24.10] Native 512x512 HD warp directly from full-res frame `ptr` (2x sharper teeth, lips, hair & skin!)
                                                 activeToFace = FaceAlign.weightedSimilarity(from: m.smoothPoints, to: FaceAlign.template(size: 512), mouthOpenRatio: mouthOpenRatio5) ?? to256
                                                 activeOrig = [Float](repeating: 0, count: 512 * 512 * 3)
@@ -1504,7 +1536,7 @@ final class VideoPipeline {
                                         }
                                         // [04] MKL 3x3 Covariance Color Transfer (handles neon / colored lights)
                                         if options.mklColorTransfer && options.colorMatch {
-                                            CinemaVFXEngine.applyMKLColorTransfer(orig: activeOrig, gen: &face, mask: activeMask, size: outSize, blend: 0.38)
+                                            CinemaVFXEngine.applyMKLColorTransfer(orig: activeOrig, gen: &face, mask: activeMask, size: outSize, blend: 0.28)
                                         }
                                         // [v24.0] Bypass 2.5D cast-shadow relighting on 256->512 video swap:
                                         // prevents dark hair next to blushed cheeks from pulling outer cheek skin into a muddy gray shadow!
@@ -1882,7 +1914,7 @@ final class VideoPipeline {
                                                 // + fast eye/mouth sharpness restore so blinks & talking never ghost!
                                                 let rawBeforeFlow = face
                                                 metalProcessor.opticalFlowStabilize(current: &face, previous: prev, currOrig: activeOrig, prevOrig: prevO, size: outSize, alpha: 0.44)
-                                                CinemaVFXEngine.restoreEyesMouthSharpnessAfterFlow(raw: rawBeforeFlow, stabilized: &face, size: outSize, eyeBrowMask: masker.lastBrowEyeMask512)
+                                                CinemaVFXEngine.restoreEyesMouthSharpnessAfterFlow(raw: rawBeforeFlow, stabilized: &face, size: outSize, eyeBrowMask: masker.lastBrowEyeMask512, currOrig: activeOrig, prevOrig: prevO)
                                             } else {
                                                 ImageOps.perPartTemporalStabilize(current: &face, previous: prev, size: outSize)
                                             }
@@ -2203,16 +2235,18 @@ final class VideoPipeline {
                                                         let pureHair = max(1.0 - hkV, max(sfH * 0.90, max(biH * 0.85, smV)))
                                                         let ht = min(max((pureHair - 0.24) / 0.34, 0.0), 1.0)
                                                         let hairOnlyKeep = 1.0 - (ht * ht * (3.0 - 2.0 * ht))
-                                                        // Always let confirmed thin hair strands cut cleanly ON TOP of the brow
-                                                        if smV > 0.20 {
-                                                            fgKeep = min(fgKeep, hairOnlyKeep)
-                                                        } else if dbV > 0.10 && occSoft[i] > 0.12 {
-                                                            // Confirmed eyebrow pixel & NOT blocked by a solid hand/phone (occSoft > 0.12):
-                                                            // bypass XSeg 15px halo completely and trust hairOnlyKeep directly!
-                                                            let bwT = min(max((dbV - 0.10) / 0.22, 0.0), 1.0)
+                                                        // [v27.4] Dual-Parser Hair Consensus inside confirmed eyebrow pixels (dbV > 0.10):
+                                                        // Prevents warm hair near the right eyebrow tail from carving a shifted dark notch into the brow!
+                                                        let parserHairConfirmed = (sfH > 0.35 && biH > 0.28) || ((1.0 - hkV) > 0.65 && (sfH > 0.25 || biH > 0.25))
+                                                        if dbV > 0.10 && occSoft[i] > 0.12 {
+                                                            // Inside confirmed eyebrow: ONLY allow hair cutout when parsers agree it is genuine hair!
+                                                            let safeKeep: Float = parserHairConfirmed ? hairOnlyKeep : 1.0
+                                                            let bwT = min(max((dbV - 0.10) / 0.20, 0.0), 1.0)
                                                             let bwW = bwT * bwT * (3.0 - 2.0 * bwT)
-                                                            let targetKeep = fgKeep * (1.0 - bwW) + hairOnlyKeep * bwW
+                                                            let targetKeep = fgKeep * (1.0 - bwW) + safeKeep * bwW
                                                             if targetKeep > fgKeep { fgKeep = targetKeep }
+                                                        } else if smV > 0.24 {
+                                                            fgKeep = min(fgKeep, hairOnlyKeep)
                                                         }
                                                     }
                                                     finalMask[i] = s1 * fgKeep

@@ -654,13 +654,16 @@ enum ImageOps {
             return sqrt(best2)
         }
 
-        // 1. [v24.12] Tight silky feather (4.5px) around lip border — NEVER stamps orig's gray perioral shadow onto gen skin!
+        // 1. [v27.4] Zero-Double-Lip Perioral Eraser + Silky Lip Border:
+        //    Expands search box vertically (up to max(11px, 0.42*mouthH)) so any fuller/taller swapped source lip
+        //    overhanging outside outerLipPolygon is cleanly erased back to tone-matched perioral skin!
         let featherRad = max(3.8, min(6.2, Float(size) * 0.0105))
+        let overhangRad = max(11.0, min(22.0, mouthH * 0.42))
         let expandCorner = max(12.0, mouthW * 0.26)
         let bx0 = max(2, Int(minX - expandCorner - featherRad - 2))
         let bx1 = min(size - 3, Int(maxX + expandCorner + featherRad + 2))
-        let by0 = max(2, Int(minY - featherRad - 4))
-        let by1 = min(size - 3, Int(maxY + featherRad + 4))
+        let by0 = max(2, Int(minY - overhangRad - 3))
+        let by1 = min(size - 3, Int(maxY + overhangRad + 3))
 
         var oSkinR: Float = 0, oSkinG: Float = 0, oSkinB: Float = 0
         var gSkinR: Float = 0, gSkinG: Float = 0, gSkinB: Float = 0
@@ -701,10 +704,10 @@ enum ImageOps {
         let skinShiftG: Float = skinCnt > 6 ? min(max((gSkinG - oSkinG) / skinCnt, -0.09), 0.09) : 0.0
         let skinShiftB: Float = skinCnt > 6 ? min(max((gSkinB - oSkinB) / skinCnt, -0.09), 0.09) : 0.0
 
-        // [v24.12] Subtle 18% outer-lip tint harmonization (fades to 0 near inner lip edge for zero color-step noise on 1080p teeth!)
-        let lipShiftR: Float = lipCnt > 6 ? min(max(((gLipR - oLipR) / lipCnt) * 0.18, -0.028), 0.028) : 0.0
-        let lipShiftG: Float = lipCnt > 6 ? min(max(((gLipG - oLipG) / lipCnt) * 0.18, -0.028), 0.028) : 0.0
-        let lipShiftB: Float = lipCnt > 6 ? min(max(((gLipB - oLipB) / lipCnt) * 0.18, -0.028), 0.028) : 0.0
+        // [v27.4] Keep native video lip color 1:1 (0% swap lipShift) so carveNativeInnerMouthMask & border match with ZERO green/pink seam!
+        let lipShiftR: Float = 0.0
+        let lipShiftG: Float = 0.0
+        let lipShiftB: Float = 0.0
 
         let oSkinL: Float = skinCnt > 6 ? (0.299 * oSkinR + 0.587 * oSkinG + 0.114 * oSkinB) / skinCnt : 0.55
 
@@ -738,8 +741,9 @@ enum ImageOps {
                 let dRC = hypot((px - (rcX + cornerClearRx * 0.22)) / cornerClearRx, (py - rcY) / cornerClearRy)
                 let dc = min(dLC, dRC)
                 let inLipFeather = (distOut < solidMargin + featherRad)
+                let inOverhangZone = (!inside && distOut < overhangRad)
                 let inCornerZone = (!inside && dc < 1.0)
-                if !inLipFeather && !inCornerZone { continue }
+                if !inLipFeather && !inOverhangZone && !inCornerZone { continue }
 
                 let idx = row + x
                 let or = orig[idx], og = orig[plane + idx], ob = orig[2 * plane + idx]
@@ -781,6 +785,24 @@ enum ImageOps {
                             tr = min(1.0, tr * effLift)
                             tg = min(1.0, tg * effLift)
                             tb = min(1.0, tb * effLift)
+                        }
+                    }
+
+                    // [v27.4] Outer Source-Lip Overhang Eraser: wipes 100% of fuller swapped source lip rim
+                    // sticking out above upper lip or below lower lip (eliminates double-lip overlap completely!)
+                    if inOverhangZone {
+                        let gRed = gr - (gg * 0.55 + gb * 0.45)
+                        let tRed = tr - (tg * 0.55 + tb * 0.45)
+                        let redExcess = gRed - tRed
+                        let lumDrop = tLum - gLum
+                        if redExcess > 0.018 || lumDrop > 0.022 {
+                            let rt = min(max((redExcess - 0.018) / 0.042, 0.0), 1.0)
+                            let lt = min(max((lumDrop - 0.022) / 0.045, 0.0), 1.0)
+                            let st = max(rt, lt)
+                            let envT = 1.0 - min(max((distOut - solidMargin) / max(2.0, overhangRad - solidMargin), 0.0), 1.0)
+                            let envS = envT * envT * (3.0 - 2.0 * envT)
+                            let overW = (st * st * (3.0 - 2.0 * st)) * envS
+                            w = max(w, overW)
                         }
                     }
 
@@ -1630,11 +1652,13 @@ enum ImageOps {
                 let px = Float(x) + 0.5
                 let lx = x - bx0
 
-                // Keep outer mouth corners (u < 0.15 or u > 0.85) at 0% carve so corner-dot eraser stays 100% locked!
+                // [v27.4] Only apply cornerGuard to inner-mouth teeth carving (!useVideoMouth);
+                // in useVideoMouth == true, carve the FULL outerLipPolygon smoothly including both mouth corners
+                // (eliminates the discontinuous step jump at u=0.15 / u=0.85!).
                 let u = min(max((px - outMinX) / mouthW, 0.0), 1.0)
                 let cL = min(max((u - 0.15) / 0.09, 0.0), 1.0)
                 let cR = min(max((0.85 - u) / 0.09, 0.0), 1.0)
-                let cornerGuard = min(cL * cL * (3.0 - 2.0 * cL), cR * cR * (3.0 - 2.0 * cR))
+                let cornerGuard = useVideoMouth ? Float(1.0) : min(cL * cL * (3.0 - 2.0 * cL), cR * cR * (3.0 - 2.0 * cR))
                 if cornerGuard <= 0.01 { continue }
 
                 let insideIn = pointInPoly(px, py, innerLipPolygon)

@@ -1533,13 +1533,18 @@ extension CinemaVFXEngine {
     static func restoreEyesMouthSharpnessAfterFlow(raw: [Float],
                                                    stabilized: inout [Float],
                                                    size: Int,
-                                                   eyeBrowMask: [Float]? = nil) {
+                                                   eyeBrowMask: [Float]? = nil,
+                                                   currOrig: [Float]? = nil,
+                                                   prevOrig: [Float]? = nil) {
         let plane = size * size
         guard size >= 128, raw.count == plane * 3, stabilized.count == plane * 3 else { return }
         let invS = 1.0 / Float(size)
-        // [v27.3] Full Orbital Eye & Upper-Eyelid Flow-Bypass (y: 0.30..0.49, flat-top 0.96):
-        // Restores 96% crisp current-frame swapped eyes & eyelids on BOTH open and closed-eye frames
-        // so opticalFlowStabilize NEVER smears open eyes from the previous frame onto a blink!
+        let hasOrigDelta = (currOrig?.count == plane * 3 && prevOrig?.count == plane * 3)
+        // [v27.4] Motion-Adaptive Eye-Velocity Flow Bypass:
+        // - Steady open or steady closed eyes (origDelta < 0.024): keep temporal flow stabilization (w = 0.28)
+        //   so 1-frame HyperSwap lighting/eyelid flicker is completely eliminated!
+        // - Actively blinking/moving eyelids (origDelta 0.024..0.085): smoothly ramp up to w = 0.94
+        //   so blinks never ghost or smear open eyes onto closed eyelids!
         let yEye0 = Int(Float(size) * 0.30), yEye1 = min(size - 1, Int(Float(size) * 0.49))
         let xEye0 = Int(Float(size) * 0.20), xEye1 = min(size - 1, Int(Float(size) * 0.80))
         for y in yEye0...yEye1 {
@@ -1554,9 +1559,19 @@ extension CinemaVFXEngine {
                 let r2 = min(dL * dL + dy2, dR * dR + dy2)
                 if r2 >= 1.0 { continue }
                 let t = min(max((1.0 - r2) / 0.42, 0.0), 1.0)
-                let w = (t * t * (3.0 - 2.0 * t)) * 0.96
-                if w <= 0.01 { continue }
+                let env = t * t * (3.0 - 2.0 * t)
                 let idx = row + x
+                var motionBoost: Float = 0.72
+                if hasOrigDelta, let co = currOrig, let po = prevOrig {
+                    let cL = 0.299 * co[idx] + 0.587 * co[plane + idx] + 0.114 * co[2 * plane + idx]
+                    let pL = 0.299 * po[idx] + 0.587 * po[plane + idx] + 0.114 * po[2 * plane + idx]
+                    let dO = abs(cL - pL)
+                    let mt = min(max((dO - 0.024) / 0.060, 0.0), 1.0)
+                    let ms = mt * mt * (3.0 - 2.0 * mt)
+                    motionBoost = 0.28 + 0.66 * ms
+                }
+                let w = env * motionBoost
+                if w <= 0.01 { continue }
                 let invW = 1.0 - w
                 stabilized[idx]             = stabilized[idx]             * invW + raw[idx]             * w
                 stabilized[plane + idx]     = stabilized[plane + idx]     * invW + raw[plane + idx]     * w
