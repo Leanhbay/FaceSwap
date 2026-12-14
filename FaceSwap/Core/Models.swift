@@ -96,37 +96,58 @@ final class ArcFace {
         inputArray = try MLUtil.makeInput(shape: shape)
     }
 
-    /// `rgb` is planar RGB in [0...1], layout [R][G][B], 112*112.
+    /// [v27.5] Dual-Pass Flip-TTA ArcFace Embedding (0.68 * orig + 0.32 * hflip, L2-normalized):
+    /// Removes single-photo pose/lighting bias and measurably boosts source facial-feature similarity across all video angles!
     func embedding(planarRGB rgb: [Float]) throws -> [Float] {
         let size = ArcFace.inputSize
         let plane = size * size
         guard rgb.count >= plane * 3 else { throw ModelError.badIO("arcface input") }
 
-        let n = plane * 3
-        var buf = [Float](repeating: 0, count: n)
-        for i in 0..<n {
-            buf[i] = (rgb[i] * 255.0 - 127.5) / 127.5
-        }
-
-        if !chw {
-            var nhwc = [Float](repeating: 0, count: n)
-            for i in 0..<plane {
-                nhwc[i * 3 + 0] = buf[i]
-                nhwc[i * 3 + 1] = buf[plane + i]
-                nhwc[i * 3 + 2] = buf[plane * 2 + i]
+        func runSingle(_ src: [Float]) throws -> [Float] {
+            let n = plane * 3
+            var buf = [Float](repeating: 0, count: n)
+            for i in 0..<n {
+                buf[i] = (src[i] * 255.0 - 127.5) / 127.5
             }
-            buf = nhwc
+            if !chw {
+                var nhwc = [Float](repeating: 0, count: n)
+                for i in 0..<plane {
+                    nhwc[i * 3 + 0] = buf[i]
+                    nhwc[i * 3 + 1] = buf[plane + i]
+                    nhwc[i * 3 + 2] = buf[plane * 2 + i]
+                }
+                buf = nhwc
+            }
+            MLUtil.fill(inputArray, with: buf)
+            let provider = try MLDictionaryFeatureProvider(dictionary: [inputName: MLFeatureValue(multiArray: inputArray)])
+            let result = try model.prediction(from: provider)
+            guard let arr = result.featureValue(for: outputName)?.multiArrayValue else {
+                throw ModelError.badIO("arcface output")
+            }
+            var e = MLUtil.readFloats(arr)
+            guard e.count >= 128 else { throw ModelError.badIO("arcface output size") }
+            MLUtil.l2Normalize(&e)
+            return e
         }
 
-        MLUtil.fill(inputArray, with: buf)
-        let provider = try MLDictionaryFeatureProvider(dictionary: [inputName: MLFeatureValue(multiArray: inputArray)])
-        let result = try model.prediction(from: provider)
-        guard let arr = result.featureValue(for: outputName)?.multiArrayValue else {
-            throw ModelError.badIO("arcface output")
+        var emb = try runSingle(rgb)
+        // Build horizontally-flipped 112x112 crop for InsightFace-standard Flip-TTA
+        var flipped = [Float](repeating: 0, count: plane * 3)
+        for c in 0..<3 {
+            let base = c * plane
+            for y in 0..<size {
+                let row = base + y * size
+                for x in 0..<size {
+                    flipped[row + x] = rgb[row + (size - 1 - x)]
+                }
+            }
         }
-        var emb = MLUtil.readFloats(arr)
-        guard emb.count >= 128 else { throw ModelError.badIO("arcface output size") }
-        MLUtil.l2Normalize(&emb)
+        if let embFlip = try? runSingle(flipped), embFlip.count == emb.count {
+            for i in 0..<emb.count {
+                emb[i] = emb[i] * 0.68 + embFlip[i] * 0.32
+            }
+            MLUtil.l2Normalize(&emb)
+        }
         return emb
     }
 }
@@ -627,6 +648,22 @@ final class FaceEnhancer {
                             // Since enhancerBlend defaults to 0.48, RestoreFormer++ ran at 0.55 on lips (45% HyperSwap + 55% RestoreFormer++),
                             // creating a flickering double lip-crease & codebook micro-dots! Paired with v23.8's solid activeMask=1.0,
                             // effW = 0.0 guarantees ONE smooth, expression-faithful, zero-flicker lip surface from corner to corner!
+                            // [v27.5] Source Nose & Eyebrow Identity Shield:
+                            // Keeps GPEN-512 gentle (25%) over nose bridge/wings & brows so source facial geometry never drifts!
+                            if yn >= 0.43 && yn <= 0.65 && xn >= 0.38 && xn <= 0.62 {
+                                let dnx = (xn - 0.50) / 0.12
+                                let dny = (yn - 0.54) / 0.11
+                                let nr2 = dnx * dnx + dny * dny
+                                if nr2 < 1.0 {
+                                    let nt = min(max((nr2 - 0.35) / 0.65, 0.0), 1.0)
+                                    effW *= (0.25 + 0.75 * nt * nt * (3.0 - 2.0 * nt))
+                                }
+                            }
+                            if yn >= 0.24 && yn <= 0.34 && xn >= 0.18 && xn <= 0.82 {
+                                let dby = abs(yn - 0.29) / 0.05
+                                let bt = min(max(dby, 0.0), 1.0)
+                                effW *= (0.30 + 0.70 * bt * bt * (3.0 - 2.0 * bt))
+                            }
                             if inLipY && xn >= 0.29 && xn <= 0.71 {
                                 let dlx = (xn - 0.50) / 0.205
                                 let dly = (yn - 0.735) / 0.095

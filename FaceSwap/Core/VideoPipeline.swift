@@ -84,7 +84,7 @@ struct SwapOptions {
     var restoreEyes: Bool = false        // v16.5 Pure Identity: OFF by default so target eyes NEVER overwrite source eyes!
     var restoreEyesBlend: Float = 0.12   // Gentle catchlight blend when manually enabled
     var contourMask: Bool = true         // Vision 76-point jawline/cheek/chin polygon mask
-    var textureTransfer: Float = 0.14    // v16.5 Pure Identity: subtle skin pore realism without ghosting target eyelids/lips
+    var textureTransfer: Float = 0.07    // [v27.5] Max Source Identity: crisp skin pores without bleeding target wrinkles/eye-shading!
     var laplacianBlend: Bool = true      // True 3-Level Laplacian Pyramid Multi-Band Blending
     var opticalFlowSmooth: Bool = true   // Motion-compensated optical-flow temporal consistency
     var twoPassTracking: Bool = true     // [v9.4] Two-Pass Bidirectional Zero-Phase Tracking & Gap Bridging
@@ -1536,7 +1536,7 @@ final class VideoPipeline {
                                         }
                                         // [04] MKL 3x3 Covariance Color Transfer (handles neon / colored lights)
                                         if options.mklColorTransfer && options.colorMatch {
-                                            CinemaVFXEngine.applyMKLColorTransfer(orig: activeOrig, gen: &face, mask: activeMask, size: outSize, blend: 0.28)
+                                            CinemaVFXEngine.applyMKLColorTransfer(orig: activeOrig, gen: &face, mask: activeMask, size: outSize, blend: 0.22)
                                         }
                                         // [v24.0] Bypass 2.5D cast-shadow relighting on 256->512 video swap:
                                         // prevents dark hair next to blushed cheeks from pulling outer cheek skin into a muddy gray shadow!
@@ -1571,7 +1571,7 @@ final class VideoPipeline {
                                             CinemaVFXEngine.apply3DSphericalHarmonicsRelight(
                                                 orig: activeOrig, gen: &face, mask: activeMask,
                                                 meshPoints: lm.points, zDepths: lm.zDepths,
-                                                size: outSize, meshScale: meshScale, strength: 0.25
+                                                size: outSize, meshScale: meshScale, strength: 0.14
                                             )
                                         }
                                         // [08] & [09] Per-Part Lip Grading + Layered Makeup Preservation (only when enabled)
