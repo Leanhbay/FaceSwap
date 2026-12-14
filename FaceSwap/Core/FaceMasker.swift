@@ -402,7 +402,8 @@ final class FaceFusionMasker {
                                     bhp?[i] = hairProb
                                     if bestC == 2 || bestC == 3 {
                                         bep?[i] = 1.0
-                                        bop?[i] = (hairProb < 0.25) ? browProb : 0.0
+                                        let biHairFade = 1.0 - min(max((hairProb - 0.24) / 0.34, 0.0), 1.0)
+                                        bop?[i] = browProb * biHairFade
                                     } else if bestC == 4 || bestC == 5 {
                                         bep?[i] = 1.0
                                     }
@@ -495,7 +496,8 @@ final class FaceFusionMasker {
                 rawBiHair[i] = hairProb
                 if bestC == 2 || bestC == 3 {
                     rawBrowEye[i] = 1.0
-                    rawBrowOnly[i] = (hairProb < 0.25) ? browProb : 0.0
+                    let biHairFade = 1.0 - min(max((hairProb - 0.24) / 0.34, 0.0), 1.0)
+                    rawBrowOnly[i] = browProb * biHairFade
                 } else if bestC == 4 || bestC == 5 {
                     rawBrowEye[i] = 1.0
                 }
@@ -1276,21 +1278,21 @@ final class FaceFusionMasker {
                     }
 
                     if browW > 0.05 {
-                        let biHairT = min(max((biHair - 0.18) / 0.26, 0.0), 1.0)
-                        // [v27.1] Separate true hair-on-brow (direct parser hair or RGB hair-color strand) from mere proximity above brow!
-                        let directHairCue = max(biHairT, strandProb)
-                        let hairCue = max(connW * 0.65, directHairCue)
+                        // [v27.2] Strand-Priority Hair/Brow Separation:
+                        // If RGB-chroma strand matcher (strandProb > 0.18) OR direct hair parser (biHair > 0.24) sees real hair,
+                        // keep loThresh/hiThresh crisp (0.19..0.42) so thin 3px bangs crossing the brow NEVER flicker or blur!
+                        // Only shield against blurry hair_segmenter halo when pixel is genuinely NOT hair-colored.
+                        let biHairT = min(max((biHair - 0.16) / 0.22, 0.0), 1.0)
+                        let strandT = min(max((strandProb - 0.12) / 0.22, 0.0), 1.0)
+                        let hairCue = max(connW * 0.72, max(biHairT, strandT))
 
                         let effBrowW = browW * (1.0 - hairCue)
                         let biBrow = browOnlyArr?[i] ?? 0.0
-                        // [v27.1] Dual-Parser Brow-Tail Halo Shield: when SegFormer+BiSeNet confirm eyebrow (biBrow > 0.20)
-                        // AND pixel is NOT confirmed hair (biHair < 0.34, strandProb < 0.20), block blurry hair_segmenter
-                        // halo from slicing a smudged notch into the outer eyebrow tail during head turns!
-                        let notHairGate = max(0.0, 1.0 - max(biHair / 0.34, strandProb / 0.20))
-                        let unoccBrowShield = (biBrow > 0.20 && notHairGate > 0.0) ? min(1.0, biBrow * 1.25) * notHairGate : 0.0
+                        let notHairGate = max(0.0, 1.0 - max(biHair / 0.26, strandProb / 0.16))
+                        let unoccBrowShield = (biBrow > 0.22 && notHairGate > 0.0) ? min(1.0, biBrow * 1.15) * notHairGate : 0.0
 
-                        loThresh = 0.19 + effBrowW * 0.28 + unoccBrowShield * 0.30
-                        hiThresh = 0.42 + effBrowW * 0.20 + unoccBrowShield * 0.30
+                        loThresh = 0.19 + effBrowW * 0.20 + unoccBrowShield * 0.24
+                        hiThresh = 0.42 + effBrowW * 0.16 + unoccBrowShield * 0.22
                     }
                 }
 
@@ -1375,7 +1377,10 @@ final class FaceFusionMasker {
             if bestC == 1 || bestC == 2 || (bestC == 9 && pGlass > 0.62) { pFace = min(pFace, 0.06) }
             rawFace[i] = pFace
             rawHair[i] = pHair
-            rawBrow[i] = (pHair < 0.25) ? pBrow : 0.0
+            // [v27.2] Smoothly attenuate brow probability in heavy hair instead of hard-zeroing at pHair >= 0.25,
+            // preserving outer eyebrow tails under 128x128 SegFormer hair-halo spill!
+            let hairFade = 1.0 - min(max((pHair - 0.24) / 0.34, 0.0), 1.0)
+            rawBrow[i] = pBrow * hairFade
             rawEye[i] = pEye
             rawGlasses[i] = pGlass
         }

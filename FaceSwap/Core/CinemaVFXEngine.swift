@@ -1818,8 +1818,9 @@ extension CinemaVFXEngine {
                     meshClosure = min(1.0, max(0.0, (0.205 - ear) / 0.115))
                     cx = min(max(Float(p0.x + p8.x) * 0.5 * invS, 0.18), 0.82)
                     cy = min(max(Float(p0.y + p8.y) * 0.5 * invS, 0.22), 0.62)
-                    rx = min(max(w * invS * 0.78, 0.090), 0.168)
-                    ry = min(max(w * invS * 0.44, 0.048), 0.082)
+                    // [v27.2] Tight lash-slit envelope: only cover upper lashline & slit, never upper lid eyeshadow/skin!
+                    rx = min(max(w * invS * 0.64, 0.075), 0.132)
+                    ry = min(max(w * invS * 0.28, 0.032), 0.052)
                 }
             }
 
@@ -1840,8 +1841,8 @@ extension CinemaVFXEngine {
                     if meshClosure == nil {
                         cx = min(max((minX + maxX) * 0.5 * invS, 0.18), 0.82)
                         cy = min(max((minY + maxY) * 0.5 * invS, 0.22), 0.62)
-                        rx = min(max(w * invS * 0.72, 0.085), 0.145)
-                        ry = min(max(w * invS * 0.46, 0.048), 0.082)
+                        rx = min(max(w * invS * 0.62, 0.075), 0.130)
+                        ry = min(max(w * invS * 0.30, 0.032), 0.052)
                     }
                 }
             }
@@ -1929,7 +1930,9 @@ extension CinemaVFXEngine {
                         var closureW = rawClose * rawClose * (3.0 - 2.0 * rawClose)
                         // [v20.7] Temporal closure smoothing prevents 1-frame eyelid threshold flicker
                         closureW = Self.smoothEyelidClosureState(targetIndex: targetIndex, eyeIndex: eyeIdx, raw: closureW)
-                        if closureW <= 0.05 { continue }
+                        // [v27.2] Only sync closed lashes when eye is genuinely closing/closed (>0.32), avoiding half-blink identity flash!
+                        if closureW <= 0.32 { continue }
+                        let effClosure = (closureW - 0.32) / 0.68
 
                         // 3. [v23.5] Gentle bounded additive skin-tone match (NEVER 1.38x multiplicative boost that flashes under-eye bags!)
                         let shiftR = min(max(gRingR - oRingR, -0.075), 0.075)
@@ -1983,8 +1986,10 @@ extension CinemaVFXEngine {
 
                                 let env = min(1.0, max(0.0, (1.0 - r2) / 0.50))
                                 let smoothEnv = env * env * (3.0 - 2.0 * env) * lowerBagProtect
-                                // [v26.3] Cap eyelid blend at 0.76 so closed lashes stay soft & natural (no thick black mascara bar!)
-                                let alpha = min(0.98, closureW * smoothEnv * m * 0.98)
+                                // [v27.2] Dark-lash weighted blend: keep swapped upper-lid skin steady (max 0.36) while closed lashes reach 0.64!
+                                let lashDarkness = 1.0 - skinToneW
+                                let targetCap: Float = 0.36 + 0.28 * lashDarkness
+                                let alpha = min(targetCap, effClosure * smoothEnv * m * targetCap)
                                 let invA = 1.0 - alpha
 
                                 gp[idx]             = gp[idx]             * invA + tr * alpha

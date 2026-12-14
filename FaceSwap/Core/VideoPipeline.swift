@@ -1243,6 +1243,16 @@ final class VideoPipeline {
                                     let motionMag = hypot(m.vx, m.vy)
                                     let canReuseBi = false // v17.5: Always run BiSeNet every frame in parallel on ANE (eliminates odd-frame cheek/chin seam!)
                                     let runBi = options.bisenetRegion && !canReuseBi
+                                    let runSegFormer = masker.hasSegFormer && (options.bisenetRegion || options.xsegOcclusion || options.keepOriginalEyebrows)
+                                    // [v27.2] Native 512x512 1080p HD warp for SegFormer-B0 & BiSeNet-18 so 2-3px hair strands & brow edges are NEVER blurred by 256px upscale!
+                                    let origSnap512: [Float]? = {
+                                        guard (runBi || runSegFormer),
+                                              let to512HD = FaceAlign.weightedSimilarity(from: m.smoothPoints, to: FaceAlign.template(size: 512), mouthOpenRatio: mouthOpenRatio5) else { return nil }
+                                        var hd512 = [Float](repeating: 0, count: 512 * 512 * 3)
+                                        ImageOps.warpToFace(base: UnsafePointer(ptr), srcWidth: outW, srcHeight: outH, srcBPR: bpr,
+                                                            dstToSrc: to512HD.inverse(), size: 512, out: &hd512)
+                                        return hd512
+                                    }()
                                     // [v20.5] Always run face_mesh_478 in parallel on ANE so BOTH 478-pt 3D mesh and Vision 76-pt drive eyelid closure!
                                     let runMesh478 = (landmarker68 != nil)
                                     // [v24.13] When 478-mesh native 1080p mouth cutout is available, do NOT let BiSeNet punch a blobby
@@ -1264,17 +1274,23 @@ final class VideoPipeline {
                                     if runBi {
                                         aneGroup.enter()
                                         aneQueue.async {
-                                            let biRes = masker.createRegionAndMouthMasks(origPlanarRGB: origSnap256, size: 256, preserveInnerMouth: keepMouth)
-                                            parBiRegion = biRes.region
-                                            parBiMouth = biRes.innerMouth
+                                            let biInput = origSnap512 ?? origSnap256
+                                            let biInSize = origSnap512 != nil ? 512 : 256
+                                            let biRes = masker.createRegionAndMouthMasks(origPlanarRGB: biInput, size: biInSize, preserveInnerMouth: keepMouth)
+                                            parBiRegion = biRes.region.map { $0.count == 256 * 256 ? $0 : FaceFusionMasker.resizeMask($0, fromSize: biInSize, toSize: 256) }
+                                            parBiMouth = biRes.innerMouth.map { $0.count == 256 * 256 ? $0 : FaceFusionMasker.resizeMask($0, fromSize: biInSize, toSize: 256) }
                                             aneGroup.leave()
                                         }
                                     }
-                                    // [v27.0] Concurrent SegFormer-B0 Transformer Face Parser (~7.5MB FP16 ANE) runs in parallel with BiSeNet-18!
-                                    if masker.hasSegFormer && (options.bisenetRegion || options.xsegOcclusion || options.keepOriginalEyebrows) {
+                                    // [v27.0/v27.2] Concurrent SegFormer-B0 Transformer Face Parser (~7.5MB FP16 ANE) fed native 512x512 HD crop!
+                                    if runSegFormer {
                                         aneGroup.enter()
                                         aneQueue.async {
-                                            parSegFormer = masker.runSegFormerFaceParsing(origPlanarRGB: origSnap256, size: 256)
+                                            let sfInput = origSnap512 ?? origSnap256
+                                            let sfInSize = origSnap512 != nil ? 512 : 256
+                                            if let sfOut = masker.runSegFormerFaceParsing(origPlanarRGB: sfInput, size: sfInSize) {
+                                                parSegFormer = (sfInSize == 256) ? sfOut : FaceFusionMasker.resizeMask(sfOut, fromSize: sfInSize, toSize: 256)
+                                            }
                                             aneGroup.leave()
                                         }
                                     } else if canReuseBi {
@@ -2138,7 +2154,8 @@ final class VideoPipeline {
                                             let dualBrow512 = masker.combinedBrowMask512()
                                             if let db512 = dualBrow512 {
                                                 let db = (outSize == 512) ? db512 : FaceFusionMasker.resizeMask(db512, fromSize: 512, toSize: outSize)
-                                                let dbSoft = FaceFusionMasker.boxBlurMask(FaceFusionMasker.dilateMask(db, size: outSize, radius: max(2, outSize / 180)), size: outSize, radius: max(2, outSize / 200))
+                                                // [v27.2] Wider Stage-1 brow tail lock (radius ~4px at 512px) prevents ellipse/contour dropoff on side turns!
+                                                let dbSoft = FaceFusionMasker.boxBlurMask(FaceFusionMasker.dilateMask(db, size: outSize, radius: max(3, outSize / 128)), size: outSize, radius: max(2, outSize / 180))
                                                 for i in 0..<stage1Mask.count {
                                                     if dbSoft[i] > stage1Mask[i] { stage1Mask[i] = min(1.0, dbSoft[i]) }
                                                 }
@@ -2182,14 +2199,18 @@ final class VideoPipeline {
                                                 var fgKeep = min(1.0, max(0.0, activeMask[i] / oS))
                                                 if let dbArr = dbStage2 {
                                                     let dbV = dbArr[i]
-                                                    if dbV > 0.16 && fgKeep < 0.98 {
-                                                        let sfH = sfHairS2?[i] ?? 0.0
-                                                        let biH = biHairS2?[i] ?? 0.0
-                                                        let smV = strandMatchForLock?[i] ?? 0.0
-                                                        // Confirmed eyebrow tail & NOT real hair strand -> lock fgKeep smoothly to 1.0!
-                                                        if sfH < 0.42 && biH < 0.42 && smV < 0.28 && occSharp[i] > 0.12 {
-                                                            let bt = min(max((dbV - 0.16) / 0.28, 0.0), 1.0)
-                                                            let hGate = 1.0 - max(max(sfH / 0.42, biH / 0.42), smV / 0.28)
+                                                    let smV = strandMatchForLock?[i] ?? 0.0
+                                                    let sfH = sfHairS2?[i] ?? 0.0
+                                                    let biH = biHairS2?[i] ?? 0.0
+                                                    // [v27.2] If 512px RGB-chroma strand detector confirms real hair strand crossing the brow, keep hair crisp ON TOP!
+                                                    if smV > 0.24 {
+                                                        let strandCut = 1.0 - min(1.0, (smV - 0.24) / 0.28)
+                                                        fgKeep = min(fgKeep, strandCut)
+                                                    } else if dbV > 0.12 && fgKeep < 0.98 {
+                                                        // Confirmed eyebrow tail & NOT real hair strand -> shield from blurry XSeg/HairSegmenter halo!
+                                                        if sfH < 0.48 && biH < 0.42 && occSharp[i] > 0.10 {
+                                                            let bt = min(max((dbV - 0.12) / 0.24, 0.0), 1.0)
+                                                            let hGate = 1.0 - max(max(sfH / 0.48, biH / 0.42), smV / 0.24)
                                                             let browSeal = (bt * bt * (3.0 - 2.0 * bt)) * max(0.0, hGate)
                                                             if browSeal > fgKeep { fgKeep = browSeal }
                                                         }
