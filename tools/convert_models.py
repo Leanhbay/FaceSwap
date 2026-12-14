@@ -1286,6 +1286,9 @@ def main():
     # 4b. MediaPipe Face Landmarker 478-Point 3D Mesh + 10 Iris Points (~2.5 MB FP16 ANE, ~2ms/frame!)
     try_optional_model(FACE_MESH_478_URLS, work / "face_mesh_478.onnx", out / "face_mesh_478.mlpackage", size=256, min_bytes=2_000_000, out_root=out, allow_fp32_fallback=False)
 
+    # 4c. [v27.5] 2DFAN4 68-Point 3D Facial Landmarker (~48 MB FP16 ANE) for side-angle identity alignment (45-75 deg!)
+    try_optional_model(FAN68_URLS, work / "2dfan4.onnx", out / "fan68.mlpackage", size=256, min_bytes=30_000_000, out_root=out, allow_fp32_fallback=False)
+
     # 5. SPAN Kendata x4 (~1 MB FP16 ANE — used for still photos & optional manual super-res)
     try_optional_model(SPAN_X4_URLS, work / "span_kendata_x4.onnx", out / "span_x4.mlpackage", size=128, min_bytes=500_000, out_root=out, expect_non_black=True)
 
