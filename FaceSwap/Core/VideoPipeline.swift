@@ -1340,13 +1340,36 @@ final class VideoPipeline {
                                             }
                                         }
                                         let cachedMouth256: [Float]? = parBiMouth
-                                        if let rm = parBiRegion {
+                                        // [v27.1] Blink-Safe Dual-Parser Consensus Fusion (SegFormer-B0 + BiSeNet-18):
+                                        // Inside the interior face (eyes/brows/nose/cheeks), if one parser momentarily glitches during a blink,
+                                        // the other parser holds the face rock-solid (max), while real hair/glasses (both low) still cut cleanly!
+                                        let validBi: [Float]? = {
+                                            guard let rm = parBiRegion, rm.count == occMask256.count else { return nil }
                                             let rmMean = rm.reduce(Float(0), +) / Float(max(1, rm.count))
-                                            if rmMean > 0.20 {
-                                                for i in 0..<occMask256.count { occMask256[i] = min(occMask256[i], rm[i]) }
+                                            return rmMean > 0.20 ? rm : nil
+                                        }()
+                                        let validSF: [Float]? = (parSegFormer?.count == occMask256.count) ? parSegFormer : nil
+                                        if let rm = validBi, let sf = validSF {
+                                            for y in 0..<256 {
+                                                let inInteriorY = (y >= 54 && y <= 200)
+                                                let row = y * 256
+                                                for x in 0..<256 {
+                                                    let i = row + x
+                                                    let rV = rm[i]
+                                                    let sV = sf[i]
+                                                    let fused: Float
+                                                    if inInteriorY && x >= 46 && x <= 210 {
+                                                        // Real occluder/hair -> both drop below 0.72; blink glitch -> one stays > 0.72
+                                                        fused = (min(rV, sV) < 0.25 && max(rV, sV) < 0.72) ? min(rV, sV) : max(rV, sV)
+                                                    } else {
+                                                        fused = min(rV, sV)
+                                                    }
+                                                    occMask256[i] = min(occMask256[i], fused)
+                                                }
                                             }
-                                        }
-                                        if let sf = parSegFormer, sf.count == occMask256.count {
+                                        } else if let rm = validBi {
+                                            for i in 0..<occMask256.count { occMask256[i] = min(occMask256[i], rm[i]) }
+                                        } else if let sf = validSF {
                                             for i in 0..<occMask256.count { occMask256[i] = min(occMask256[i], sf[i]) }
                                         }
                                         var mask = [Float](repeating: 0.0, count: 256 * 256)
@@ -1629,23 +1652,34 @@ final class VideoPipeline {
                                                     activeMask[i] = 0.25 * activeMask[i] + 0.75 * prevM[i]
                                                 }
                                             } else {
-                                                for i in 0..<activeMask.count {
-                                                    let cur = activeMask[i]
-                                                    let prv = prevM[i]
-                                                    let diff = abs(cur - prv)
-                                                    var isMovingObstacle = false
-                                                    if hasMotionRef, let po = prevOrig, diff > 0.12 {
-                                                        let dr256: Float = abs(activeOrig[i] - po[i])
-                                                        let dg256: Float = abs(activeOrig[mPlane + i] - po[mPlane + i])
-                                                        let db256: Float = abs(activeOrig[2 * mPlane + i] - po[2 * mPlane + i])
-                                                        let pixDelta: Float = (dr256 + dg256 + db256) * 0.3333
-                                                        if pixDelta > 0.11 { isMovingObstacle = true }
+                                                let invOutS = 1.0 / Float(outSize)
+                                                for y in 0..<outSize {
+                                                    let ynE = Float(y) * invOutS
+                                                    let inBlinkBandY = (ynE >= 0.24 && ynE <= 0.50)
+                                                    let row = y * outSize
+                                                    for x in 0..<outSize {
+                                                        let i = row + x
+                                                        let cur = activeMask[i]
+                                                        let prv = prevM[i]
+                                                        let diff = abs(cur - prv)
+                                                        var isMovingObstacle = false
+                                                        if hasMotionRef, let po = prevOrig, diff > 0.12 {
+                                                            let xnE = Float(x) * invOutS
+                                                            let inBlinkBox = inBlinkBandY && (xnE >= 0.20 && xnE <= 0.80)
+                                                            // [v27.1] Eyelid blink changes pixel RGB inside the eye box — NEVER treat as moving obstacle unless solid hand/hair (cur < 0.20)!
+                                                            if !inBlinkBox || cur < 0.20 {
+                                                                let dr256: Float = abs(activeOrig[i] - po[i])
+                                                                let dg256: Float = abs(activeOrig[mPlane + i] - po[mPlane + i])
+                                                                let db256: Float = abs(activeOrig[2 * mPlane + i] - po[2 * mPlane + i])
+                                                                let pixDelta: Float = (dr256 + dg256 + db256) * 0.3333
+                                                                if pixDelta > 0.11 { isMovingObstacle = true }
+                                                            }
+                                                        }
+                                                        let dRamp = min(max((diff - 0.06) / 0.28, 0.0), 1.0)
+                                                        let dSmooth = dRamp * dRamp * (3.0 - 2.0 * dRamp)
+                                                        let a: Float = isMovingObstacle ? 0.92 : (baseAlpha + (0.86 - baseAlpha) * dSmooth)
+                                                        activeMask[i] = a * cur + (1.0 - a) * prv
                                                     }
-                                                    // [v26.12] Continuous smoothstep temporal EMA (eliminates 1-frame forehead/brow mask flash during blinks!)
-                                                    let dRamp = min(max((diff - 0.06) / 0.28, 0.0), 1.0)
-                                                    let dSmooth = dRamp * dRamp * (3.0 - 2.0 * dRamp)
-                                                    let a: Float = isMovingObstacle ? 0.92 : (baseAlpha + (0.86 - baseAlpha) * dSmooth)
-                                                    activeMask[i] = a * cur + (1.0 - a) * prv
                                                 }
                                             }
                                         }
@@ -1814,8 +1848,9 @@ final class VideoPipeline {
                                             CinemaVFXEngine.applyDefocusMatch(orig: activeOrig, gen: &face, mask: activeMask, size: outSize)
                                         }
                                         // v9.4: Sliding-Window Temporal Lighting & Local-Contrast Lock
+                                        // [v27.1] Run lightingStabilizer on hair-free, blink-invariant `outerSilky` so whole-face brightness NEVER flashes on blinks!
                                         if options.temporalSmooth && options.colorMatch {
-                                            lightingStabilizer.stabilize(targetIndex: m.targetIndex, orig: activeOrig, gen: &face, mask: activeMask, size: outSize)
+                                            lightingStabilizer.stabilize(targetIndex: m.targetIndex, orig: activeOrig, gen: &face, mask: outerSilky, size: outSize)
                                         }
                                         // [01] Directional Shutter Motion Blur Matching from zero-phase central-difference velocity
                                         if options.motionBlurMatch {
@@ -1958,6 +1993,8 @@ final class VideoPipeline {
                                                 // Never let blurred `occSoft` paint face skin over thin hair strands crossing the outer eye/temple!
                                                 // Only allow `occSoft` lash-pinhole rescue strictly inside the tight eyeball/lash core (er2 < 0.45)
                                                 // AND only when `occFree > 0.15` (real hair strands with occFree <= 0.15 stay 100% solid hair!).
+                                                let hkEye = hairKeepForLock?[idx] ?? occFree
+                                                let smEye = strandMatchForLock?[idx] ?? 0.0
                                                 if inEyeY && cur < 0.995 {
                                                     let dlx = (xn - 0.345) / 0.156
                                                     let dly = (yn - 0.394) / 0.098
@@ -1965,11 +2002,17 @@ final class VideoPipeline {
                                                     let dry = (yn - 0.394) / 0.098
                                                     let er2 = min(dlx * dlx + dly * dly, drx * drx + dry * dry)
                                                     if er2 < 1.0 {
-                                                        let eyeOccRef: Float = (er2 < 0.45 && occFree > 0.15) ? max(occFree, occSoft[idx] * 0.92) : occFree
-                                                        if eyeOccRef > 0.46 {
-                                                            let et = min(max((eyeOccRef - 0.46) / 0.28, 0.0), 1.0)
+                                                        // [v27.1] Hair-Free Blink-Safe Eye Lock: when hairKeep confirms no hair over the eye,
+                                                        // seal closed-eyelash XSeg/SegFormer dips cleanly to 1.0 -> zero blink flicker!
+                                                        let hairFreeEye = (hkEye > 0.65 && smEye < 0.20)
+                                                        let eyeOccRef: Float = (hairFreeEye && er2 < 0.80 && occFree > 0.12)
+                                                            ? max(occFree, occSoft[idx] * 0.96)
+                                                            : ((er2 < 0.45 && occFree > 0.15) ? max(occFree, occSoft[idx] * 0.92) : occFree)
+                                                        let eyeLo: Float = hairFreeEye ? 0.34 : 0.46
+                                                        if eyeOccRef > eyeLo {
+                                                            let et = min(max((eyeOccRef - eyeLo) / 0.28, 0.0), 1.0)
                                                             let eGate = et * et * (3.0 - 2.0 * et)
-                                                            let eBoost = (1.0 - er2 * 0.65) * 0.95 * eGate
+                                                            let eBoost = (1.0 - er2 * 0.55) * 0.97 * eGate
                                                             cur = min(1.0, cur + (1.0 - cur) * eBoost)
                                                             activeMask[idx] = cur
                                                         }
@@ -2105,23 +2148,53 @@ final class VideoPipeline {
                                                 CinemaVFXEngine.applyBoundarySeamlessSkinBlend(orig: activeOrig, gen: &face, mask: &stage1Mask, size: outSize)
                                             }
 
-                                            // [v27.0] Optional Toggle: "Giữ lông mày gốc" (`keepOriginalEyebrows == true`)
+                                            // [v27.1] Optional Toggle: "Giữ lông mày gốc" (`keepOriginalEyebrows == true`)
                                             if options.keepOriginalEyebrows, let db512 = dualBrow512 {
                                                 FaceFusionMasker.applyOriginalEyebrowPreservation(
                                                     orig: activeOrig, gen: &face, browMask512: db512,
-                                                    hairKeep512: masker.lastHairKeep512, size: outSize
+                                                    hairKeep512: masker.lastHairKeep512,
+                                                    eyeMask512: masker.lastSegFormerEyeMask512,
+                                                    size: outSize
                                                 )
                                             }
 
                                             // Stage 2: Build clean foreground hair/occluder keep factor (`fgKeep` = 1 - alphaFG)
-                                            // from our occlusion-refined `activeMask` / `outerSilky` ratio so Stage-2 hair overlay
-                                            // preserves EVERY thin hair strand + hand/glasses WITHOUT re-introducing any cheek seam!
+                                            // [v27.1] Dual-Parser Brow-Tail Continuity Rescue (when keepOriginalEyebrows == false):
+                                            // Wherever SegFormer+BiSeNet confirm eyebrow tail (NOT hair!), override blurry XSeg/HairSegmenter
+                                            // halos so the original video's higher brow tail NEVER pokes out as a broken smudged notch under hair!
+                                            let dbStage2: [Float]? = (!options.keepOriginalEyebrows) ? dualBrow512.map {
+                                                (outSize == 512) ? $0 : FaceFusionMasker.resizeMask($0, fromSize: 512, toSize: outSize)
+                                            } : nil
+                                            let sfHairS2: [Float]? = (!options.keepOriginalEyebrows) ? masker.lastSegFormerHairProb512.flatMap { h in
+                                                guard h.count == 512 * 512 else { return nil }
+                                                return (outSize == 512) ? h : FaceFusionMasker.resizeMask(h, fromSize: 512, toSize: outSize)
+                                            } : nil
+                                            let biHairS2: [Float]? = (!options.keepOriginalEyebrows) ? masker.lastBiSeNetHairProb512.flatMap { h in
+                                                guard h.count == 512 * 512 else { return nil }
+                                                return (outSize == 512) ? h : FaceFusionMasker.resizeMask(h, fromSize: 512, toSize: outSize)
+                                            } : nil
+
                                             var finalMask = [Float](repeating: 0.0, count: outSize * outSize)
                                             for i in 0..<finalMask.count {
                                                 let s1 = stage1Mask[i]
                                                 let oS = max(outerSilky[i], 1e-4)
                                                 // Pure Stage-2 foreground keep (1 = face visible, 0 = 1080p original hair/occluder on top)
-                                                let fgKeep = min(1.0, max(0.0, activeMask[i] / oS))
+                                                var fgKeep = min(1.0, max(0.0, activeMask[i] / oS))
+                                                if let dbArr = dbStage2 {
+                                                    let dbV = dbArr[i]
+                                                    if dbV > 0.16 && fgKeep < 0.98 {
+                                                        let sfH = sfHairS2?[i] ?? 0.0
+                                                        let biH = biHairS2?[i] ?? 0.0
+                                                        let smV = strandMatchForLock?[i] ?? 0.0
+                                                        // Confirmed eyebrow tail & NOT real hair strand -> lock fgKeep smoothly to 1.0!
+                                                        if sfH < 0.42 && biH < 0.42 && smV < 0.28 && occSharp[i] > 0.12 {
+                                                            let bt = min(max((dbV - 0.16) / 0.28, 0.0), 1.0)
+                                                            let hGate = 1.0 - max(max(sfH / 0.42, biH / 0.42), smV / 0.28)
+                                                            let browSeal = (bt * bt * (3.0 - 2.0 * bt)) * max(0.0, hGate)
+                                                            if browSeal > fgKeep { fgKeep = browSeal }
+                                                        }
+                                                    }
+                                                }
                                                 finalMask[i] = s1 * fgKeep
                                             }
 

@@ -56,6 +56,7 @@ final class FaceFusionMasker {
     private(set) var lastSegFormerHairProb512: [Float]? = nil
     private(set) var lastSegFormerBrowMask512: [Float]? = nil
     private(set) var lastSegFormerGlassesMask512: [Float]? = nil
+    private(set) var lastSegFormerEyeMask512: [Float]? = nil
     private var hairSegInput: MLMultiArray?
 
     private func activeSelfieMulticlass() -> BackgroundSafeMLModel? { selfieModel }
@@ -1275,16 +1276,21 @@ final class FaceFusionMasker {
                     }
 
                     if browW > 0.05 {
-                        let biHairT = min(max((biHair - 0.16) / 0.26, 0.0), 1.0)
-                        let hairCue = max(connW, max(biHairT, strandProb))
+                        let biHairT = min(max((biHair - 0.18) / 0.26, 0.0), 1.0)
+                        // [v27.1] Separate true hair-on-brow (direct parser hair or RGB hair-color strand) from mere proximity above brow!
+                        let directHairCue = max(biHairT, strandProb)
+                        let hairCue = max(connW * 0.65, directHairCue)
 
                         let effBrowW = browW * (1.0 - hairCue)
                         let biBrow = browOnlyArr?[i] ?? 0.0
-                        // Extra unoccluded-brow protection ONLY when forehead above is clean skin AND pixel is NOT hair-colored
-                        let unoccBrowShield = (biBrow > 0.28 && hairCue < 0.18) ? min(1.0, biBrow) * (1.0 - hairCue * 5.5) : 0.0
+                        // [v27.1] Dual-Parser Brow-Tail Halo Shield: when SegFormer+BiSeNet confirm eyebrow (biBrow > 0.20)
+                        // AND pixel is NOT confirmed hair (biHair < 0.34, strandProb < 0.20), block blurry hair_segmenter
+                        // halo from slicing a smudged notch into the outer eyebrow tail during head turns!
+                        let notHairGate = max(0.0, 1.0 - max(biHair / 0.34, strandProb / 0.20))
+                        let unoccBrowShield = (biBrow > 0.20 && notHairGate > 0.0) ? min(1.0, biBrow * 1.25) * notHairGate : 0.0
 
-                        loThresh = 0.19 + effBrowW * 0.28 + unoccBrowShield * 0.20
-                        hiThresh = 0.42 + effBrowW * 0.20 + unoccBrowShield * 0.22
+                        loThresh = 0.19 + effBrowW * 0.28 + unoccBrowShield * 0.30
+                        hiThresh = 0.42 + effBrowW * 0.20 + unoccBrowShield * 0.30
                     }
                 }
 
@@ -1340,6 +1346,7 @@ final class FaceFusionMasker {
         var rawFace = [Float](repeating: 0, count: outPlane)
         var rawHair = [Float](repeating: 0, count: outPlane)
         var rawBrow = [Float](repeating: 0, count: outPlane)
+        var rawEye = [Float](repeating: 0, count: outPlane)
         var rawGlasses = [Float](repeating: 0, count: outPlane)
 
         for i in 0..<outPlane {
@@ -1349,31 +1356,37 @@ final class FaceFusionMasker {
                 let v = logits[c * outPlane + i]
                 if v > maxL { maxL = v; bestC = c }
             }
-            var sumFace: Float = 0, sumHair: Float = 0, sumBrow: Float = 0, sumGlass: Float = 0, sumAll: Float = 1e-6
+            var sumFace: Float = 0, sumHair: Float = 0, sumBrow: Float = 0, sumEye: Float = 0, sumGlass: Float = 0, sumAll: Float = 1e-6
             for c in 0..<classes {
                 let e = exp(max(-16.0, (logits[c * outPlane + i] - maxL) * 1.8))
                 sumAll += e
                 if c < 32 && (allowedBits & (1 << UInt32(c))) != 0 { sumFace += e }
                 if c == 1 || c == 2 { sumHair += e } // hair + hat
                 else if c == 5 || c == 6 { sumBrow += e } // l_brow + r_brow
+                else if c == 7 || c == 8 { sumEye += e } // l_eye + r_eye
                 else if c == 9 { sumGlass = e } // eyeglasses
             }
             let pHair = sumHair / sumAll
             let pBrow = sumBrow / sumAll
+            let pEye = sumEye / sumAll
             let pGlass = sumGlass / sumAll
             var pFace = sumFace / sumAll
-            if bestC == 1 || bestC == 2 || bestC == 9 { pFace = min(pFace, 0.06) }
+            // [v27.1] Require high confidence (pGlass > 0.62) for eyeglasses so dark closed eyelashes during blinks NEVER punch a hole!
+            if bestC == 1 || bestC == 2 || (bestC == 9 && pGlass > 0.62) { pFace = min(pFace, 0.06) }
             rawFace[i] = pFace
             rawHair[i] = pHair
             rawBrow[i] = (pHair < 0.25) ? pBrow : 0.0
+            rawEye[i] = pEye
             rawGlasses[i] = pGlass
         }
 
         let hair512 = (outW == 512) ? rawHair : Self.resizeMask(rawHair, fromSize: outW, toSize: 512)
         let brow512 = (outW == 512) ? rawBrow : Self.resizeMask(rawBrow, fromSize: outW, toSize: 512)
+        let eye512 = (outW == 512) ? rawEye : Self.resizeMask(rawEye, fromSize: outW, toSize: 512)
         let glass512 = (outW == 512) ? rawGlasses : Self.resizeMask(rawGlasses, fromSize: outW, toSize: 512)
         self.lastSegFormerHairProb512 = hair512
         self.lastSegFormerBrowMask512 = Self.boxBlurMask(brow512, size: 512, radius: 1)
+        self.lastSegFormerEyeMask512 = Self.boxBlurMask(eye512, size: 512, radius: 2)
         self.lastSegFormerGlassesMask512 = glass512
 
         let resized = (outW == size) ? rawFace : Self.resizeMask(rawFace, fromSize: outW, toSize: size)
@@ -1400,27 +1413,116 @@ final class FaceFusionMasker {
         return out
     }
 
-    /// [v27.0] Toggleable "Giữ lông mày gốc" (`keepOriginalEyebrows == true`):
-    /// Smoothly restores the original video's eyebrows onto the Stage-1 swapped face (BEFORE Stage-2 hair overlay)
-    /// using the hair-free Dual-Parser eyebrow mask + local periorbital skin-tone match so there is ZERO halo or double-brow!
+    /// [v27.1] Toggleable "Giữ lông mày gốc" (`keepOriginalEyebrows == true`):
+    /// Full Asymmetric Periorbital Brow-Band Replacement (eliminates stacked double eyebrows!):
+    /// Expands the Dual-Parser eyebrow zone upward (+10px) and downward (+22px at 512px) to completely
+    /// erase the swapped face's lower/upper eyebrow ghost, while strictly subtracting the eye/eyelash zone
+    /// so swapped eyes and eyelashes stay 100% untouched.
     static func applyOriginalEyebrowPreservation(orig: [Float],
                                                  gen: inout [Float],
                                                  browMask512: [Float],
                                                  hairKeep512: [Float]?,
+                                                 eyeMask512: [Float]? = nil,
                                                  size: Int) {
         let plane = size * size
         guard size >= 128, orig.count == plane * 3, gen.count == plane * 3, browMask512.count == 512 * 512 else { return }
         let browRaw = (size == 512) ? browMask512 : Self.resizeMask(browMask512, fromSize: 512, toSize: size)
-        let browSoft = Self.boxBlurMask(Self.dilateMask(browRaw, size: size, radius: max(1, size / 256)), size: size, radius: max(2, size / 170))
         let hairK: [Float]? = hairKeep512.flatMap { hk in
             guard hk.count == 512 * 512 else { return nil }
             return (size == 512) ? hk : Self.resizeMask(hk, fromSize: 512, toSize: size)
         }
+        let eyeRaw: [Float]? = eyeMask512.flatMap { em in
+            guard em.count == 512 * 512 else { return nil }
+            return (size == 512) ? em : Self.resizeMask(em, fromSize: 512, toSize: size)
+        }
 
-        let y0 = Int(Float(size) * 0.16), y1 = min(size, Int(Float(size) * 0.40))
-        let x0 = Int(Float(size) * 0.12), x1 = min(size, Int(Float(size) * 0.88))
+        let scale = max(1, size / 256)
+        let rx = 5 * scale       // ±10px horizontally at 512px
+        let ryUp = 5 * scale     // +10px upward onto lower forehead
+        let ryDown = 11 * scale  // +22px downward to completely erase swapped lower eyebrow ghost!
 
-        // Sample periorbital skin color right around the eyebrows (ring where browSoft in 0.05..0.28 and hair-free)
+        let y0 = Int(Float(size) * 0.14), y1 = min(size, Int(Float(size) * 0.44))
+        let x0 = Int(Float(size) * 0.10), x1 = min(size, Int(Float(size) * 0.90))
+
+        // Separable asymmetric max-dilation (fast O(N * r)): horizontal then asymmetric vertical
+        var hMax = [Float](repeating: 0.0, count: plane)
+        for y in y0..<y1 {
+            let row = y * size
+            for x in x0..<x1 {
+                var m: Float = 0.0
+                let lx = max(0, x - rx)
+                let ux = min(size - 1, x + rx)
+                for sx in lx...ux {
+                    let v = browRaw[row + sx]
+                    if v > m { m = v }
+                }
+                hMax[row + x] = m
+            }
+        }
+        var browBand = [Float](repeating: 0.0, count: plane)
+        for y in y0..<y1 {
+            let row = y * size
+            // Note: to expand downward by ryDown, pixel y looks UPWARD to y - ryDown!
+            let syMin = max(0, y - ryDown)
+            let syMax = min(size - 1, y + ryUp)
+            for x in x0..<x1 {
+                var m: Float = 0.0
+                for sy in syMin...syMax {
+                    let v = hMax[sy * size + x]
+                    if v > m { m = v }
+                }
+                browBand[row + x] = m
+            }
+        }
+
+        // Strict Eye & Upper-Eyelash Protection: never touch swapped eyes/eyelashes below the brow bone!
+        if let em = eyeRaw {
+            let eyeUpPad = 4 * scale
+            let eyeXPad = 3 * scale
+            var eyeProt = [Float](repeating: 0.0, count: plane)
+            for y in y0..<y1 {
+                let row = y * size
+                let syMax = min(size - 1, y + eyeUpPad)
+                for x in x0..<x1 {
+                    var m: Float = 0.0
+                    let lx = max(0, x - eyeXPad)
+                    let ux = min(size - 1, x + eyeXPad)
+                    for sy in y...syMax {
+                        let sRow = sy * size
+                        for sx in lx...ux {
+                            let v = em[sRow + sx]
+                            if v > m { m = v }
+                        }
+                    }
+                    eyeProt[row + x] = m
+                }
+            }
+            let eyeProtSoft = Self.boxBlurMask(eyeProt, size: size, radius: 3 * scale)
+            for y in y0..<y1 {
+                let row = y * size
+                for x in x0..<x1 {
+                    let i = row + x
+                    let ep = min(1.0, eyeProtSoft[i] * 1.45)
+                    browBand[i] *= (1.0 - ep)
+                }
+            }
+        } else {
+            // Fallback smooth vertical floor when eyeMask512 is unavailable
+            let invS = 1.0 / Float(size)
+            for y in y0..<y1 {
+                let yn = Float(y) * invS
+                let floorFade = 1.0 - min(max((yn - 0.345) / 0.035, 0.0), 1.0)
+                if floorFade < 1.0 {
+                    let row = y * size
+                    for x in x0..<x1 { browBand[row + x] *= floorFade }
+                }
+            }
+        }
+
+        // Silky 2-pass feather so the entire brow band melts seamlessly into swapped forehead & upper lid!
+        let browSoft = Self.boxBlurMask(Self.boxBlurMask(browBand, size: size, radius: 3 * scale), size: size, radius: 2 * scale)
+
+        // Sample periorbital skin color right around the brow band (ring where browSoft in 0.04..0.28 and hair-free)
         var oSR: Float = 0, oSG: Float = 0, oSB: Float = 0
         var gSR: Float = 0, gSG: Float = 0, gSB: Float = 0
         var sCnt: Float = 0
@@ -1429,32 +1531,32 @@ final class FaceFusionMasker {
             for x in stride(from: x0, to: x1, by: 2) {
                 let i = row + x
                 let bw = browSoft[i]
-                if bw >= 0.04 && bw <= 0.25 && (hairK?[i] ?? 1.0) > 0.70 {
+                if bw >= 0.04 && bw <= 0.28 && (hairK?[i] ?? 1.0) > 0.72 {
                     oSR += orig[i]; oSG += orig[plane + i]; oSB += orig[2 * plane + i]
                     gSR += gen[i];  gSG += gen[plane + i];  gSB += gen[2 * plane + i]
                     sCnt += 1
                 }
             }
         }
-        let dR: Float = sCnt >= 12 ? min(max((gSR - oSR) / sCnt, -0.08), 0.08) : 0
-        let dG: Float = sCnt >= 12 ? min(max((gSG - oSG) / sCnt, -0.08), 0.08) : 0
-        let dB: Float = sCnt >= 12 ? min(max((gSB - oSB) / sCnt, -0.08), 0.08) : 0
+        let dR: Float = sCnt >= 12 ? min(max((gSR - oSR) / sCnt, -0.10), 0.10) : 0
+        let dG: Float = sCnt >= 12 ? min(max((gSG - oSG) / sCnt, -0.10), 0.10) : 0
+        let dB: Float = sCnt >= 12 ? min(max((gSB - oSB) / sCnt, -0.10), 0.10) : 0
 
         for y in y0..<y1 {
             let row = y * size
             for x in x0..<x1 {
                 let i = row + x
                 let bw = browSoft[i]
-                if bw <= 0.04 { continue }
+                if bw <= 0.03 { continue }
                 let hk = hairK?[i] ?? 1.0
                 if hk <= 0.20 { continue }
-                let bt = min(max((bw - 0.04) / 0.56, 0.0), 1.0)
+                let bt = min(max((bw - 0.03) / 0.42, 0.0), 1.0)
                 let w = (bt * bt * (3.0 - 2.0 * bt)) * min(1.0, (hk - 0.20) / 0.45)
                 if w <= 0.01 { continue }
-                // Protect dark brow hairs from skin-shift washout while matching skin between brow hairs!
+                // Protect dark brow hairs from skin-shift washout while matching skin seamlessly around the brow!
                 let oR = orig[i], oG = orig[plane + i], oB = orig[2 * plane + i]
                 let oL = 0.299 * oR + 0.587 * oG + 0.114 * oB
-                let skinShiftScale = min(1.0, max(0.0, (oL - 0.22) / 0.35))
+                let skinShiftScale = min(1.0, max(0.0, (oL - 0.20) / 0.32))
                 let tR = min(max(oR + dR * skinShiftScale, 0.0), 1.0)
                 let tG = min(max(oG + dG * skinShiftScale, 0.0), 1.0)
                 let tB = min(max(oB + dB * skinShiftScale, 0.0), 1.0)
