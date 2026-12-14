@@ -45,7 +45,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: FaceSwap/Resources/Models
-          key: coreml-facefusion-v27_4-hyperswap1c-gpen512-${{ inputs.include_enhancer || 'true' }}-${{ hashFiles('tools/convert_models.py', 'tools/requirements.txt') }}
+          key: coreml-facefusion-v27_5-maxidentity-fan68-${{ inputs.include_enhancer || 'true' }}-${{ hashFiles('tools/convert_models.py', 'tools/requirements.txt') }}
 
       - name: Download ONNX & Convert ALL Models to Core ML (.mlpackage)
         run: |
@@ -61,6 +61,7 @@ jobs:
              [ -f FaceSwap/Resources/Models/hair_segmenter.mlpackage/Manifest.json ] && \
              [ -f FaceSwap/Resources/Models/bisenet_18.mlpackage/Manifest.json ] && \
              [ -f FaceSwap/Resources/Models/segformer_face.mlpackage/Manifest.json ] && \
+             [ -f FaceSwap/Resources/Models/fan68.mlpackage/Manifest.json ] && \
              ( [ -f FaceSwap/Resources/Models/gpen_512.mlpackage/Manifest.json ] || [ -f FaceSwap/Resources/Models/restoreformer_pp.mlpackage/Manifest.json ] || [ -f FaceSwap/Resources/Models/gpen_256.mlpackage/Manifest.json ] ) && \
              ( [ -f FaceSwap/Resources/Models/reswapper_256.mlpackage/Manifest.json ] || [ -f FaceSwap/Resources/Models/hyperswap_256.mlpackage/Manifest.json ] || [ -f FaceSwap/Resources/Models/inswapper.mlpackage/Manifest.json ] ); then
             echo "== Full Core ML v12.0 model bundle loaded from cache =="
