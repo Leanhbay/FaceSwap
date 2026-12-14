@@ -38,6 +38,8 @@ enum FaceModels {
     static var occluder: URL? { url("xseg_1") }
     static var occluderExtra: URL? { url("xseg_3") }
     static var faceParser: URL? { url("bisenet_18") }
+    static var segformerFace: URL? { url("segformer_face") }
+    static var hasSegFormerFace: Bool { segformerFace != nil }
     static var selfieMulticlass: URL? { url("selfie_multiclass") }
     static var hasSelfieMulticlass: Bool { selfieMulticlass != nil }
     static var hairSegmenter: URL? { url("hair_segmenter") }

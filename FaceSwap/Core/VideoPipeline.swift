@@ -80,6 +80,7 @@ struct SwapOptions {
     var bisenetRegion: Bool = true       // FaceFusion BiSeNet 19-class region parser
     var preserveInnerMouth: Bool = true  // Keep original teeth/tongue/mouth natural
     var useVideoMouth: Bool = true       // [v24.3] true = Video-Mouth (v24.2), false = Micro Lip-Corner Warp (Source Lips)
+    var keepOriginalEyebrows: Bool = false // [v27.0] true = Giữ lông mày video gốc (tách từ SegFormer + BiSeNet), false = Lông mày ảnh nguồn
     var restoreEyes: Bool = false        // v16.5 Pure Identity: OFF by default so target eyes NEVER overwrite source eyes!
     var restoreEyesBlend: Float = 0.12   // Gentle catchlight blend when manually enabled
     var contourMask: Bool = true         // Vision 76-point jawline/cheek/chin polygon mask
@@ -1234,6 +1235,7 @@ final class VideoPipeline {
                                     var parSelfie: [Float]? = nil
                                     var parBiRegion: [Float]? = nil
                                     var parBiMouth: [Float]? = nil
+                                    var parSegFormer: [Float]? = nil
                                     var parLM68: DenseFaceLandmarker.Landmarks68? = nil
                                     let origSnap256 = orig256
                                     let runXSeg = options.xsegOcclusion
@@ -1265,6 +1267,14 @@ final class VideoPipeline {
                                             let biRes = masker.createRegionAndMouthMasks(origPlanarRGB: origSnap256, size: 256, preserveInnerMouth: keepMouth)
                                             parBiRegion = biRes.region
                                             parBiMouth = biRes.innerMouth
+                                            aneGroup.leave()
+                                        }
+                                    }
+                                    // [v27.0] Concurrent SegFormer-B0 Transformer Face Parser (~7.5MB FP16 ANE) runs in parallel with BiSeNet-18!
+                                    if masker.hasSegFormer && (options.bisenetRegion || options.xsegOcclusion || options.keepOriginalEyebrows) {
+                                        aneGroup.enter()
+                                        aneQueue.async {
+                                            parSegFormer = masker.runSegFormerFaceParsing(origPlanarRGB: origSnap256, size: 256)
                                             aneGroup.leave()
                                         }
                                     } else if canReuseBi {
@@ -1335,6 +1345,9 @@ final class VideoPipeline {
                                             if rmMean > 0.20 {
                                                 for i in 0..<occMask256.count { occMask256[i] = min(occMask256[i], rm[i]) }
                                             }
+                                        }
+                                        if let sf = parSegFormer, sf.count == occMask256.count {
+                                            for i in 0..<occMask256.count { occMask256[i] = min(occMask256[i], sf[i]) }
                                         }
                                         var mask = [Float](repeating: 0.0, count: 256 * 256)
                                         for i in 0..<mask.count { mask[i] = min(outerMask256[i], occMask256[i]) }
@@ -2065,12 +2078,54 @@ final class VideoPipeline {
                                         let visRatio = activeMask.reduce(Float(0), +) / Float(max(1, activeMask.count))
                                         // v15.2: NEVER stamp full ellipse256 over hands when occluders cover the face!
                                         if visRatio > 0.04 {
-                                            if options.colorMatch {
-                                                CinemaVFXEngine.applyBoundarySeamlessSkinBlend(orig: activeOrig, gen: &face, mask: &activeMask, size: outSize)
+                                            // =========================================================================
+                                            // [v27.0] TRUE 2-STAGE VFX COMPOSITING ARCHITECTURE:
+                                            //   STAGE 1 (Clean Full-Face Swap): Uses ONLY smooth `outerSilky` envelope
+                                            //           with 100% solid eyebrow/eye/cheek coverage (ZERO hair cutouts!)
+                                            //           -> `applyBoundarySeamlessSkinBlend` NEVER touches hair edges
+                                            //           -> ZERO vertical cheek scar seam & ZERO double-eyebrow overlap!
+                                            //   OPTIONAL: `keepOriginalEyebrows` blends original eyebrows cleanly here.
+                                            //   STAGE 2 (Dedicated Foreground Hair & Occluder Alpha Overlay):
+                                            //           Applies razor-sharp 512px/1080p hair + occluder alpha matte ON TOP
+                                            //           of Stage 1 (strictly protecting unoccluded eyebrows -> alpha=0)!
+                                            // =========================================================================
+                                            var stage1Mask = outerSilky
+                                            // Guarantee 100% solid Stage-1 coverage across both eyebrows (Dual-Parser SegFormer+BiSeNet)
+                                            // so original higher-arched eyebrows NEVER poke out above swapped eyebrows!
+                                            let dualBrow512 = masker.combinedBrowMask512()
+                                            if let db512 = dualBrow512 {
+                                                let db = (outSize == 512) ? db512 : FaceFusionMasker.resizeMask(db512, fromSize: 512, toSize: outSize)
+                                                let dbSoft = FaceFusionMasker.boxBlurMask(FaceFusionMasker.dilateMask(db, size: outSize, radius: max(2, outSize / 180)), size: outSize, radius: max(2, outSize / 200))
+                                                for i in 0..<stage1Mask.count {
+                                                    if dbSoft[i] > stage1Mask[i] { stage1Mask[i] = min(1.0, dbSoft[i]) }
+                                                }
                                             }
+                                            // Stage 1 seamless skin blend strictly on smooth hair-free `stage1Mask` -> ZERO cheek scar!
+                                            if options.colorMatch {
+                                                CinemaVFXEngine.applyBoundarySeamlessSkinBlend(orig: activeOrig, gen: &face, mask: &stage1Mask, size: outSize)
+                                            }
+
+                                            // [v27.0] Optional Toggle: "Giữ lông mày gốc" (`keepOriginalEyebrows == true`)
+                                            if options.keepOriginalEyebrows, let db512 = dualBrow512 {
+                                                FaceFusionMasker.applyOriginalEyebrowPreservation(
+                                                    orig: activeOrig, gen: &face, browMask512: db512,
+                                                    hairKeep512: masker.lastHairKeep512, size: outSize
+                                                )
+                                            }
+
+                                            // Stage 2: Build clean foreground hair/occluder keep factor (`fgKeep` = 1 - alphaFG)
+                                            // from our occlusion-refined `activeMask` / `outerSilky` ratio so Stage-2 hair overlay
+                                            // preserves EVERY thin hair strand + hand/glasses WITHOUT re-introducing any cheek seam!
+                                            var finalMask = [Float](repeating: 0.0, count: outSize * outSize)
+                                            for i in 0..<finalMask.count {
+                                                let s1 = stage1Mask[i]
+                                                let oS = max(outerSilky[i], 1e-4)
+                                                // Pure Stage-2 foreground keep (1 = face visible, 0 = 1080p original hair/occluder on top)
+                                                let fgKeep = min(1.0, max(0.0, activeMask[i] / oS))
+                                                finalMask[i] = s1 * fgKeep
+                                            }
+
                                             // [v24.11] True Zero-Resample Native 1080p Teeth & Inner-Lip Passthrough right before PasteBack:
-                                            // Carves activeMask -> 0.0 strictly inside the parted inner mouth so original 1080p teeth & inner lip edges
-                                            // stay 100% native HD with ZERO 512px resampling blur and ZERO temporal blur!
                                             if (options.useVideoMouth || options.preserveInnerMouth) {
                                                 let outLipPoly: [CGPoint] = (lm68 != nil && !lm68!.outerLips.isEmpty)
                                                     ? lm68!.outerLips.map { CGPoint(x: $0.x * meshScale, y: $0.y * meshScale) }
@@ -2080,7 +2135,7 @@ final class VideoPipeline {
                                                     : outLipPoly
                                                 if outLipPoly.count >= 6 && inLipPoly.count >= 6 {
                                                     ImageOps.carveNativeInnerMouthMask(
-                                                        orig: activeOrig, gen: face, mask: &activeMask, size: outSize,
+                                                        orig: activeOrig, gen: face, mask: &finalMask, size: outSize,
                                                         outerLipPolygon: outLipPoly, innerLipPolygon: inLipPoly,
                                                         useVideoMouth: options.useVideoMouth,
                                                         livePortraitActive: usedLivePortraitMouth,
@@ -2088,10 +2143,10 @@ final class VideoPipeline {
                                                     )
                                                 }
                                             }
-                                            // [v22.3] Clean Feathered Bicubic PasteBack (zero Laplacian dark hair-to-cheek halo!)
+                                            // [v27.0] Single-Pass 1080p 2-Stage Composite: Stage-1 clean face + Stage-2 native 1080p hair overlay!
                                             ImageOps.pasteBack(frame: ptr, width: outW, height: outH, bpr: bpr,
                                                                faceToFrame: activeToFace.inverse(), face: face, size: outSize,
-                                                               mask: activeMask, strength: effBlendStr)
+                                                               mask: finalMask, strength: effBlendStr)
                                         }
                                         if options.faceDebugger {
                                             Self.drawDebugOverlay(frame: ptr, width: outW, height: outH, bpr: bpr, box: m.face.box, points: m.smoothPoints)

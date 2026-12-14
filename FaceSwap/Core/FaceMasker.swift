@@ -23,6 +23,13 @@ final class FaceFusionMasker {
     private let bisenetOutName: String?
     private var bisenetInput: MLMultiArray?
 
+    // [v27.0] SegFormer-B0 CelebAMask-HQ 19-Class Transformer Face Parser (512x512 -> 19x128x128, ~7.5MB FP16 ANE)
+    // Runs concurrently with BiSeNet-18 for Dual-Parser Hair & Eyebrow Consensus!
+    private let segformerModel: BackgroundSafeMLModel?
+    private let segformerInName: String?
+    private let segformerOutName: String?
+    private var segformerInput: MLMultiArray?
+
     // v13.0: MediaPipe Selfie Multiclass 256 (6-class: 0=bg, 1=hair, 2=body-skin/HANDS, 3=face-skin, 4=clothes, 5=accessories)
     private let selfieModel: BackgroundSafeMLModel?
     private let selfieInName: String?
@@ -45,6 +52,10 @@ final class FaceFusionMasker {
     private(set) var lastHairKeep512: [Float]? = nil
     /// [v26.12] Cached 512x512 strand-level RGB-chroma + vertical-continuity hair confidence (0..1) over brows!
     private(set) var lastHairColorMatch512: [Float]? = nil
+    /// [v27.0] Cached 512x512 SegFormer-B0 continuous hair prob (class 1), eyebrow mask (classes 5,6), and glasses (class 9).
+    private(set) var lastSegFormerHairProb512: [Float]? = nil
+    private(set) var lastSegFormerBrowMask512: [Float]? = nil
+    private(set) var lastSegFormerGlassesMask512: [Float]? = nil
     private var hairSegInput: MLMultiArray?
 
     private func activeSelfieMulticlass() -> BackgroundSafeMLModel? { selfieModel }
@@ -52,9 +63,11 @@ final class FaceFusionMasker {
     private func activeXSeg() -> BackgroundSafeMLModel? { xsegModel }
     private func activeXSegExtra() -> BackgroundSafeMLModel? { xsegExtraModel }
     private func activeBiSeNet() -> BackgroundSafeMLModel? { bisenetModel }
+    private func activeSegFormer() -> BackgroundSafeMLModel? { segformerModel }
 
     var hasXSeg: Bool { xsegModel != nil }
     var hasBiSeNet: Bool { bisenetModel != nil }
+    var hasSegFormer: Bool { segformerModel != nil }
     var hasSelfieMulticlass: Bool { selfieModel != nil }
     var hasHairSegmenter: Bool { hairSegModel != nil }
 
@@ -101,6 +114,19 @@ final class FaceFusionMasker {
             self.bisenetInput = try? MLUtil.makeInput(shape: [1, 3, 512, 512])
         } else {
             self.bisenetModel = nil; self.bisenetInName = nil; self.bisenetOutName = nil; self.bisenetInput = nil
+        }
+
+        // [v27.0] Load SegFormer-B0 CelebAMask-HQ Face Parser (512x512, ~7.5MB FP16 ANE)
+        if let sfURL = FaceModels.segformerFace,
+           let sfm = try? BackgroundSafeMLModel(url: sfURL, foregroundUnits: .all),
+           let sfInp = sfm.modelDescription.inputDescriptionsByName.first,
+           let sfOut = sfm.modelDescription.outputDescriptionsByName.keys.sorted().first {
+            self.segformerModel = sfm
+            self.segformerInName = sfInp.key
+            self.segformerOutName = sfOut
+            self.segformerInput = try? MLUtil.makeInput(shape: [1, 3, 512, 512])
+        } else {
+            self.segformerModel = nil; self.segformerInName = nil; self.segformerOutName = nil; self.segformerInput = nil
         }
 
         // v13.0: Load MediaPipe Selfie Multiclass 256 (runs on Apple Neural Engine .all ~3ms, .cpuOnly in background)
@@ -1133,8 +1159,31 @@ final class FaceFusionMasker {
         // 3) For unoccluded outer eyebrow tails (bright forehead skin above, non-hair chroma, BiSeNet brow core),
         //    raise hair threshold so hair_segmenter never mistakes the dark brow tip for hair!
         let browEyeArr = (self.lastBrowEyeMask512?.count == plane) ? self.lastBrowEyeMask512 : nil
-        let browOnlyArr = (self.lastBrowOnlyMask512?.count == plane) ? self.lastBrowOnlyMask512 : nil
-        let biHairArr = (self.lastBiSeNetHairProb512?.count == plane) ? self.lastBiSeNetHairProb512 : nil
+        let biBrowOnlyArr = (self.lastBrowOnlyMask512?.count == plane) ? self.lastBrowOnlyMask512 : nil
+        let sfBrowOnlyArr = (self.lastSegFormerBrowMask512?.count == plane) ? self.lastSegFormerBrowMask512 : nil
+        let biHairRaw = (self.lastBiSeNetHairProb512?.count == plane) ? self.lastBiSeNetHairProb512 : nil
+        let sfHairRaw = (self.lastSegFormerHairProb512?.count == plane) ? self.lastSegFormerHairProb512 : nil
+        // [v27.0] Dual-Parser Hair & Eyebrow Consensus (SegFormer-B0 Transformer + BiSeNet-18 CNN):
+        var biHairArr: [Float]? = biHairRaw
+        if let sfH = sfHairRaw {
+            var fused = [Float](repeating: 0.0, count: plane)
+            if let biH = biHairRaw {
+                for i in 0..<plane { fused[i] = max(sfH[i], biH[i] * 0.92) }
+            } else {
+                fused = sfH
+            }
+            biHairArr = fused
+        }
+        var browOnlyArr: [Float]? = biBrowOnlyArr
+        if let sfB = sfBrowOnlyArr {
+            var fusedB = [Float](repeating: 0.0, count: plane)
+            if let biB = biBrowOnlyArr {
+                for i in 0..<plane { fusedB[i] = sfB[i] * 0.62 + biB[i] * 0.38 }
+            } else {
+                fusedB = sfB
+            }
+            browOnlyArr = fusedB
+        }
 
         var sumHR: Float = 0, sumHG: Float = 0, sumHB: Float = 0, cntH: Float = 0
         var sumSR: Float = 0, sumSG: Float = 0, sumSB: Float = 0, cntS: Float = 0
@@ -1252,4 +1301,168 @@ final class FaceFusionMasker {
         return (finalKeep, hairProb)
     }
 
+
+    /// [v27.0] Concurrent SegFormer-B0 CelebAMask-HQ 19-Class Transformer Face Parser:
+    /// Exact alexkrz/segformer-b0-celebamask_hq label IDs:
+    /// 0=bg, 1=hair, 2=hat, 3=ear_r, 4=skin, 5=l_brow, 6=r_brow, 7=l_eye, 8=r_eye, 9=eye_g(glasses),
+    /// 10=nose, 11=u_lip, 12=l_lip, 13=mouth, 14=cloth, 15=neck, 16=neck_l, 17=l_ear, 18=r_ear.
+    /// Runs in parallel with BiSeNet-18 on `aneGroup` (uses its own dedicated buffer -> zero thread contention!).
+    func runSegFormerFaceParsing(origPlanarRGB: [Float], size: Int) -> [Float]? {
+        guard let model = activeSegFormer(),
+              let inName = segformerInName,
+              let outName = segformerOutName,
+              let arr = segformerInput else { return nil }
+
+        let s = 512
+        let plane = s * s
+        var crop512 = origPlanarRGB
+        if size != s {
+            ImageOps.upscaleBicubic(src: origPlanarRGB, fromSize: size, toSize: s, out: &crop512)
+        }
+        guard crop512.count >= plane * 3 else { return nil }
+        MLUtil.fill(arr, with: crop512)
+
+        guard let prov = try? MLDictionaryFeatureProvider(dictionary: [inName: MLFeatureValue(multiArray: arr)]),
+              let res = try? model.prediction(from: prov),
+              let outArr = res.featureValue(for: outName)?.multiArrayValue else { return nil }
+
+        let shape = outArr.shape.map { $0.intValue }
+        guard shape.count == 4 else { return nil }
+        let classes = shape[1], outH = shape[2], outW = shape[3]
+        guard classes >= 14, outH >= 64, outW >= 64 else { return nil }
+        let outPlane = outH * outW
+        let logits = MLUtil.readFloats(outArr)
+        guard logits.count >= classes * outPlane else { return nil }
+
+        // Allowed interior face classes for alexkrz/segformer-b0-celebamask_hq:
+        // {4=skin, 5=l_brow, 6=r_brow, 7=l_eye, 8=r_eye, 10=nose, 11=u_lip, 12=l_lip, 13=mouth}
+        let allowedBits: UInt32 = (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 8) | (1 << 10) | (1 << 11) | (1 << 12) | (1 << 13)
+        var rawFace = [Float](repeating: 0, count: outPlane)
+        var rawHair = [Float](repeating: 0, count: outPlane)
+        var rawBrow = [Float](repeating: 0, count: outPlane)
+        var rawGlasses = [Float](repeating: 0, count: outPlane)
+
+        for i in 0..<outPlane {
+            var maxL: Float = -1e9
+            var bestC = 0
+            for c in 0..<classes {
+                let v = logits[c * outPlane + i]
+                if v > maxL { maxL = v; bestC = c }
+            }
+            var sumFace: Float = 0, sumHair: Float = 0, sumBrow: Float = 0, sumGlass: Float = 0, sumAll: Float = 1e-6
+            for c in 0..<classes {
+                let e = exp(max(-16.0, (logits[c * outPlane + i] - maxL) * 1.8))
+                sumAll += e
+                if c < 32 && (allowedBits & (1 << UInt32(c))) != 0 { sumFace += e }
+                if c == 1 || c == 2 { sumHair += e } // hair + hat
+                else if c == 5 || c == 6 { sumBrow += e } // l_brow + r_brow
+                else if c == 9 { sumGlass = e } // eyeglasses
+            }
+            let pHair = sumHair / sumAll
+            let pBrow = sumBrow / sumAll
+            let pGlass = sumGlass / sumAll
+            var pFace = sumFace / sumAll
+            if bestC == 1 || bestC == 2 || bestC == 9 { pFace = min(pFace, 0.06) }
+            rawFace[i] = pFace
+            rawHair[i] = pHair
+            rawBrow[i] = (pHair < 0.25) ? pBrow : 0.0
+            rawGlasses[i] = pGlass
+        }
+
+        let hair512 = (outW == 512) ? rawHair : Self.resizeMask(rawHair, fromSize: outW, toSize: 512)
+        let brow512 = (outW == 512) ? rawBrow : Self.resizeMask(rawBrow, fromSize: outW, toSize: 512)
+        let glass512 = (outW == 512) ? rawGlasses : Self.resizeMask(rawGlasses, fromSize: outW, toSize: 512)
+        self.lastSegFormerHairProb512 = hair512
+        self.lastSegFormerBrowMask512 = Self.boxBlurMask(brow512, size: 512, radius: 1)
+        self.lastSegFormerGlassesMask512 = glass512
+
+        let resized = (outW == size) ? rawFace : Self.resizeMask(rawFace, fromSize: outW, toSize: size)
+        let meanV = resized.reduce(Float(0), +) / Float(max(1, resized.count))
+        if meanV < 0.16 { return nil }
+        return resized
+    }
+
+    /// [v27.0] Returns Dual-Parser Consensus 512x512 Eyebrow Mask (SegFormer-B0 62% + BiSeNet-18 38%, minus hair)
+    /// for both Original Eyebrow Preservation (`keepOriginalEyebrows`) and Stage-2 hair exclusion.
+    func combinedBrowMask512() -> [Float]? {
+        let plane = 512 * 512
+        let sf = (lastSegFormerBrowMask512?.count == plane) ? lastSegFormerBrowMask512 : nil
+        let bi = (lastBrowOnlyMask512?.count == plane) ? lastBrowOnlyMask512 : nil
+        guard sf != nil || bi != nil else { return nil }
+        var out = [Float](repeating: 0.0, count: plane)
+        if let sfM = sf, let biM = bi {
+            for i in 0..<plane { out[i] = sfM[i] * 0.62 + biM[i] * 0.38 }
+        } else if let sfM = sf {
+            out = sfM
+        } else if let biM = bi {
+            out = biM
+        }
+        return out
+    }
+
+    /// [v27.0] Toggleable "Giữ lông mày gốc" (`keepOriginalEyebrows == true`):
+    /// Smoothly restores the original video's eyebrows onto the Stage-1 swapped face (BEFORE Stage-2 hair overlay)
+    /// using the hair-free Dual-Parser eyebrow mask + local periorbital skin-tone match so there is ZERO halo or double-brow!
+    static func applyOriginalEyebrowPreservation(orig: [Float],
+                                                 gen: inout [Float],
+                                                 browMask512: [Float],
+                                                 hairKeep512: [Float]?,
+                                                 size: Int) {
+        let plane = size * size
+        guard size >= 128, orig.count == plane * 3, gen.count == plane * 3, browMask512.count == 512 * 512 else { return }
+        let browRaw = (size == 512) ? browMask512 : Self.resizeMask(browMask512, fromSize: 512, toSize: size)
+        let browSoft = Self.boxBlurMask(Self.dilateMask(browRaw, size: size, radius: max(1, size / 256)), size: size, radius: max(2, size / 170))
+        let hairK: [Float]? = hairKeep512.flatMap { hk in
+            guard hk.count == 512 * 512 else { return nil }
+            return (size == 512) ? hk : Self.resizeMask(hk, fromSize: 512, toSize: size)
+        }
+
+        let y0 = Int(Float(size) * 0.16), y1 = min(size, Int(Float(size) * 0.40))
+        let x0 = Int(Float(size) * 0.12), x1 = min(size, Int(Float(size) * 0.88))
+
+        // Sample periorbital skin color right around the eyebrows (ring where browSoft in 0.05..0.28 and hair-free)
+        var oSR: Float = 0, oSG: Float = 0, oSB: Float = 0
+        var gSR: Float = 0, gSG: Float = 0, gSB: Float = 0
+        var sCnt: Float = 0
+        for y in stride(from: y0, to: y1, by: 2) {
+            let row = y * size
+            for x in stride(from: x0, to: x1, by: 2) {
+                let i = row + x
+                let bw = browSoft[i]
+                if bw >= 0.04 && bw <= 0.25 && (hairK?[i] ?? 1.0) > 0.70 {
+                    oSR += orig[i]; oSG += orig[plane + i]; oSB += orig[2 * plane + i]
+                    gSR += gen[i];  gSG += gen[plane + i];  gSB += gen[2 * plane + i]
+                    sCnt += 1
+                }
+            }
+        }
+        let dR: Float = sCnt >= 12 ? min(max((gSR - oSR) / sCnt, -0.08), 0.08) : 0
+        let dG: Float = sCnt >= 12 ? min(max((gSG - oSG) / sCnt, -0.08), 0.08) : 0
+        let dB: Float = sCnt >= 12 ? min(max((gSB - oSB) / sCnt, -0.08), 0.08) : 0
+
+        for y in y0..<y1 {
+            let row = y * size
+            for x in x0..<x1 {
+                let i = row + x
+                let bw = browSoft[i]
+                if bw <= 0.04 { continue }
+                let hk = hairK?[i] ?? 1.0
+                if hk <= 0.20 { continue }
+                let bt = min(max((bw - 0.04) / 0.56, 0.0), 1.0)
+                let w = (bt * bt * (3.0 - 2.0 * bt)) * min(1.0, (hk - 0.20) / 0.45)
+                if w <= 0.01 { continue }
+                // Protect dark brow hairs from skin-shift washout while matching skin between brow hairs!
+                let oR = orig[i], oG = orig[plane + i], oB = orig[2 * plane + i]
+                let oL = 0.299 * oR + 0.587 * oG + 0.114 * oB
+                let skinShiftScale = min(1.0, max(0.0, (oL - 0.22) / 0.35))
+                let tR = min(max(oR + dR * skinShiftScale, 0.0), 1.0)
+                let tG = min(max(oG + dG * skinShiftScale, 0.0), 1.0)
+                let tB = min(max(oB + dB * skinShiftScale, 0.0), 1.0)
+                let invW = 1.0 - w
+                gen[i]             = gen[i]             * invW + tR * w
+                gen[plane + i]     = gen[plane + i]     * invW + tG * w
+                gen[2 * plane + i] = gen[2 * plane + i] * invW + tB * w
+            }
+        }
+    }
 }

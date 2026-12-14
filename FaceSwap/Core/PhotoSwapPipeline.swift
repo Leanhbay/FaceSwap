@@ -168,6 +168,17 @@ final class PhotoSwapPipeline {
                         frameNormX: Float(face.center.x / CGFloat(max(1, w))),
                         frameNormY: Float(face.center.y / CGFloat(max(1, h)))
                     )
+                    if masker.hasSegFormer {
+                        if let sfMask = masker.runSegFormerFaceParsing(origPlanarRGB: orig256, size: 256), sfMask.count == mask.count {
+                            for i in 0..<mask.count { mask[i] = min(mask[i], sfMask[i]) }
+                        }
+                    }
+                    if options.keepOriginalEyebrows, let db512 = masker.combinedBrowMask512() {
+                        FaceFusionMasker.applyOriginalEyebrowPreservation(
+                            orig: orig256, gen: &faceOut, browMask512: db512,
+                            hairKeep512: masker.lastHairKeep512, size: 256
+                        )
+                    }
                     if options.colorMatch {
                         CinemaVFXEngine.applyBoundarySeamlessSkinBlend(orig: orig256, gen: &faceOut, mask: &mask, size: 256)
                     }
