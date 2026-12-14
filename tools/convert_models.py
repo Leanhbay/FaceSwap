@@ -895,6 +895,72 @@ def build_direct_pytorch_from_tflite(tflite_path: Path):
     return DirectTFLiteHairModule().eval()
 
 
+
+def convert_segformer_face_b0(out_pkg: Path, fp32: bool = False) -> bool:
+    """[v27.0] Convert alexkrz/segformer-b0-celebamask_hq (~3.75M params, ~7.5MB FP16 ANE) to Core ML.
+    Input:  image [1, 3, 512, 512] float RGB in [0..1] (ImageNet norm baked inside graph)
+    Output: logits [1, 19, 128, 128] (0=bg, 1=hair, 2=hat, 4=skin, 5=l_brow, 6=r_brow, 7=l_eye, 8=r_eye, 9=eye_g, 10=nose, 11=u_lip, 12=l_lip, 13=mouth)
+    """
+    import torch
+    import torch.nn as nn
+    import coremltools as ct
+    from transformers import SegformerForSemanticSegmentation
+
+    repo_id = "alexkrz/segformer-b0-celebamask_hq"
+    log(f"Downloading & converting SegFormer-B0 Face Parser ({repo_id}) -> {out_pkg.name} (fp32={fp32})...")
+    base = SegformerForSemanticSegmentation.from_pretrained(repo_id)
+    base.eval()
+
+    class SegFormerWrapper(nn.Module):
+        def __init__(self, m):
+            super().__init__()
+            self.m = m
+            self.register_buffer("mean", torch.tensor([0.485, 0.456, 0.406], dtype=torch.float32).view(1, 3, 1, 1))
+            self.register_buffer("std", torch.tensor([0.229, 0.224, 0.225], dtype=torch.float32).view(1, 3, 1, 1))
+
+        def forward(self, x):
+            xn = (x - self.mean) / self.std
+            return self.m(pixel_values=xn).logits
+
+    wrapper = SegFormerWrapper(base).eval()
+    dummy = torch.rand(1, 3, 512, 512, dtype=torch.float32)
+    with torch.no_grad():
+        traced = torch.jit.trace(wrapper, dummy, strict=False)
+        test_out = traced(dummy)
+        log(f"  SegFormer-B0 traced OK, logits shape={tuple(test_out.shape)}")
+
+    precision = ct.precision.FLOAT32 if fp32 else ct.precision.FLOAT16
+    mlmodel = ct.convert(
+        traced,
+        inputs=[ct.TensorType(name="input", shape=(1, 3, 512, 512), dtype=np.float32)],
+        outputs=[ct.TensorType(name="logits")],
+        convert_to="mlprogram",
+        minimum_deployment_target=ct.target.iOS16,
+        compute_precision=precision,
+    )
+    if out_pkg.exists():
+        shutil.rmtree(out_pkg, ignore_errors=True)
+    mlmodel.save(str(out_pkg))
+    sz = dir_size_bytes(out_pkg)
+    log(f"  Saved {out_pkg.name}: {sz/1e6:.2f} MB")
+    return out_pkg.exists() and sz > 1_000_000
+
+
+def run_isolated_segformer(out_pkg: Path, fp32: bool = False) -> bool:
+    code = (
+        f"import sys; sys.path.insert(0, {repr(str(Path(__file__).parent))}); "
+        f"from pathlib import Path; import convert_models as cm; "
+        f"ok = cm.convert_segformer_face_b0(Path({repr(str(out_pkg))}), fp32={fp32}); "
+        f"sys.exit(0 if ok else 1)"
+    )
+    try:
+        res = subprocess.run([sys.executable, "-c", code], timeout=420)
+        return res.returncode == 0 and (out_pkg / "Manifest.json").exists()
+    except Exception as e:
+        log(f"  SegFormer isolated conversion failed (fp32={fp32}): {e}")
+        return False
+
+
 def convert_single_tflite_hair(tflite_path: Path, out_pkg: Path, fp32=False):
     import torch
     import coremltools as ct
@@ -1209,6 +1275,12 @@ def main():
 
     # 4. BiSeNet ResNet-34/18 19-Class Face Parser (~45 MB FP16 ANE)
     try_optional_model(BISENET_URLS, work / "bisenet.onnx", out / "bisenet_18.mlpackage", size=512, min_bytes=30_000_000, out_root=out)
+
+    # 4a. [v27.0] SegFormer-B0 CelebAMask-HQ 19-Class Face Parser (~7.5 MB FP16 ANE — runs concurrently with BiSeNet-18!)
+    sf_pkg = out / "segformer_face.mlpackage"
+    if not (sf_pkg / "Manifest.json").exists():
+        if not run_isolated_segformer(sf_pkg, fp32=False):
+            run_isolated_segformer(sf_pkg, fp32=True)
 
     # 4b. MediaPipe Face Landmarker 478-Point 3D Mesh + 10 Iris Points (~2.5 MB FP16 ANE, ~2ms/frame!)
     try_optional_model(FACE_MESH_478_URLS, work / "face_mesh_478.onnx", out / "face_mesh_478.mlpackage", size=256, min_bytes=2_000_000, out_root=out, allow_fp32_fallback=False)
