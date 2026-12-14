@@ -1211,6 +1211,7 @@ final class SwapViewModel: ObservableObject {
         var bisenetRegion: Bool
         var preserveInnerMouth: Bool
         var useVideoMouth: Bool?
+        var keepOriginalEyebrows: Bool?
         var restoreEyes: Bool
         var restoreEyesBlend: Float
         var contourMask: Bool
@@ -1272,6 +1273,7 @@ final class SwapViewModel: ObservableObject {
             bisenetRegion: o.bisenetRegion,
             preserveInnerMouth: o.preserveInnerMouth,
             useVideoMouth: o.useVideoMouth,
+            keepOriginalEyebrows: o.keepOriginalEyebrows,
             restoreEyes: o.restoreEyes,
             restoreEyesBlend: o.restoreEyesBlend,
             contourMask: o.contourMask,
@@ -1339,6 +1341,7 @@ final class SwapViewModel: ObservableObject {
         o.bisenetRegion = s.bisenetRegion
         o.preserveInnerMouth = s.preserveInnerMouth
         o.useVideoMouth = s.useVideoMouth ?? true
+        o.keepOriginalEyebrows = s.keepOriginalEyebrows ?? false
         o.restoreEyes = s.restoreEyes
         o.restoreEyesBlend = s.restoreEyesBlend
         o.contourMask = s.contourMask
