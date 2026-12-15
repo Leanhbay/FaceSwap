@@ -476,6 +476,47 @@ final class SwapViewModel: ObservableObject {
     }
 
     /// [v28.1] Batch-scan up to 30 source photos into the 5 main slots + up to 36-angle 3D Pose Bank!
+    /// [v28.2] Streams unlimited photo providers (100..2000+) into the 36-angle 3D Pose Bank without spiking RAM.
+    func loadMultipleSourceProviders(_ providers: [NSItemProvider]) {
+        guard !providers.isEmpty else { return }
+        isHarvestingSourceVideo = true
+        hint = "Đang quét 0/\(providers.count) ảnh nguồn (36 góc 3D)…"
+        Task { [weak self] in
+            guard let self = self else { return }
+            do {
+                let res = try await SourceVideoHarvester.harvestFromProviders(providers) { done, total in
+                    Task { @MainActor [weak self] in
+                        self?.hint = "Đang quét \(done)/\(total) ảnh nguồn (36 góc 3D)…"
+                    }
+                }
+                await MainActor.run {
+                    for (slot, angle) in res.slotBest {
+                        self.slots[slot] = SourceSlotState(
+                            thumb: angle.thumb,
+                            embedding: angle.embedding,
+                            yawDeg: angle.yawDeg,
+                            pitchDeg: angle.pitchDeg,
+                            geometry: angle.geometry
+                        )
+                    }
+                    self.harvestedExtraPoses = res.allPoses
+                    self.activeFace = .front
+                    self.selectedSourceSlot = .front
+                    self.isHarvestingSourceVideo = false
+                    self.hint = "Đã quét \(res.validFaces)/\(providers.count) ảnh → lưu \(res.allPoses.count) góc 3D sắc nét nhất!"
+                    if let front = self.slots[.front] {
+                        LocalVaultStore.saveDefaultSource(thumb: front.thumb, embedding: front.embedding)
+                    }
+                }
+            } catch {
+                await MainActor.run {
+                    self.isHarvestingSourceVideo = false
+                    self.hint = "Lỗi quét ảnh nguồn: \(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
     func loadMultipleSourcePhotos(_ images: [UIImage]) {
         guard !images.isEmpty else { return }
         isHarvestingSourceVideo = true
