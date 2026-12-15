@@ -140,14 +140,14 @@ final class SwapViewModel: ObservableObject {
             o.opticalFlowSmooth = true
             o.mklColorTransfer = true
             o.physicsRelighting = true
-            o.motionBlurMatch = true
-            o.defocusMatch = true
+            o.motionBlurMatch = false
+            o.defocusMatch = false
             o.spectralReGrain = true
             o.identityAnchor = true
             o.restoreEyes = false
             o.restoreEyesBlend = 0.12
             o.gazeAlignment = false
-            o.makeupTransfer = 0.08
+            o.makeupTransfer = 0.0
             o.textureTransfer = 0.14
             o.sharpenStrength = 0.42
             o.maskBlur = 0.25
@@ -163,13 +163,13 @@ final class SwapViewModel: ObservableObject {
             o.restoreEyes = false
             o.restoreEyesBlend = 0.12
             o.gazeAlignment = false
-            o.makeupTransfer = 0.08
+            o.makeupTransfer = 0.0
             o.textureTransfer = 0.14
             o.sharpenStrength = 0.40
             o.maskBlur = 0.28
             o.blendStrength = 1.00
         case .closeUp512:
-            o.detailBoost2x = true
+            o.detailBoost2x = false
             o.twoPassTracking = true
             o.expressionRestorer = false
             o.enhancerBlend = 0.50
@@ -178,7 +178,7 @@ final class SwapViewModel: ObservableObject {
             o.restoreEyes = false
             o.restoreEyesBlend = 0.12
             o.gazeAlignment = false
-            o.makeupTransfer = 0.08
+            o.makeupTransfer = 0.0
             o.textureTransfer = 0.14
             o.sharpenStrength = 0.44
             o.maskBlur = 0.25
@@ -191,13 +191,13 @@ final class SwapViewModel: ObservableObject {
             o.xsegOcclusion = true
             o.bisenetRegion = true
             o.glassesReflection = true
-            o.differencingMask = true
+            o.differencingMask = false
             o.laplacianBlend = true
             o.opticalFlowSmooth = true
             o.restoreEyes = false
             o.restoreEyesBlend = 0.12
             o.gazeAlignment = false
-            o.makeupTransfer = 0.08
+            o.makeupTransfer = 0.0
             o.textureTransfer = 0.14
             o.sharpenStrength = 0.40
             o.maskBlur = 0.24
@@ -494,19 +494,18 @@ final class SwapViewModel: ObservableObject {
                         self.slots[slot] = SourceSlotState(
                             thumb: angle.thumb,
                             embedding: angle.embedding,
-                            yawDeg: angle.yawDeg,
-                            pitchDeg: angle.pitchDeg,
-                            geometry: angle.geometry
+                            detectedYaw: angle.yawDeg,
+                            detectedPitch: angle.pitchDeg,
+                            geometry: angle.geometry,
+                            statusText: "Đa góc 3D",
+                            isValid: true
                         )
                     }
                     self.harvestedExtraPoses = res.allPoses
-                    self.activeFace = .front
-                    self.selectedSourceSlot = .front
                     self.isHarvestingSourceVideo = false
-                    self.hint = "Đã quét \(res.validFaces)/\(providers.count) ảnh → lưu \(res.allPoses.count) góc 3D sắc nét nhất!"
-                    if let front = self.slots[.front] {
-                        LocalVaultStore.saveDefaultSource(thumb: front.thumb, embedding: front.embedding)
-                    }
+                    self.hint = "Đã quét \(res.validFaces)/\(providers.count) ảnh → lưu \(res.allPoses.count) góc 3D sắc nét nhất! · 3D: \(self.accuracyPercent)%"
+                    LocalVaultStore.shared.saveFaceProfile(name: "", slots: self.slots)
+                    self.savedFaces = LocalVaultStore.shared.loadFaces()
                 }
             } catch {
                 await MainActor.run {
@@ -1479,6 +1478,28 @@ final class SwapViewModel: ObservableObject {
             o.textureTransfer = 0.0
             if o.skinSmoothing > 0.12 { o.skinSmoothing = 0.08 }
             UserDefaults.standard.set(true, forKey: migKey)
+            didMigrate = true
+        }
+        // [v28.3] One-Time Lean Defaults Migration: turns off dead/blurring/identity-drifting toggles on existing installs
+        let migKey283 = "faceswap.tuning.migrated_v28_3"
+        if !UserDefaults.standard.bool(forKey: migKey283) {
+            o.useCodeFormer = false
+            o.expressionRestorer = false
+            o.faceEditor.enabled = false
+            o.detailBoost2x = false
+            o.contourMask = false
+            o.bisenetRegion = true
+            o.faceDebugger = false
+            o.restoreEyes = false
+            o.gazeAlignment = false
+            o.makeupTransfer = 0.0
+            o.differencingMask = false
+            o.motionBlurMatch = false
+            o.defocusMatch = false
+            o.glassesReflection = false
+            o.autoRotation = false
+            o.textureTransfer = 0.14
+            UserDefaults.standard.set(true, forKey: migKey283)
             didMigrate = true
         }
 
