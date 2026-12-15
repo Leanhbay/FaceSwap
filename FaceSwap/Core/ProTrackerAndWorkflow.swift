@@ -823,7 +823,8 @@ enum TwoPassBidirectionalSmoother {
 
 // MARK: - [v9.9] Source-Video Multi-Angle 3D Harvester (Auto-extracts 5 main slots + up to 12 sharp yaw/pitch bins!)
 
-struct HarvestedSourceAngle {
+struct HarvestedSourceAngle: Identifiable {
+    let id = UUID()
     let thumb: UIImage
     let embedding: [Float]
     let yawDeg: Double
@@ -953,7 +954,7 @@ enum SourceVideoHarvester {
             }
         }
 
-        let sortedBins = binBest.values.sorted { $0.sharpness > $1.sharpness }.prefix(36)
+        let sortedBins = binBest.values.sorted { $0.sharpness > $1.sharpness }.prefix(40)
         let allPoses = sortedBins.map {
             PoseReferenceFace(yawDeg: $0.yawDeg, pitchDeg: $0.pitchDeg, embedding: $0.embedding, geometry: $0.geometry)
         }
@@ -1067,7 +1068,7 @@ enum SourceVideoHarvester {
                 binBest[key] = c
             }
         }
-        let sortedBins = binBest.values.sorted { $0.sharpness > $1.sharpness }.prefix(36)
+        let sortedBins = binBest.values.sorted { $0.sharpness > $1.sharpness }.prefix(40)
         let allPoses = sortedBins.map {
             PoseReferenceFace(yawDeg: $0.yawDeg, pitchDeg: $0.pitchDeg, embedding: $0.embedding, geometry: $0.geometry)
         }
@@ -1166,11 +1167,146 @@ enum SourceVideoHarvester {
                 binBest[key] = c
             }
         }
-        let sortedBins = binBest.values.sorted { $0.sharpness > $1.sharpness }.prefix(36)
+        let sortedBins = binBest.values.sorted { $0.sharpness > $1.sharpness }.prefix(40)
         let allPoses = sortedBins.map {
             PoseReferenceFace(yawDeg: $0.yawDeg, pitchDeg: $0.pitchDeg, embedding: $0.embedding, geometry: $0.geometry)
         }
         return SourceVideoHarvestResult(slotBest: slotBest, allPoses: allPoses, scannedFrames: images.count, validFaces: candidates.count)
+    }
+
+    /// [v28.4] Extracts a single HarvestedSourceAngle from a UIImage (used for incremental 1-by-1 or batch upload up to 40 photos).
+    static func extractAngle(from ui: UIImage, detector: FaceDetector, recognizer: ArcFace) -> HarvestedSourceAngle? {
+        var result: HarvestedSourceAngle? = nil
+        autoreleasepool {
+            let maxSide: CGFloat = 1080
+            let scaledUI: UIImage = {
+                let s = ui.size
+                let m = max(s.width, s.height)
+                guard m > maxSide else { return ui }
+                let scale = maxSide / m
+                let newSize = CGSize(width: floor(s.width * scale), height: floor(s.height * scale))
+                let renderer = UIGraphicsImageRenderer(size: newSize)
+                return renderer.image { _ in ui.draw(in: CGRect(origin: .zero, size: newSize)) }
+            }()
+            guard let cg = scaledUI.cgImage, let pb = pixelBuffer(from: cg) else { return }
+            guard let faces = try? detector.detect(in: pb, deepSmallFaceScan: false),
+                  let bestFace = faces.first,
+                  bestFace.box.width >= 48 else { return }
+
+            CVPixelBufferLockBaseAddress(pb, .readOnly)
+            guard let base = CVPixelBufferGetBaseAddress(pb) else {
+                CVPixelBufferUnlockBaseAddress(pb, .readOnly)
+                return
+            }
+            let w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb), bpr = CVPixelBufferGetBytesPerRow(pb)
+            let ptr = base.bindMemory(to: UInt8.self, capacity: bpr * h)
+
+            guard let to112 = FaceAlign.similarity(from: bestFace.points, to: FaceAlign.template(size: ArcFace.inputSize)) else {
+                CVPixelBufferUnlockBaseAddress(pb, .readOnly)
+                return
+            }
+            var crop112 = [Float](repeating: 0, count: ArcFace.inputSize * ArcFace.inputSize * 3)
+            ImageOps.warpToFace(base: UnsafePointer(ptr), srcWidth: w, srcHeight: h, srcBPR: bpr,
+                                dstToSrc: to112.inverse(), size: ArcFace.inputSize, out: &crop112)
+            CVPixelBufferUnlockBaseAddress(pb, .readOnly)
+
+            let sharp = laplacianSharpness(crop112, size: ArcFace.inputSize)
+            guard let emb = try? recognizer.embedding(planarRGB: crop112) else { return }
+            let thumb = FrameImage.thumbnail(from: pb, face: bestFace.box, size: 220) ?? scaledUI
+            result = HarvestedSourceAngle(
+                thumb: thumb,
+                embedding: emb,
+                yawDeg: bestFace.yawDeg,
+                pitchDeg: bestFace.pitchDeg,
+                geometry: bestFace.geometry,
+                sharpness: sharp
+            )
+        }
+        return result
+    }
+
+    /// [v28.4] Builds the 5 main slots + up to 40 pose references directly from the user's curated photo bank.
+    static func buildResult(from bank: [HarvestedSourceAngle], scannedCount: Int) -> SourceVideoHarvestResult {
+        var slotBest: [SourceAngleSlot: HarvestedSourceAngle] = [:]
+        for slot in SourceAngleSlot.allCases {
+            var bestCand: HarvestedSourceAngle?
+            var bestScore: Double = -1e9
+            for c in bank {
+                let yawErr = abs(c.yawDeg - slot.targetYaw)
+                let pitchErr = abs(c.pitchDeg - slot.targetPitch)
+                if slot != .front && (yawErr > 35.0 || pitchErr > 28.0) { continue }
+                let score = Double(c.sharpness) * 120.0 - (yawErr * 1.1 + pitchErr * 1.1)
+                if score > bestScore { bestScore = score; bestCand = c }
+            }
+            if let bc = bestCand { slotBest[slot] = bc }
+        }
+        if slotBest[.front] == nil, let fallbackFront = bank.min(by: { abs($0.yawDeg) + abs($0.pitchDeg) < abs($1.yawDeg) + abs($1.pitchDeg) }) {
+            slotBest[.front] = fallbackFront
+        }
+        let allPoses = bank.prefix(40).map {
+            PoseReferenceFace(yawDeg: $0.yawDeg, pitchDeg: $0.pitchDeg, embedding: $0.embedding, geometry: $0.geometry)
+        }
+        return SourceVideoHarvestResult(slotBest: slotBest, allPoses: allPoses, scannedFrames: scannedCount, validFaces: bank.count)
+    }
+
+    /// [v28.4] Appends 1 or many photo library providers into the user's curated 40-photo bank.
+    static func appendFromProviders(_ providers: [NSItemProvider],
+                                    existing: [HarvestedSourceAngle],
+                                    maxTotal: Int = 40,
+                                    onProgress: ((Int, Int) -> Void)? = nil) async throws -> ([HarvestedSourceAngle], SourceVideoHarvestResult) {
+        let remaining = max(0, maxTotal - existing.count)
+        guard remaining > 0 else {
+            return (existing, buildResult(from: existing, scannedCount: 0))
+        }
+        let slice = Array(providers.prefix(remaining))
+        let detector = FaceDetector()
+        guard let recURL = FaceModels.recognizer else { throw ModelError.missing("w600k_r50") }
+        let recognizer = try ArcFace(url: recURL)
+
+        var added: [HarvestedSourceAngle] = []
+        for (idx, provider) in slice.enumerated() {
+            onProgress?(idx + 1, slice.count)
+            guard let ui = await MultiImagePicker.loadFastImage(from: provider, maxPixel: 1080) else { continue }
+            if let angle = extractAngle(from: ui, detector: detector, recognizer: recognizer) {
+                added.append(angle)
+            }
+        }
+        let merged = Array((existing + added).prefix(maxTotal))
+        guard !merged.isEmpty else {
+            throw NSError(domain: "SourceVideoHarvester", code: 3,
+                          userInfo: [NSLocalizedDescriptionKey: "Không tìm thấy khuôn mặt rõ nét trong các ảnh đã chọn"])
+        }
+        return (merged, buildResult(from: merged, scannedCount: slice.count))
+    }
+
+    /// [v28.4] Appends 1 or many image file URLs from the iOS Files app into the user's curated 40-photo bank.
+    static func appendFromFileURLs(_ urls: [URL],
+                                   existing: [HarvestedSourceAngle],
+                                   maxTotal: Int = 40,
+                                   onProgress: ((Int, Int) -> Void)? = nil) async throws -> ([HarvestedSourceAngle], SourceVideoHarvestResult) {
+        let remaining = max(0, maxTotal - existing.count)
+        guard remaining > 0 else {
+            return (existing, buildResult(from: existing, scannedCount: 0))
+        }
+        let slice = Array(urls.prefix(remaining))
+        let detector = FaceDetector()
+        guard let recURL = FaceModels.recognizer else { throw ModelError.missing("w600k_r50") }
+        let recognizer = try ArcFace(url: recURL)
+
+        var added: [HarvestedSourceAngle] = []
+        for (idx, url) in slice.enumerated() {
+            onProgress?(idx + 1, slice.count)
+            guard let ui = FileImagePicker.loadFastImage(from: url, maxPixel: 1080) else { continue }
+            if let angle = extractAngle(from: ui, detector: detector, recognizer: recognizer) {
+                added.append(angle)
+            }
+        }
+        let merged = Array((existing + added).prefix(maxTotal))
+        guard !merged.isEmpty else {
+            throw NSError(domain: "SourceVideoHarvester", code: 3,
+                          userInfo: [NSLocalizedDescriptionKey: "Không tìm thấy khuôn mặt rõ nét trong các tệp ảnh đã chọn"])
+        }
+        return (merged, buildResult(from: merged, scannedCount: slice.count))
     }
 
     private static func laplacianSharpness(_ planar: [Float], size: Int) -> Float {
