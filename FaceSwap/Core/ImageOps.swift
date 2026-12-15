@@ -658,7 +658,7 @@ enum ImageOps {
         //    Expands search box vertically (up to max(11px, 0.42*mouthH)) so any fuller/taller swapped source lip
         //    overhanging outside outerLipPolygon is cleanly erased back to tone-matched perioral skin!
         let featherRad = max(3.8, min(6.2, Float(size) * 0.0105))
-        let overhangRad = max(11.0, min(22.0, mouthH * 0.42))
+        let overhangRad = max(13.0, min(24.0, mouthH * 0.48))
         let expandCorner = max(12.0, mouthW * 0.26)
         let bx0 = max(2, Int(minX - expandCorner - featherRad - 2))
         let bx1 = min(size - 3, Int(maxX + expandCorner + featherRad + 2))
@@ -795,9 +795,10 @@ enum ImageOps {
                         let tRed = tr - (tg * 0.55 + tb * 0.45)
                         let redExcess = gRed - tRed
                         let lumDrop = tLum - gLum
-                        if redExcess > 0.018 || lumDrop > 0.022 {
-                            let rt = min(max((redExcess - 0.018) / 0.042, 0.0), 1.0)
-                            let lt = min(max((lumDrop - 0.022) / 0.045, 0.0), 1.0)
+                        // [v28.8] Tighter perioral overhang eraser wipes even faint pink outer source-lip rims completely
+                        if redExcess > 0.008 || lumDrop > 0.012 {
+                            let rt = min(max((redExcess - 0.008) / 0.028, 0.0), 1.0)
+                            let lt = min(max((lumDrop - 0.012) / 0.032, 0.0), 1.0)
                             let st = max(rt, lt)
                             let envT = 1.0 - min(max((distOut - solidMargin) / max(2.0, overhangRad - solidMargin), 0.0), 1.0)
                             let envS = envT * envT * (3.0 - 2.0 * envT)
@@ -1675,8 +1676,9 @@ enum ImageOps {
                     let insideOut = pointInPoly(px, py, outerLipPolygon)
                     let dOut = minDistToPoly(px, py, outerLipPolygon)
                     let sd: Float = insideOut ? -dOut : dOut
-                    let solidR: Float =  2.5 * scale
-                    let fadeR: Float  = 11.5 * scale
+                    // [v28.8] Crisp 1.4..5.6px lip border (paired with v28.8 overhang eraser + temporally smoothed outerLipPolygon -> ZERO double-lip halo!)
+                    let solidR: Float =  1.4 * scale
+                    let fadeR: Float  =  5.6 * scale
                     if sd <= fadeR {
                         let t = 1.0 - min(max((sd - solidR) / max(1.0, fadeR - solidR), 0.0), 1.0)
                         let s = t * t * t * (t * (t * 6.0 - 15.0) + 10.0)

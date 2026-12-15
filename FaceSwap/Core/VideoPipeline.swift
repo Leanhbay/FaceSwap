@@ -815,6 +815,8 @@ final class VideoPipeline {
         var prevOrigCache: [Int: [Float]] = [:]
         var prevMaskCache: [Int: [Float]] = [:]
         var prevFinalMaskCache: [Int: [Float]] = [:]
+        var prevOuterLipCache: [Int: [CGPoint]] = [:]
+        var prevInnerLipCache: [Int: [CGPoint]] = [:]
         var prevOccMaskCache: [Int: [Float]] = [:]
         var prevMouthOpenCache: [Int: Float] = [:]
         var prevHairPriorCache: [Int: [Float]] = [:]
@@ -898,6 +900,8 @@ final class VideoPipeline {
                                 prevOrigCache.removeAll()
                                 prevMaskCache.removeAll()
                                 prevFinalMaskCache.removeAll()
+                                prevOuterLipCache.removeAll()
+                                prevInnerLipCache.removeAll()
                                 prevOccMaskCache.removeAll()
                                 prevMouthOpenCache.removeAll()
                                 prevHairPriorCache.removeAll()
@@ -1935,15 +1939,35 @@ final class VideoPipeline {
                                         // - OFF (useVideoMouth=false): erases 100% of any residual original video lip-contour line & polishes source lips!
                                         var usedLivePortraitMouth = false
                                         var usedSourceLip40 = false
+                                        // [v28.8] Velocity-Adaptive Temporal Lip Polygon Lock (keeps native 1080p video mouth 1:1 in phase with smoothed face!)
+                                        let rawOutLipPoly: [CGPoint] = (lm68 != nil && !lm68!.outerLips.isEmpty)
+                                            ? lm68!.outerLips.map { CGPoint(x: $0.x * meshScale, y: $0.y * meshScale) }
+                                            : m.face.innerMouthPoints.map { activeToFace.apply($0) }
+                                        let rawInLipPoly: [CGPoint] = (lm68 != nil && !lm68!.innerLips.isEmpty)
+                                            ? lm68!.innerLips.map { CGPoint(x: $0.x * meshScale, y: $0.y * meshScale) }
+                                            : rawOutLipPoly
+                                        let smoothPoly: ([CGPoint], [CGPoint]?) -> [CGPoint] = { cur, prev in
+                                            guard options.temporalSmooth, let p = prev, p.count == cur.count, !cur.isEmpty else { return cur }
+                                            let normS = max(1.0, CGFloat(outSize) / 512.0)
+                                            var out = [CGPoint](repeating: .zero, count: cur.count)
+                                            for k in 0..<cur.count {
+                                                let dx = cur[k].x - p[k].x
+                                                let dy = cur[k].y - p[k].y
+                                                let d = hypot(dx, dy) / normS
+                                                let mt = min(max((d - 1.2) / 4.8, 0.0), 1.0)
+                                                let mw = mt * mt * (3.0 - 2.0 * mt)
+                                                let a: CGFloat = 0.45 + 0.47 * mw
+                                                out[k] = CGPoint(x: p[k].x + dx * a, y: p[k].y + dy * a)
+                                            }
+                                            return out
+                                        }
+                                        let stableOutLipPoly = smoothPoly(rawOutLipPoly, prevOuterLipCache[m.targetIndex])
+                                        let stableInLipPoly = smoothPoly(rawInLipPoly, prevInnerLipCache[m.targetIndex])
+                                        if !stableOutLipPoly.isEmpty { prevOuterLipCache[m.targetIndex] = stableOutLipPoly }
+                                        if !stableInLipPoly.isEmpty { prevInnerLipCache[m.targetIndex] = stableInLipPoly }
                                         if options.useVideoMouth {
-                                            let outLipPoly: [CGPoint] = (lm68 != nil && !lm68!.outerLips.isEmpty)
-                                                ? lm68!.outerLips.map { CGPoint(x: $0.x * meshScale, y: $0.y * meshScale) }
-                                                : m.face.innerMouthPoints.map { activeToFace.apply($0) }
-                                            let inLipPoly: [CGPoint] = (lm68 != nil && !lm68!.innerLips.isEmpty)
-                                                ? lm68!.innerLips.map { CGPoint(x: $0.x * meshScale, y: $0.y * meshScale) }
-                                                : outLipPoly
-                                            if outLipPoly.count >= 8 {
-                                                ImageOps.alignLipContourAndCorners(orig: activeOrig, gen: &face, size: outSize, outerLipPolygon: outLipPoly, innerLipPolygon: inLipPoly)
+                                            if stableOutLipPoly.count >= 8 {
+                                                ImageOps.alignLipContourAndCorners(orig: activeOrig, gen: &face, size: outSize, outerLipPolygon: stableOutLipPoly, innerLipPolygon: stableInLipPoly)
                                             }
                                         } else if let lm = lm68, !lm.outerLips.isEmpty {
                                             let outLipPoly = lm.outerLips.map { CGPoint(x: $0.x * meshScale, y: $0.y * meshScale) }
@@ -2238,51 +2262,93 @@ final class VideoPipeline {
                                             let hairRG = hairMeanR - hairMeanG
                                             let hairGB = hairMeanG - hairMeanB
 
-                                            // [v28.7] Single Monotonic Anti-50/50 Stage-2 Hair & Eyebrow Matte:
-                                            // - Zero binary threshold cliff (no min/max jump!) -> zero frame-to-frame flicker
-                                            // - Chroma-guided gate distinguishes true bangs from cool/dark eyebrow hair -> decisive 0.0 vs 1.0
-                                            let browBandY0 = Int(Float(outSize) * 0.16)
-                                            let browBandY1 = min(outSize, Int(Float(outSize) * 0.38))
+                                            // [v28.8] 3D FaceMesh-478 Geometric Eyebrow-Tail Boxes (100% immune to SegFormer mislabeling brow tails as hair!):
+                                            let browPadX = Float(outSize) * 0.022
+                                            let browPadUp = Float(outSize) * 0.028
+                                            let browPadDn = Float(outSize) * 0.012
+                                            var lbX0: Float = (lBrowCX - 0.105) * Float(outSize), lbX1: Float = (lBrowCX + 0.095) * Float(outSize)
+                                            var lbY0: Float = (lBrowCY - 0.042) * Float(outSize), lbY1: Float = (lBrowCY + 0.028) * Float(outSize)
+                                            var rbX0: Float = (rBrowCX - 0.095) * Float(outSize), rbX1: Float = (rBrowCX + 0.105) * Float(outSize)
+                                            var rbY0: Float = (rBrowCY - 0.042) * Float(outSize), rbY1: Float = (rBrowCY + 0.028) * Float(outSize)
+                                            if let lm = lm68, lm.isMesh478, lm.points.count >= 468 {
+                                                let lAll = [70, 63, 105, 66, 107, 46, 53, 52, 65, 55]
+                                                let rAll = [300, 293, 334, 296, 336, 276, 283, 282, 295, 285]
+                                                var ax0 = Float.greatestFiniteMagnitude, ax1 = -Float.greatestFiniteMagnitude
+                                                var ay0 = Float.greatestFiniteMagnitude, ay1 = -Float.greatestFiniteMagnitude
+                                                for k in lAll {
+                                                    let px = Float(lm.points[k].x * meshScale), py = Float(lm.points[k].y * meshScale)
+                                                    if px < ax0 { ax0 = px }; if px > ax1 { ax1 = px }
+                                                    if py < ay0 { ay0 = py }; if py > ay1 { ay1 = py }
+                                                }
+                                                var bx0 = Float.greatestFiniteMagnitude, bx1 = -Float.greatestFiniteMagnitude
+                                                var by0 = Float.greatestFiniteMagnitude, by1 = -Float.greatestFiniteMagnitude
+                                                for k in rAll {
+                                                    let px = Float(lm.points[k].x * meshScale), py = Float(lm.points[k].y * meshScale)
+                                                    if px < bx0 { bx0 = px }; if px > bx1 { bx1 = px }
+                                                    if py < by0 { by0 = py }; if py > by1 { by1 = py }
+                                                }
+                                                lbX0 = ax0 - browPadX; lbX1 = ax1 + browPadX; lbY0 = ay0 - browPadUp; lbY1 = ay1 + browPadDn
+                                                rbX0 = bx0 - browPadX; rbX1 = bx1 + browPadX; rbY0 = by0 - browPadUp; rbY1 = by1 + browPadDn
+                                            }
+                                            let boxFeather = max(3.5, Float(outSize) * 0.008)
+                                            let geomBrowWeight: (Float, Float) -> Float = { px, py in
+                                                let dl = max(max(lbX0 - px, px - lbX1), max(lbY0 - py, py - lbY1))
+                                                let dr = max(max(rbX0 - px, px - rbX1), max(rbY0 - py, py - rbY1))
+                                                let d = min(dl, dr)
+                                                if d <= 0.0 { return 1.0 }
+                                                if d >= boxFeather { return 0.0 }
+                                                let t = 1.0 - d / boxFeather
+                                                return t * t * (3.0 - 2.0 * t)
+                                            }
+
+                                            // [v28.8] 3D-Anchored Chroma-Guided Stage-2 Hair vs Eyebrow Matte:
+                                            // Inside the 3D eyebrow-tail boxes, ONLY pixels matching the real sampled foreground hair chroma
+                                            // may carve to 0.0 (real bangs on top); cool/dark original brow tails mislabeled as hair by SegFormer
+                                            // are forced to 1.0 -> ZERO floating dark brow smudge & ZERO flicker!
+                                            let browBandY0 = Int(Float(outSize) * 0.15)
+                                            let browBandY1 = min(outSize, Int(Float(outSize) * 0.40))
                                             var finalMask = [Float](repeating: 0.0, count: oPlaneS2)
                                             for y in 0..<outSize {
                                                 let inBrowBand = (y >= browBandY0 && y < browBandY1)
                                                 let row = y * outSize
+                                                let fy = Float(y) + 0.5
                                                 for x in 0..<outSize {
                                                     let i = row + x
                                                     let s1 = stage1Mask[i]
                                                     let oS = max(outerSilky[i], 1e-4)
                                                     var fgKeep = min(1.0, max(0.0, activeMask[i] / oS))
-                                                    if inBrowBand, let dbArr = dbStage2 {
+                                                    if inBrowBand {
                                                         let smV = strandMatchForLock?[i] ?? 0.0
                                                         let hkV = hairKeepForLock?[i] ?? 1.0
                                                         let sfH = sfHairS2?[i] ?? 0.0
                                                         let biH = biHairS2?[i] ?? 0.0
-                                                        let dbV = dbArr[i]
+                                                        let dbV = dbStage2?[i] ?? 0.0
+                                                        let gBrow = geomBrowWeight(Float(x) + 0.5, fy)
+                                                        let browProt = max(dbV, gBrow)
                                                         let rawHair = max(1.0 - hkV, max(sfH * 0.92, max(biH * 0.85, smV)))
                                                         var effHair = rawHair
-                                                        if dbV > 0.08 && hasHairColorRef && activeOrig.count >= oPlaneS2 * 3 {
+                                                        if browProt > 0.08 && hasHairColorRef && activeOrig.count >= oPlaneS2 * 3 {
                                                             let r = activeOrig[i]
                                                             let g = activeOrig[oPlaneS2 + i]
                                                             let b = activeOrig[2 * oPlaneS2 + i]
                                                             let distRGB = (abs(r - hairMeanR) + abs(g - hairMeanG) + abs(b - hairMeanB)) * 0.3333
                                                             let distChroma = (abs((r - g) - hairRG) + abs((g - b) - hairGB)) * 0.5
-                                                            let cScore = 1.0 - min(1.0, max(0.0, (distRGB * 0.55 + distChroma * 0.95 - 0.055) / 0.145))
-                                                            if cScore < 0.42 {
-                                                                // Suppress false hair-mask bleed onto cool/dark eyebrow hairs
-                                                                effHair = rawHair * (0.32 + 0.68 * (cScore / 0.42))
+                                                            let cScore = 1.0 - min(1.0, max(0.0, (distRGB * 0.50 + distChroma * 1.05 - 0.052) / 0.140))
+                                                            if cScore < 0.46 {
+                                                                // Strongly suppress false hair-mask bleed onto cool/dark original brow tail!
+                                                                effHair = rawHair * (0.16 + 0.84 * (cScore / 0.46))
                                                             } else if rawHair > 0.22 {
-                                                                // Decisive boost for genuine foreground bangs crossing the brow
-                                                                effHair = max(rawHair, min(1.0, rawHair * 1.18 + 0.12 * cScore))
+                                                                // Decisive boost for genuine foreground bangs matching sampled hair chroma
+                                                                effHair = max(rawHair, min(1.0, rawHair * 1.22 + 0.14 * cScore))
                                                             }
                                                         }
-                                                        // Crisp Anti-50/50 S-curve (0.30..0.52) eliminates muddy half-transparent double-brow blur
-                                                        let ht = min(max((effHair - 0.30) / 0.22, 0.0), 1.0)
+                                                        // Crisp Anti-50/50 S-curve (0.32..0.52) eliminates muddy half-transparent double-brow blur
+                                                        let ht = min(max((effHair - 0.32) / 0.20, 0.0), 1.0)
                                                         let hairOnlyKeep = 1.0 - (ht * ht * (3.0 - 2.0 * ht))
                                                         let solidNonHairOccluder = (occSoft[i] < 0.08 && rawHair < 0.18)
-                                                        if dbV > 0.08 && !solidNonHairOccluder {
-                                                            let bwT = min(max((dbV - 0.08) / 0.18, 0.0), 1.0)
+                                                        if browProt > 0.08 && !solidNonHairOccluder {
+                                                            let bwT = min(max((browProt - 0.08) / 0.18, 0.0), 1.0)
                                                             let bwW = bwT * bwT * (3.0 - 2.0 * bwT)
-                                                            // Single continuous blend (zero binary branch!) -> replaces blurry 256px xseg_1 inside brow
                                                             fgKeep = fgKeep * (1.0 - bwW) + hairOnlyKeep * bwW
                                                         } else if effHair > 0.34 {
                                                             fgKeep = min(fgKeep, hairOnlyKeep)
@@ -2291,8 +2357,7 @@ final class VideoPipeline {
                                                     finalMask[i] = s1 * fgKeep
                                                 }
                                             }
-                                            // [v28.7] Upper-Forehead & Brow-Hair Intersection Temporal Anti-Flicker Lock (y: 0..42%):
-                                            // Extra-steady damping right at brow–bangs intersections (alpha=0.28..0.92) + forehead (0.40..0.94)
+                                            // [v28.8] Upper-Forehead & 3D Brow-Hair Intersection Temporal Anti-Flicker Lock (y: 0..42%):
                                             if options.temporalSmooth,
                                                let prevFM = prevFinalMaskCache[m.targetIndex],
                                                prevFM.count == finalMask.count {
@@ -2302,6 +2367,7 @@ final class VideoPipeline {
                                                 for y in 0..<fhEndY {
                                                     let inBrowBand = (y >= browBandY0 && y < browBandY1)
                                                     let row = y * outSize
+                                                    let fy = Float(y) + 0.5
                                                     for x in 0..<outSize {
                                                         let i = row + x
                                                         var pDelta: Float = 0.0
@@ -2312,26 +2378,20 @@ final class VideoPipeline {
                                                         }
                                                         let mt = min(max((pDelta - 0.020) / 0.060, 0.0), 1.0)
                                                         let mw = mt * mt * (3.0 - 2.0 * mt)
-                                                        let isBrowEdge = inBrowBand && ((dbStage2?[i] ?? 0.0) > 0.08)
-                                                        let a: Float = isBrowEdge ? (0.28 + 0.64 * mw) : (0.40 + 0.54 * mw)
+                                                        let isBrowEdge = inBrowBand && (((dbStage2?[i] ?? 0.0) > 0.08) || (geomBrowWeight(Float(x) + 0.5, fy) > 0.08))
+                                                        let a: Float = isBrowEdge ? (0.26 + 0.66 * mw) : (0.40 + 0.54 * mw)
                                                         finalMask[i] = a * finalMask[i] + (1.0 - a) * prevFM[i]
                                                     }
                                                 }
                                             }
                                             prevFinalMaskCache[m.targetIndex] = finalMask
 
-                                            // [v24.11] True Zero-Resample Native 1080p Teeth & Inner-Lip Passthrough right before PasteBack:
+                                            // [v28.8] True Zero-Resample Native 1080p Teeth & Inner-Lip Passthrough using phase-locked lip polygon:
                                             if (options.useVideoMouth || options.preserveInnerMouth) {
-                                                let outLipPoly: [CGPoint] = (lm68 != nil && !lm68!.outerLips.isEmpty)
-                                                    ? lm68!.outerLips.map { CGPoint(x: $0.x * meshScale, y: $0.y * meshScale) }
-                                                    : m.face.innerMouthPoints.map { activeToFace.apply($0) }
-                                                let inLipPoly: [CGPoint] = (lm68 != nil && !lm68!.innerLips.isEmpty)
-                                                    ? lm68!.innerLips.map { CGPoint(x: $0.x * meshScale, y: $0.y * meshScale) }
-                                                    : outLipPoly
-                                                if outLipPoly.count >= 6 && inLipPoly.count >= 6 {
+                                                if stableOutLipPoly.count >= 6 && stableInLipPoly.count >= 6 {
                                                     ImageOps.carveNativeInnerMouthMask(
                                                         orig: activeOrig, gen: face, mask: &finalMask, size: outSize,
-                                                        outerLipPolygon: outLipPoly, innerLipPolygon: inLipPoly,
+                                                        outerLipPolygon: stableOutLipPoly, innerLipPolygon: stableInLipPoly,
                                                         useVideoMouth: options.useVideoMouth,
                                                         livePortraitActive: usedLivePortraitMouth,
                                                         sourceLipRetargeted: usedSourceLip40
