@@ -88,6 +88,7 @@ final class SwapViewModel: ObservableObject {
     // 5-Angle Multi-Angle Source Face Slots (default source)
     @Published var slots: [SourceAngleSlot: SourceSlotState] = [:]
     @Published var harvestedExtraPoses: [PoseReferenceFace] = []
+    @Published var sourcePhotoBank: [HarvestedSourceAngle] = []
     @Published var isHarvestingSourceVideo: Bool = false
     @Published var activePickerSlot: SourceAngleSlot = .front
     // Per-person custom source photos mapped by detected FaceCandidate.id
@@ -476,6 +477,109 @@ final class SwapViewModel: ObservableObject {
     }
 
     /// [v28.1] Batch-scan up to 30 source photos into the 5 main slots + up to 36-angle 3D Pose Bank!
+    /// [v28.4] Appends 1 or many photos from Photos library into the 40-photo bank.
+    func addSourcePhotosFromLibrary(_ providers: [NSItemProvider]) {
+        guard !providers.isEmpty else { return }
+        if sourcePhotoBank.count >= 40 {
+            hint = "Đã đạt tối đa 40 ảnh nguồn. Hãy xóa bớt nếu muốn thêm ảnh mới."
+            return
+        }
+        isHarvestingSourceVideo = true
+        let existing = sourcePhotoBank
+        hint = "Đang nạp ảnh từ Thư viện (\(existing.count)/40)…"
+        Task { [weak self] in
+            guard let self = self else { return }
+            do {
+                let (merged, res) = try await SourceVideoHarvester.appendFromProviders(providers, existing: existing, maxTotal: 40) { done, total in
+                    Task { @MainActor [weak self] in
+                        self?.hint = "Đang quét \(done)/\(total) ảnh từ Thư viện…"
+                    }
+                }
+                await MainActor.run {
+                    self.applyCuratedBank(merged, res: res)
+                }
+            } catch {
+                await MainActor.run {
+                    self.isHarvestingSourceVideo = false
+                    self.hint = "Lỗi nạp ảnh Thư viện: \(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    /// [v28.4] Appends 1 or many image files from the iOS Files app into the 40-photo bank.
+    func addSourcePhotosFromFiles(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        if sourcePhotoBank.count >= 40 {
+            hint = "Đã đạt tối đa 40 ảnh nguồn. Hãy xóa bớt nếu muốn thêm ảnh mới."
+            return
+        }
+        isHarvestingSourceVideo = true
+        let existing = sourcePhotoBank
+        hint = "Đang nạp tệp ảnh (\(existing.count)/40)…"
+        Task { [weak self] in
+            guard let self = self else { return }
+            do {
+                let (merged, res) = try await SourceVideoHarvester.appendFromFileURLs(urls, existing: existing, maxTotal: 40) { done, total in
+                    Task { @MainActor [weak self] in
+                        self?.hint = "Đang quét \(done)/\(total) tệp ảnh…"
+                    }
+                }
+                await MainActor.run {
+                    self.applyCuratedBank(merged, res: res)
+                }
+            } catch {
+                await MainActor.run {
+                    self.isHarvestingSourceVideo = false
+                    self.hint = "Lỗi nạp tệp ảnh: \(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    @MainActor
+    private func applyCuratedBank(_ merged: [HarvestedSourceAngle], res: SourceVideoHarvestResult) {
+        self.sourcePhotoBank = merged
+        self.slots.removeAll()
+        for (slot, angle) in res.slotBest {
+            self.slots[slot] = SourceSlotState(
+                thumb: angle.thumb,
+                embedding: angle.embedding,
+                detectedYaw: angle.yawDeg,
+                detectedPitch: angle.pitchDeg,
+                geometry: angle.geometry,
+                statusText: "40-Góc 3D",
+                isValid: true
+            )
+        }
+        self.harvestedExtraPoses = res.allPoses
+        self.isHarvestingSourceVideo = false
+        self.hint = "Đã nạp \(merged.count)/40 ảnh nguồn (\(res.slotBest.count)/5 ô chính) · 3D: \(self.accuracyPercent)%"
+        if !self.slots.isEmpty {
+            LocalVaultStore.shared.saveFaceProfile(name: "", slots: self.slots)
+            self.savedFaces = LocalVaultStore.shared.loadFaces()
+        }
+    }
+
+    @MainActor
+    func removeSourcePhotoFromBank(id: UUID) {
+        let updated = sourcePhotoBank.filter { $0.id != id }
+        if updated.isEmpty {
+            clearSourcePhotoBank()
+        } else {
+            let res = SourceVideoHarvester.buildResult(from: updated, scannedCount: updated.count)
+            applyCuratedBank(updated, res: res)
+        }
+    }
+
+    @MainActor
+    func clearSourcePhotoBank() {
+        sourcePhotoBank.removeAll()
+        harvestedExtraPoses.removeAll()
+        slots.removeAll()
+        hint = "Đã xóa danh sách ảnh nguồn."
+    }
+
     /// [v28.2] Streams unlimited photo providers (100..2000+) into the 36-angle 3D Pose Bank without spiking RAM.
     func loadMultipleSourceProviders(_ providers: [NSItemProvider]) {
         guard !providers.isEmpty else { return }
