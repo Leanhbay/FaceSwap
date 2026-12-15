@@ -1053,66 +1053,46 @@ struct RootView: View {
                     Slider(value: $vm.options.textureTransfer, in: 0.0...0.85).tint(.cyan)
                 }
 
-                // v15.0: Non-lazy 2-column VStack eliminates iOS SwiftUI LazyVGrid insertion crash!
+                // v28.3: Lean Core 2-column VStack (removed 11 unused/identity-drifting toggles & dead sliders!)
                 VStack(spacing: 7) {
                     Group {
                         HStack(spacing: 8) {
                             glassToggle("XSeg Vật cản", icon: .shield, isOn: $vm.options.xsegOcclusion)
-                            glassToggle("BiSeNet Vùng", icon: .faces, isOn: $vm.options.bisenetRegion)
-                        }
-                        HStack(spacing: 8) {
-                            glassToggle("Giữ răng/miệng", icon: .smile, isOn: $vm.options.preserveInnerMouth)
-                            glassToggle("Giữ ánh mắt", icon: .faces, isOn: $vm.options.restoreEyes)
+                            glassToggle("Lưới 478 điểm 3D", icon: .faces, isOn: $vm.options.dense68Landmarks)
                         }
                         HStack(spacing: 8) {
                             glassToggle(vm.options.useVideoMouth ? "Môi Video gốc" : "Nắn môi ảnh nguồn", icon: .smile, isOn: $vm.options.useVideoMouth)
                             glassToggle(vm.options.keepOriginalEyebrows ? "Giữ lông mày gốc" : "Lông mày ảnh nguồn", icon: .spark, isOn: $vm.options.keepOriginalEyebrows)
                         }
                         HStack(spacing: 8) {
-                            glassToggle("Viền hàm 76 điểm", icon: .shield, isOn: $vm.options.contourMask)
-                            glassToggle("Lưới 478 điểm 3D", icon: .faces, isOn: $vm.options.dense68Landmarks)
+                            glassToggle("Giữ răng/miệng", icon: .smile, isOn: $vm.options.preserveInnerMouth)
+                            glassToggle("Hòa trộn 3 tầng", icon: .spark, isOn: $vm.options.laplacianBlend)
                         }
                         HStack(spacing: 8) {
-                            glassToggle("Hòa trộn 3 tầng", icon: .spark, isOn: $vm.options.laplacianBlend)
                             glassToggle("Optical Flow", icon: .tune, isOn: $vm.options.opticalFlowSmooth)
+                            glassToggle("Chống rung", icon: .tune, isOn: $vm.options.temporalSmooth)
                         }
                         HStack(spacing: 8) {
                             glassToggle("Màu da", icon: .color, isOn: $vm.options.colorMatch)
                             glassToggle("Chuyển màu MKL", icon: .color, isOn: $vm.options.mklColorTransfer)
                         }
+                    }
+                    Group {
                         HStack(spacing: 8) {
                             glassToggle("Ánh sáng 3D", icon: .spark, isOn: $vm.options.physicsRelighting)
+                            glassToggle("Nhiễu ISO thật", icon: .spark, isOn: $vm.options.spectralReGrain)
+                        }
+                        HStack(spacing: 8) {
+                            glassToggle("HDR Display P3", icon: .color, isOn: $vm.options.hdrWideGamut)
                             glassToggle("Motion Blur", icon: .tune, isOn: $vm.options.motionBlurMatch)
                         }
                         HStack(spacing: 8) {
                             glassToggle("Khớp Defocus", icon: .camera, isOn: $vm.options.defocusMatch)
-                            glassToggle("Nhiễu ISO thật", icon: .spark, isOn: $vm.options.spectralReGrain)
-                        }
-                    }
-                    Group {
-                        HStack(spacing: 8) {
                             glassToggle("Phản chiếu kính", icon: .shield, isOn: $vm.options.glassesReflection)
-                            glassToggle("Hướng mắt 3D", icon: .faces, isOn: $vm.options.gazeAlignment)
                         }
                         HStack(spacing: 8) {
-                            glassToggle("Mặt nạ chênh lệch", icon: .shield, isOn: $vm.options.differencingMask)
                             glassToggle("Tự xoay 90-180°", icon: .reset, isOn: $vm.options.autoRotation)
-                        }
-                        HStack(spacing: 8) {
-                            glassToggle("HDR Display P3", icon: .color, isOn: $vm.options.hdrWideGamut)
-                            glassToggle("CodeFormer AI", icon: .spark, isOn: $vm.options.useCodeFormer)
-                        }
-                        HStack(spacing: 8) {
-                            glassToggle("Face Editor", icon: .smile, isOn: $vm.options.faceEditor.enabled)
-                            glassToggle("Nét 2x (512)", icon: .spark, isOn: $vm.options.detailBoost2x)
-                        }
-                        HStack(spacing: 8) {
-                            glassToggle("Chống rung", icon: .tune, isOn: $vm.options.temporalSmooth)
-                            glassToggle("Khôi phục biểu cảm", icon: .smile, isOn: $vm.options.expressionRestorer)
-                        }
-                        HStack(spacing: 8) {
                             glassToggle("Nét toàn khung", icon: .spark, isOn: $vm.options.frameEnhancer)
-                            glassToggle("Khung Debug", icon: .create, isOn: $vm.options.faceDebugger)
                         }
                         HStack(spacing: 8) {
                             glassToggle("Chạy nền", icon: .background, isOn: $vm.backgroundEnabled)
@@ -1122,32 +1102,6 @@ struct RootView: View {
                 }
             }
             Group {
-                if vm.options.restoreEyes {
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack {
-                            Text("Độ giữ ánh mắt gốc").font(.caption2).foregroundStyle(.white.opacity(0.75))
-                            Spacer()
-                            Text("\(Int(vm.options.restoreEyesBlend * 100))%").font(.caption2.monospacedDigit()).foregroundStyle(.cyan)
-                        }
-                        Slider(value: $vm.options.restoreEyesBlend, in: 0.0...0.80).tint(.cyan)
-                    }
-                }
-
-                if vm.options.expressionRestorer {
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text("Cường độ biểu cảm").font(.caption2).foregroundStyle(.white.opacity(0.75))
-                            Spacer()
-                            Text("\(Int(vm.options.expressionFactor * 100))%").font(.caption2.monospacedDigit()).foregroundStyle(.cyan)
-                        }
-                        Slider(value: $vm.options.expressionFactor, in: 0.0...1.0).tint(.cyan)
-                        HStack(spacing: 8) {
-                            glassToggle("Mắt & Mày", icon: .faces, isOn: $vm.options.expressionUpperFace)
-                            glassToggle("Miệng & Cằm", icon: .smile, isOn: $vm.options.expressionLowerFace)
-                        }
-                    }
-                }
-
                 if vm.options.frameEnhancer {
                     VStack(alignment: .leading, spacing: 4) {
                         HStack {
@@ -1160,47 +1114,6 @@ struct RootView: View {
                             .font(.caption2)
                             .foregroundStyle(.white.opacity(0.5))
                     }
-                }
-
-                if vm.options.useCodeFormer {
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack {
-                            Text("CodeFormer Fidelity (w)").font(.caption2).foregroundStyle(.white.opacity(0.75))
-                            Spacer()
-                            Text("\(Int(vm.options.codeFormerFidelity * 100))%").font(.caption2.monospacedDigit()).foregroundStyle(.cyan)
-                        }
-                        Slider(value: $vm.options.codeFormerFidelity, in: 0.0...1.0).tint(.cyan)
-                    }
-                }
-
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack {
-                        Text("Giữ trang điểm môi/mắt").font(.caption2).foregroundStyle(.white.opacity(0.7))
-                        Spacer()
-                        Text("\(Int(vm.options.makeupTransfer * 100))%").font(.caption2.monospacedDigit()).foregroundStyle(.cyan)
-                    }
-                    Slider(value: $vm.options.makeupTransfer, in: 0.0...1.0).tint(.cyan)
-                }
-
-                if vm.options.faceEditor.enabled {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Face Editor (Chỉnh biểu cảm thủ công)").font(.caption2.bold()).foregroundStyle(.cyan)
-                        HStack {
-                            Text("Cười").font(.caption2).foregroundStyle(.white.opacity(0.75))
-                            Slider(value: $vm.options.faceEditor.smile, in: -0.4...0.8).tint(.cyan)
-                        }
-                        HStack {
-                            Text("Mở mắt").font(.caption2).foregroundStyle(.white.opacity(0.75))
-                            Slider(value: $vm.options.faceEditor.eyeOpen, in: -0.4...0.4).tint(.cyan)
-                        }
-                        HStack {
-                            Text("Mở miệng").font(.caption2).foregroundStyle(.white.opacity(0.75))
-                            Slider(value: $vm.options.faceEditor.lipOpen, in: -0.2...0.7).tint(.cyan)
-                        }
-                    }
-                    .padding(8)
-                    .background(Color.white.opacity(0.04))
-                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                 }
 
                 // [17] Live 1-Frame Preview & [18] Scene Markers + Issue Scanner
