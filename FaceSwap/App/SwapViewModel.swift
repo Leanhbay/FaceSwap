@@ -447,7 +447,7 @@ final class SwapViewModel: ObservableObject {
         Task { [weak self] in
             guard let self = self else { return }
             do {
-                let res = try await SourceVideoHarvester.harvest(url: url, sampleCount: 36)
+                let res = try await SourceVideoHarvester.harvest(url: url, sampleCount: 120)
                 await MainActor.run {
                     for (slot, angle) in res.slotBest {
                         self.slots[slot] = SourceSlotState(
@@ -463,6 +463,42 @@ final class SwapViewModel: ObservableObject {
                     self.harvestedExtraPoses = res.allPoses
                     self.isHarvestingSourceVideo = false
                     self.hint = "Đã trích xuất \(res.allPoses.count) góc 3D sắc nét từ video (\(res.slotBest.count)/5 ô chính) · 3D: \(self.accuracyPercent)%"
+                    LocalVaultStore.shared.saveFaceProfile(name: "", slots: self.slots)
+                    self.savedFaces = LocalVaultStore.shared.loadFaces()
+                }
+            } catch {
+                await MainActor.run {
+                    self.isHarvestingSourceVideo = false
+                    self.hint = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    /// [v28.1] Batch-scan up to 30 source photos into the 5 main slots + up to 36-angle 3D Pose Bank!
+    func loadMultipleSourcePhotos(_ images: [UIImage]) {
+        guard !images.isEmpty else { return }
+        isHarvestingSourceVideo = true
+        hint = "Đang quét \(images.count) ảnh nguồn xây dựng đa góc 3D…"
+        Task { [weak self] in
+            guard let self = self else { return }
+            do {
+                let res = try await SourceVideoHarvester.harvestFromImages(images)
+                await MainActor.run {
+                    for (slot, angle) in res.slotBest {
+                        self.slots[slot] = SourceSlotState(
+                            thumb: angle.thumb,
+                            embedding: angle.embedding,
+                            detectedYaw: angle.yawDeg,
+                            detectedPitch: angle.pitchDeg,
+                            geometry: angle.geometry,
+                            statusText: "Đa góc 3D",
+                            isValid: true
+                        )
+                    }
+                    self.harvestedExtraPoses = res.allPoses
+                    self.isHarvestingSourceVideo = false
+                    self.hint = "Đã quét \(res.allPoses.count) góc 3D từ \(res.validFaces)/\(images.count) ảnh (\(res.slotBest.count)/5 ô chính) · 3D: \(self.accuracyPercent)%"
                     LocalVaultStore.shared.saveFaceProfile(name: "", slots: self.slots)
                     self.savedFaces = LocalVaultStore.shared.loadFaces()
                 }
