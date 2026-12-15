@@ -35,6 +35,7 @@ struct RootView: View {
     @State private var showImagePicker = false
     @State private var showSourceVideoPicker = false
     @State private var showMultiSourcePhotoPicker = false
+    @State private var showFileImagePicker = false
     @State private var showCustomFacePicker = false
     @State private var shareURL: URL? = nil
     @State private var previewURL: URL? = nil
@@ -95,7 +96,14 @@ struct RootView: View {
             VideoPicker { url in vm.loadSourceFromVideo(url) }.ignoresSafeArea()
         }
         .sheet(isPresented: $showMultiSourcePhotoPicker) {
-            MultiImagePicker(maxSelection: 0) { providers in vm.loadMultipleSourceProviders(providers) }.ignoresSafeArea()
+            MultiImagePicker(maxSelection: max(1, 40 - vm.sourcePhotoBank.count)) { providers in
+                vm.addSourcePhotosFromLibrary(providers)
+            }.ignoresSafeArea()
+        }
+        .sheet(isPresented: $showFileImagePicker) {
+            FileImagePicker { urls in
+                vm.addSourcePhotosFromFiles(urls)
+            }.ignoresSafeArea()
         }
         .sheet(isPresented: $showCustomFacePicker) {
             ImagePicker { img in
@@ -516,35 +524,110 @@ struct RootView: View {
             .buttonStyle(.plain)
             .disabled(vm.isHarvestingSourceVideo)
 
-            // [v28.1] Batch Multi-Angle Photo Picker (up to 30 photos at once -> 36-angle 3D Pose Bank!)
-            Button {
-                showMultiSourcePhotoPicker = true
-            } label: {
-                HStack(spacing: 8) {
-                    FSIcon(kind: .spark, size: 14, lineWidth: 1.7)
-                        .foregroundStyle(.purple)
-                    Text(vm.harvestedExtraPoses.isEmpty
-                         ? "Chọn nhiều ảnh nguồn đa góc (tối đa 30 ảnh)"
-                         : "Chọn lại nhiều ảnh nguồn (đang có \(vm.harvestedExtraPoses.count) góc 3D)")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.92))
-                    Spacer()
-                    FSIcon(kind: .spark, size: 13, lineWidth: 1.6)
-                        .foregroundStyle(.purple.opacity(0.85))
+            // [v28.4] Incremental 1-by-1 or Batch Photo Upload (up to 40 photos) from Photos Library OR Files App
+            HStack(spacing: 8) {
+                Button {
+                    showMultiSourcePhotoPicker = true
+                } label: {
+                    HStack(spacing: 6) {
+                        FSIcon(kind: .spark, size: 13, lineWidth: 1.7)
+                            .foregroundStyle(.purple)
+                        Text("Thư viện ảnh (\(vm.sourcePhotoBank.count)/40)")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.92))
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 9)
+                    .background(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(Color.purple.opacity(0.14))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .stroke(Color.purple.opacity(0.35), lineWidth: 1)
+                            )
+                    )
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 9)
-                .background(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(Color.purple.opacity(0.12))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .stroke(Color.purple.opacity(0.30), lineWidth: 1)
-                        )
-                )
+                .buttonStyle(.plain)
+                .disabled(vm.isHarvestingSourceVideo || vm.sourcePhotoBank.count >= 40)
+
+                Button {
+                    showFileImagePicker = true
+                } label: {
+                    HStack(spacing: 6) {
+                        FSIcon(kind: .facePlus, size: 13, lineWidth: 1.7)
+                            .foregroundStyle(.mint)
+                        Text("Tệp / File ảnh")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.92))
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 9)
+                    .background(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(Color.mint.opacity(0.12))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .stroke(Color.mint.opacity(0.32), lineWidth: 1)
+                            )
+                    )
+                }
+                .buttonStyle(.plain)
+                .disabled(vm.isHarvestingSourceVideo || vm.sourcePhotoBank.count >= 40)
             }
-            .buttonStyle(.plain)
-            .disabled(vm.isHarvestingSourceVideo)
+
+            if !vm.sourcePhotoBank.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("Đã nạp \(vm.sourcePhotoBank.count)/40 ảnh nguồn (chạm × để xóa lẻ)")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.70))
+                        Spacer()
+                        Button {
+                            vm.clearSourcePhotoBank()
+                        } label: {
+                            Text("Xóa hết")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(.red.opacity(0.9))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(vm.sourcePhotoBank) { item in
+                                ZStack(alignment: .topTrailing) {
+                                    VStack(spacing: 2) {
+                                        Image(uiImage: item.thumb)
+                                            .resizable()
+                                            .scaledToFill()
+                                            .frame(width: 44, height: 44)
+                                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                        Text(String(format: "%+.0f°", item.yawDeg))
+                                            .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                                            .foregroundStyle(.cyan.opacity(0.9))
+                                    }
+                                    Button {
+                                        vm.removeSourcePhotoFromBank(id: item.id)
+                                    } label: {
+                                        FSIcon(kind: .close, size: 9, lineWidth: 2.0)
+                                            .foregroundStyle(.white)
+                                            .padding(3)
+                                            .background(Circle().fill(Color.black.opacity(0.72)))
+                                    }
+                                    .buttonStyle(.plain)
+                                    .offset(x: 3, y: -3)
+                                }
+                                .padding(.top, 3)
+                                .padding(.trailing, 3)
+                            }
+                        }
+                    }
+                }
+                .padding(.top, 2)
+            }
         }
     }
 

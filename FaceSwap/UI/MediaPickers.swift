@@ -215,3 +215,39 @@ struct MultiImagePicker: UIViewControllerRepresentable {
         }
     }
 }
+
+
+/// [v28.4] Multi-File Image Picker from iOS Files app (supports picking 1 or up to 40 image files at once!)
+struct FileImagePicker: UIViewControllerRepresentable {
+    let onPick: ([URL]) -> Void
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.image], asCopy: true)
+        picker.allowsMultipleSelection = true
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
+
+    func makeCoordinator() -> Coordinator { Coordinator(onPick: onPick) }
+
+    /// Hardware-downsamples a file URL directly to <= 1080px without spiking RAM.
+    static func loadFastImage(from url: URL, maxPixel: Int = 1080) -> UIImage? {
+        let accessing = url.startAccessingSecurityScopedResource()
+        defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return ImagePicker.decodeFastImage(from: data, maxPixel: maxPixel)
+    }
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let onPick: ([URL]) -> Void
+        init(onPick: @escaping ([URL]) -> Void) { self.onPick = onPick }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            if !urls.isEmpty {
+                DispatchQueue.main.async { self.onPick(urls) }
+            }
+        }
+    }
+}
