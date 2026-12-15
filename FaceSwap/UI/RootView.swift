@@ -36,6 +36,7 @@ struct RootView: View {
     @State private var showSourceVideoPicker = false
     @State private var showMultiSourcePhotoPicker = false
     @State private var showFileImagePicker = false
+    @State private var showAddAngleSourceMenu = false
     @State private var showCustomFacePicker = false
     @State private var shareURL: URL? = nil
     @State private var previewURL: URL? = nil
@@ -439,7 +440,13 @@ struct RootView: View {
     // MARK: - Tab 1: Tạo (5-Angle Source + Saved Faces Strip + Video)
 
     private var sourceAnglesCard: some View {
-        glassSection(title: "Ảnh mặt (5 góc)", badge: "3D \(vm.accuracyPercent)%", badgeColor: vm.accuracyPercent >= 88 ? .green : .cyan) {
+        let totalCount = max(vm.sourcePhotoBank.count, vm.slots.count)
+        return glassSection(
+            title: "Ảnh mặt đa góc (\(totalCount)/40)",
+            badge: "3D \(vm.accuracyPercent)%",
+            badgeColor: vm.accuracyPercent >= 88 ? .green : .cyan
+        ) {
+            // [v28.5] Unified 40-Angle Photo Strip: 5 primary anchor slots + up to 40 uploaded angles + inline "+ Thêm" tile!
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
                     ForEach(SourceAngleSlot.allCases) { slot in
@@ -485,46 +492,74 @@ struct RootView: View {
                         }
                         .buttonStyle(.plain)
                     }
-                }
-            }
 
-            // v9.9: New Source-Video 3D Multi-Angle Harvester button (keeps 5-angle photo picker intact!)
-            Button {
-                showSourceVideoPicker = true
-            } label: {
-                HStack(spacing: 8) {
-                    if vm.isHarvestingSourceVideo {
-                        ProgressView().tint(.cyan).scaleEffect(0.8)
-                    } else {
-                        FSIcon(kind: .video, size: 14, lineWidth: 1.7)
-                            .foregroundStyle(.cyan)
+                    // Additional uploaded angles (up to 40 total) shown inline right next to the 5 main slots
+                    ForEach(Array(vm.sourcePhotoBank.enumerated()), id: \.element.id) { idx, item in
+                        VStack(spacing: 4) {
+                            ZStack(alignment: .topTrailing) {
+                                Image(uiImage: item.thumb)
+                                    .resizable().scaledToFill()
+                                    .frame(width: 60, height: 60)
+                                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                Button {
+                                    vm.removeSourcePhotoFromBank(id: item.id)
+                                } label: {
+                                    ZStack {
+                                        Circle().fill(Color.black.opacity(0.75)).frame(width: 18, height: 18)
+                                        FSIcon(kind: .close, size: 9, lineWidth: 2.0).foregroundStyle(.white)
+                                    }
+                                    .padding(2)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            Text(String(format: "#%d %+.0f°", idx + 1, item.yawDeg))
+                                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(.cyan.opacity(0.9))
+                                .lineLimit(1)
+                        }
+                        .frame(width: 64)
                     }
-                    Text(vm.isHarvestingSourceVideo
-                         ? "Đang quét đa góc 3D…"
-                         : (vm.harvestedExtraPoses.isEmpty
-                            ? "Quét khuôn mặt đa góc từ Video (3D 36 góc)"
-                            : "Quét lại từ Video (đã có \(vm.harvestedExtraPoses.count) góc 3D)"))
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.92))
-                    Spacer()
-                    FSIcon(kind: .spark, size: 13, lineWidth: 1.6)
-                        .foregroundStyle(.cyan.opacity(0.85))
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 9)
-                .background(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(Color.cyan.opacity(0.10))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .stroke(Color.cyan.opacity(0.28), lineWidth: 1)
-                        )
-                )
-            }
-            .buttonStyle(.plain)
-            .disabled(vm.isHarvestingSourceVideo)
 
-            // [v28.4] Incremental 1-by-1 or Batch Photo Upload (up to 40 photos) from Photos Library OR Files App
+                    // Inline "+ Thêm" tile to add 1 or many photos (up to 40) from Photos or Files
+                    if vm.sourcePhotoBank.count < 40 {
+                        Button {
+                            showAddAngleSourceMenu = true
+                        } label: {
+                            VStack(spacing: 4) {
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    .fill(Color.purple.opacity(0.14))
+                                    .frame(width: 60, height: 60)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                            .stroke(Color.purple.opacity(0.45), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+                                    )
+                                    .overlay(
+                                        VStack(spacing: 2) {
+                                            FSIcon(kind: .facePlus, size: 17, lineWidth: 1.7)
+                                                .foregroundStyle(.purple)
+                                            Text("\(vm.sourcePhotoBank.count)/40")
+                                                .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                                                .foregroundStyle(.white.opacity(0.8))
+                                        }
+                                    )
+                                Text("Thêm ảnh")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(.purple.opacity(0.95))
+                            }
+                            .frame(width: 64)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(vm.isHarvestingSourceVideo)
+                    }
+                }
+            }
+            .confirmationDialog("Thêm ảnh mặt (tối đa 40 ảnh)", isPresented: $showAddAngleSourceMenu, titleVisibility: .visible) {
+                Button("Chọn từ Thư viện ảnh") { showMultiSourcePhotoPicker = true }
+                Button("Chọn từ Tệp / File ảnh") { showFileImagePicker = true }
+                Button("Hủy", role: .cancel) {}
+            }
+
+            // Quick batch / 1-by-1 upload buttons (Photos Library + Files App) + Clear All
             HStack(spacing: 8) {
                 Button {
                     showMultiSourcePhotoPicker = true
@@ -532,7 +567,7 @@ struct RootView: View {
                     HStack(spacing: 6) {
                         FSIcon(kind: .spark, size: 13, lineWidth: 1.7)
                             .foregroundStyle(.purple)
-                        Text("Thư viện ảnh (\(vm.sourcePhotoBank.count)/40)")
+                        Text("Thư viện (\(vm.sourcePhotoBank.count)/40)")
                             .font(.system(size: 11.5, weight: .semibold))
                             .foregroundStyle(.white.opacity(0.92))
                             .lineLimit(1)
@@ -577,57 +612,63 @@ struct RootView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(vm.isHarvestingSourceVideo || vm.sourcePhotoBank.count >= 40)
+
+                if !vm.sourcePhotoBank.isEmpty {
+                    Button {
+                        vm.clearSourcePhotoBank()
+                    } label: {
+                        FSIcon(kind: .trash, size: 13, lineWidth: 1.7)
+                            .foregroundStyle(.red.opacity(0.9))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 9)
+                            .background(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .fill(Color.red.opacity(0.12))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                            .stroke(Color.red.opacity(0.32), lineWidth: 1)
+                                    )
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
             }
 
-            if !vm.sourcePhotoBank.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text("Đã nạp \(vm.sourcePhotoBank.count)/40 ảnh nguồn (chạm × để xóa lẻ)")
-                            .font(.system(size: 10.5, weight: .medium))
-                            .foregroundStyle(.white.opacity(0.70))
-                        Spacer()
-                        Button {
-                            vm.clearSourcePhotoBank()
-                        } label: {
-                            Text("Xóa hết")
-                                .font(.system(size: 10.5, weight: .semibold))
-                                .foregroundStyle(.red.opacity(0.9))
-                        }
-                        .buttonStyle(.plain)
+            // Source-Video 3D Multi-Angle Harvester button (up to 40 3D angles)
+            Button {
+                showSourceVideoPicker = true
+            } label: {
+                HStack(spacing: 8) {
+                    if vm.isHarvestingSourceVideo {
+                        ProgressView().tint(.cyan).scaleEffect(0.8)
+                    } else {
+                        FSIcon(kind: .video, size: 14, lineWidth: 1.7)
+                            .foregroundStyle(.cyan)
                     }
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
-                            ForEach(vm.sourcePhotoBank) { item in
-                                ZStack(alignment: .topTrailing) {
-                                    VStack(spacing: 2) {
-                                        Image(uiImage: item.thumb)
-                                            .resizable()
-                                            .scaledToFill()
-                                            .frame(width: 44, height: 44)
-                                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                                        Text(String(format: "%+.0f°", item.yawDeg))
-                                            .font(.system(size: 9, weight: .semibold, design: .monospaced))
-                                            .foregroundStyle(.cyan.opacity(0.9))
-                                    }
-                                    Button {
-                                        vm.removeSourcePhotoFromBank(id: item.id)
-                                    } label: {
-                                        FSIcon(kind: .close, size: 9, lineWidth: 2.0)
-                                            .foregroundStyle(.white)
-                                            .padding(3)
-                                            .background(Circle().fill(Color.black.opacity(0.72)))
-                                    }
-                                    .buttonStyle(.plain)
-                                    .offset(x: 3, y: -3)
-                                }
-                                .padding(.top, 3)
-                                .padding(.trailing, 3)
-                            }
-                        }
-                    }
+                    Text(vm.isHarvestingSourceVideo
+                         ? "Đang quét đa góc 3D…"
+                         : (vm.harvestedExtraPoses.isEmpty
+                            ? "Quét khuôn mặt đa góc từ Video (3D 40 góc)"
+                            : "Quét lại từ Video (đã có \(vm.harvestedExtraPoses.count) góc 3D)"))
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.92))
+                    Spacer()
+                    FSIcon(kind: .spark, size: 13, lineWidth: 1.6)
+                        .foregroundStyle(.cyan.opacity(0.85))
                 }
-                .padding(.top, 2)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Color.cyan.opacity(0.10))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .stroke(Color.cyan.opacity(0.28), lineWidth: 1)
+                        )
+                )
             }
+            .buttonStyle(.plain)
+            .disabled(vm.isHarvestingSourceVideo)
         }
     }
 
