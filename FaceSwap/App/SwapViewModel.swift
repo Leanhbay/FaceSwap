@@ -421,7 +421,15 @@ final class SwapViewModel: ObservableObject {
                         isValid: true,
                         wideSource256: wide256
                     )
-                    self.hint = "Đã lưu góc \(slot.rawValue) · 3D: \(self.accuracyPercent)%"
+                    // [v28.5] Sync single-slot upload into unified 40-photo bank
+                    if self.sourcePhotoBank.count < 40 {
+                        let newAngle = HarvestedSourceAngle(thumb: thumb, embedding: emb, yawDeg: yaw, pitchDeg: pitch, geometry: geom, sharpness: 1.0)
+                        self.sourcePhotoBank.append(newAngle)
+                        self.harvestedExtraPoses = self.sourcePhotoBank.prefix(40).map {
+                            PoseReferenceFace(yawDeg: $0.yawDeg, pitchDeg: $0.pitchDeg, embedding: $0.embedding, geometry: $0.geometry)
+                        }
+                    }
+                    self.hint = "Đã lưu góc \(slot.rawValue) (\(max(self.sourcePhotoBank.count, self.slots.count))/40) · 3D: \(self.accuracyPercent)%"
                     LocalVaultStore.shared.saveFaceProfile(name: "", slots: self.slots)
                     self.savedFaces = LocalVaultStore.shared.loadFaces()
                 }
@@ -461,6 +469,7 @@ final class SwapViewModel: ObservableObject {
                             isValid: true
                         )
                     }
+                    self.sourcePhotoBank = Array(res.harvestedAngles.prefix(40))
                     self.harvestedExtraPoses = res.allPoses
                     self.isHarvestingSourceVideo = false
                     self.hint = "Đã trích xuất \(res.allPoses.count) góc 3D sắc nét từ video (\(res.slotBest.count)/5 ô chính) · 3D: \(self.accuracyPercent)%"
