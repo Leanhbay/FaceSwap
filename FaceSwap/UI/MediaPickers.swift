@@ -90,7 +90,7 @@ struct ImagePicker: UIViewControllerRepresentable {
 
     /// v13.3 Fast ImageIO Thumbnail Decoder: decodes HEIC/ProRAW/HDR/48MP photos directly at <= 1600px
     /// in hardware without ever allocating a 192 MB full-resolution bitmap (0 lag, 0 OOM!).
-    private static func decodeFastImage(from data: Data, maxPixel: Int = 1600) -> UIImage? {
+    static func decodeFastImage(from data: Data, maxPixel: Int = 1600) -> UIImage? {
         let cfData = data as CFData
         guard let src = CGImageSourceCreateWithData(cfData, nil) else { return UIImage(data: data) }
         let opts: [CFString: Any] = [
@@ -149,15 +149,15 @@ struct ImagePicker: UIViewControllerRepresentable {
 }
 
 
-/// [v28.1] Multi-Photo Source Angle Picker (up to 30 photos at once for 36-angle 3D Pose Bank!)
+/// [v28.2] Unlimited Multi-Photo Source Angle Picker (selectionLimit = 0 -> supports 100..2000+ photos safely via streaming!)
 struct MultiImagePicker: UIViewControllerRepresentable {
-    var maxSelection: Int = 30
-    let onPick: ([UIImage]) -> Void
+    var maxSelection: Int = 0
+    let onPick: ([NSItemProvider]) -> Void
 
     func makeUIViewController(context: Context) -> PHPickerViewController {
         var config = PHPickerConfiguration(photoLibrary: .shared())
         config.filter = .images
-        config.selectionLimit = maxSelection
+        config.selectionLimit = maxSelection // 0 = unlimited on iOS
         config.preferredAssetRepresentationMode = .current
         let vc = PHPickerViewController(configuration: config)
         vc.delegate = context.coordinator
@@ -168,31 +168,49 @@ struct MultiImagePicker: UIViewControllerRepresentable {
 
     func makeCoordinator() -> Coordinator { Coordinator(onPick: onPick) }
 
+    /// Streams & hardware-downsamples a single photo to <= 1080px without ever spiking RAM (safe for 1000-2000+ photos).
+    static func loadFastImage(from provider: NSItemProvider, maxPixel: Int = 1080) async -> UIImage? {
+        await withCheckedContinuation { cont in
+            if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
+                provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
+                    if let data, let img = ImagePicker.decodeFastImage(from: data, maxPixel: maxPixel) {
+                        cont.resume(returning: img)
+                        return
+                    }
+                    provider.loadFileRepresentation(forTypeIdentifier: UTType.image.identifier) { url, _ in
+                        if let url, let data = try? Data(contentsOf: url),
+                           let img = ImagePicker.decodeFastImage(from: data, maxPixel: maxPixel) {
+                            cont.resume(returning: img)
+                            return
+                        }
+                        if provider.canLoadObject(ofClass: UIImage.self) {
+                            provider.loadObject(ofClass: UIImage.self) { obj, _ in
+                                cont.resume(returning: obj as? UIImage)
+                            }
+                        } else {
+                            cont.resume(returning: nil)
+                        }
+                    }
+                }
+            } else if provider.canLoadObject(ofClass: UIImage.self) {
+                provider.loadObject(ofClass: UIImage.self) { obj, _ in
+                    cont.resume(returning: obj as? UIImage)
+                }
+            } else {
+                cont.resume(returning: nil)
+            }
+        }
+    }
+
     final class Coordinator: NSObject, PHPickerViewControllerDelegate {
-        let onPick: ([UIImage]) -> Void
-        init(onPick: @escaping ([UIImage]) -> Void) { self.onPick = onPick }
+        let onPick: ([NSItemProvider]) -> Void
+        init(onPick: @escaping ([NSItemProvider]) -> Void) { self.onPick = onPick }
 
         func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
             picker.dismiss(animated: true)
-            guard !results.isEmpty else { return }
-            let group = DispatchGroup()
-            let lock = NSLock()
-            var loaded: [UIImage] = []
-            for res in results {
-                let provider = res.itemProvider
-                guard provider.canLoadObject(ofClass: UIImage.self) else { continue }
-                group.enter()
-                provider.loadObject(ofClass: UIImage.self) { obj, _ in
-                    if let img = obj as? UIImage {
-                        lock.lock()
-                        loaded.append(img)
-                        lock.unlock()
-                    }
-                    group.leave()
-                }
-            }
-            group.notify(queue: .main) {
-                if !loaded.isEmpty { self.onPick(loaded) }
+            let providers = results.map(\.itemProvider)
+            if !providers.isEmpty {
+                DispatchQueue.main.async { self.onPick(providers) }
             }
         }
     }

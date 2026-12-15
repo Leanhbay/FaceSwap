@@ -95,7 +95,7 @@ struct RootView: View {
             VideoPicker { url in vm.loadSourceFromVideo(url) }.ignoresSafeArea()
         }
         .sheet(isPresented: $showMultiSourcePhotoPicker) {
-            MultiImagePicker(maxSelection: 30) { imgs in vm.loadMultipleSourcePhotos(imgs) }.ignoresSafeArea()
+            MultiImagePicker(maxSelection: 0) { providers in vm.loadMultipleSourceProviders(providers) }.ignoresSafeArea()
         }
         .sheet(isPresented: $showCustomFacePicker) {
             ImagePicker { img in
