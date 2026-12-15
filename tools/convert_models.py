@@ -46,11 +46,10 @@ RESWAPPER_256_URLS = [
 
 # Stable HyperSwap 1A 256px fallback (1C/1B skipped due to known intermittent fail-swap drops)
 # [v21.7] HyperSwap 1A 256 (FaceFusion official default for highest stability & zero cross-eye) + 1B/1C fallback, PURE FP16!
-# [v27.4] HyperSwap 1C 256 (highest facial-feature likeness & micro-detail in FaceFusion 3.3+) + 1B/1A fallback, PURE FP16!
+# [v28.0] HyperSwap 1A 256 Pure FP16 (most natural, crisp, zero cross-eye & zero plastic look!)
 HYPERSWAP_URLS = [
-    "https://huggingface.co/facefusion/models-3.3.0/resolve/main/hyperswap_1c_256.onnx",
-    "https://huggingface.co/facefusion/models-3.3.0/resolve/main/hyperswap_1b_256.onnx",
     "https://huggingface.co/facefusion/models-3.3.0/resolve/main/hyperswap_1a_256.onnx",
+    "https://huggingface.co/facefusion/models-3.3.0/resolve/main/hyperswap_1b_256.onnx",
 ]
 
 XSEG1_URLS = [
@@ -1271,64 +1270,41 @@ def main():
             hair_tflite.unlink(missing_ok=True)
 
     # 3. Dual-XSeg Ensemble: XSeg-1 + XSeg-3 (allow FP32 fallback on ARM64 macos-15 so XSeg is NEVER missing!)
-    try_optional_model(XSEG1_URLS, work / "xseg_1.onnx", out / "xseg_1.mlpackage", size=256, min_bytes=40_000_000, out_root=out, allow_fp32_fallback=True)
-    try_optional_model(XSEG3_URLS, work / "xseg_3.onnx", out / "xseg_3.mlpackage", size=256, min_bytes=15_000_000, out_root=out, allow_fp32_fallback=True)
+    # 3. [v28.0] Lean Single-Source Occlusion & Hair Stack (ZERO conflicting mask models!):
+    #    - xseg_1: hands, phones, glasses (removed redundant xseg_3 & selfie_multiclass that sliced right cheek/brow!)
+    #    - hair_segmenter: 512px thin hair strands
+    #    - segformer_face: 512px Transformer face/brow/eye/lip/hair parser (removed redundant bisenet_18!)
+    #    - face_mesh_478: 478-pt 3D eye/lip landmarks (removed unused fan68!)
+    #    - Removed GPEN-512/RestoreFormer++ (eliminates plastic/fake look & saves ~135MB RAM!)
+    try_optional_model(XSEG1_URLS, work / "xseg_1.onnx", out / "xseg_1.mlpackage", size=256, min_bytes=5_000_000, out_root=out)
+    for obsolete in ("xseg_3.mlpackage", "selfie_multiclass.mlpackage", "bisenet_18.mlpackage",
+                     "fan68.mlpackage", "gpen_512.mlpackage", "gpen_256.mlpackage",
+                     "restoreformer_pp.mlpackage", "codeformer.mlpackage",
+                     "lp_feature.mlpackage", "lp_motion.mlpackage", "lp_generator.mlpackage",
+                     "lp_stitcher.mlpackage", "lp_eye_retarget.mlpackage", "lp_lip_retarget.mlpackage"):
+        shutil.rmtree(out / obsolete, ignore_errors=True)
 
-    # 4. BiSeNet ResNet-34/18 19-Class Face Parser (~45 MB FP16 ANE)
-    try_optional_model(BISENET_URLS, work / "bisenet.onnx", out / "bisenet_18.mlpackage", size=512, min_bytes=30_000_000, out_root=out)
+    # 3b. MediaPipe Hair Segmenter 512px (~0.4 MB FP16 ANE)
+    hair_pkg = out / "hair_segmenter.mlpackage"
+    if not (hair_pkg / "Manifest.json").exists():
+        hair_tflite = work / "hair_segmenter.tflite"
+        for url in HAIR_SEGMENTER_TFLITE_URLS:
+            if download(url, hair_tflite, 200_000):
+                break
+        if hair_tflite.exists():
+            convert_single_tflite_hair(hair_tflite, hair_pkg, fp32=False)
 
-    # 4a. [v27.0] SegFormer-B0 CelebAMask-HQ 19-Class Face Parser (~7.5 MB FP16 ANE — runs concurrently with BiSeNet-18!)
+    # 4. SegFormer-B0 Transformer Face Parser 512px (~7.5 MB FP16 ANE) — Single Authoritative Face/Brow/Hair Parser!
     sf_pkg = out / "segformer_face.mlpackage"
     if not (sf_pkg / "Manifest.json").exists():
         if not run_isolated_segformer(sf_pkg, fp32=False):
             run_isolated_segformer(sf_pkg, fp32=True)
 
-    # 4b. MediaPipe Face Landmarker 478-Point 3D Mesh + 10 Iris Points (~2.5 MB FP16 ANE, ~2ms/frame!)
+    # 4b. MediaPipe Face Landmarker 478-Point 3D Mesh + 10 Iris Points (~2.5 MB FP16 ANE)
     try_optional_model(FACE_MESH_478_URLS, work / "face_mesh_478.onnx", out / "face_mesh_478.mlpackage", size=256, min_bytes=2_000_000, out_root=out, allow_fp32_fallback=False)
 
-    # 4c. [v27.5] 2DFAN4 68-Point 3D Facial Landmarker (~48 MB FP16 ANE) for side-angle identity alignment (45-75 deg!)
-    try_optional_model(FAN68_URLS, work / "2dfan4.onnx", out / "fan68.mlpackage", size=256, min_bytes=30_000_000, out_root=out, allow_fp32_fallback=False)
-
-    # 5. SPAN Kendata x4 (~1 MB FP16 ANE — used for still photos & optional manual super-res)
+    # 5. SPAN Kendata x4 (~1 MB FP16 ANE — used only for still photos)
     try_optional_model(SPAN_X4_URLS, work / "span_kendata_x4.onnx", out / "span_x4.mlpackage", size=128, min_bytes=500_000, out_root=out, expect_non_black=True)
-
-    # 6. [v27.4] GPEN-BFR-512 FP16 Primary Enhancer (best source-identity preservation & reliable CoreML conversion, ~135MB FP16!)
-    if args.with_enhancer:
-        gpen512_ok = try_optional_model(
-            GPEN512_URLS, work / "gpen_bfr_512.onnx", out / "gpen_512.mlpackage",
-            size=512, min_bytes=180_000_000, out_root=out, expect_non_black=True, allow_fp32_fallback=True
-        )
-        if not gpen512_ok:
-            log("GPEN-BFR-512 chưa đạt -> dự phòng sang GPEN-BFR-256...")
-            try_optional_model(
-                GPEN256_URLS, work / "gpen_256.onnx", out / "gpen_256.mlpackage",
-                size=256, min_bytes=50_000_000, out_root=out, expect_non_black=True, allow_fp32_fallback=True
-            )
-
-    # 7. v16.8 LivePortrait 3-Model Neural Expression Restorer (~110 MB FP16 total, all-or-nothing so zero dead weight!)
-    lp_f_pkg = out / "lp_feature.mlpackage"
-    lp_m_pkg = out / "lp_motion.mlpackage"
-    lp_g_pkg = out / "lp_generator.mlpackage"
-    # v16.9 Fix: lp_feature.onnx is 3.2 MB (was wrongly rejected by min_bytes=5_000_000!)
-    lp_ok = try_optional_model(LP_FEATURE_URLS, work / "lp_feature.onnx", lp_f_pkg, size=256, min_bytes=1_000_000, out_root=out, allow_fp32_fallback=True)
-    if lp_ok:
-        lp_ok = try_optional_model(LP_MOTION_URLS, work / "lp_motion.onnx", lp_m_pkg, size=256, min_bytes=20_000_000, out_root=out, allow_fp32_fallback=False)
-    if lp_ok:
-        lp_ok = try_optional_model(LP_GENERATOR_URLS, work / "lp_generator.onnx", lp_g_pkg, size=None, min_bytes=50_000_000, out_root=out, allow_fp32_fallback=False)
-    if lp_ok:
-        # [v20.8] Enable all 3 lightweight LivePortrait auxiliary MLP modules (~2.3 MB total):
-        # lp_stitcher (seamless jaw/head stitching), lp_eye_retarget (clean full blink/wink closure),
-        # and lp_lip_retarget (crisp lip alignment).
-        try_optional_model(LP_STITCH_URLS, work / "lp_stitcher.onnx", out / "lp_stitcher.mlpackage",
-                           size=None, min_bytes=100_000, out_root=out, allow_fp32_fallback=True)
-        try_optional_model(LP_EYE_URLS, work / "lp_eye_retarget.onnx", out / "lp_eye_retarget.mlpackage",
-                           size=None, min_bytes=100_000, out_root=out, allow_fp32_fallback=True)
-        try_optional_model(LP_LIP_URLS, work / "lp_lip_retarget.onnx", out / "lp_lip_retarget.mlpackage",
-                           size=None, min_bytes=100_000, out_root=out, allow_fp32_fallback=True)
-    else:
-        log("LivePortrait 3-model chưa đủ bộ -> dọn sạch lp_* để không tốn dung lượng IPA")
-        for p in (lp_f_pkg, lp_m_pkg, lp_g_pkg):
-            shutil.rmtree(p, ignore_errors=True)
 
     log("--- kết quả trọn bộ model FaceSwap Pro iOS v12.0 ---")
     total_bytes = 0
