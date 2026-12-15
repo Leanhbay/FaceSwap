@@ -2162,8 +2162,8 @@ final class VideoPipeline {
                                             let dualBrow512 = masker.combinedBrowMask512()
                                             if let db512 = dualBrow512 {
                                                 let db = (outSize == 512) ? db512 : FaceFusionMasker.resizeMask(db512, fromSize: 512, toSize: outSize)
-                                                // [v27.3] Full Stage-1 Brow-Tail Envelope (radius ~6px at 512px) guarantees 100% solid coverage across outer brow tails on side turns!
-                                                let dbSoft = FaceFusionMasker.boxBlurMask(FaceFusionMasker.dilateMask(db, size: outSize, radius: max(5, outSize / 88)), size: outSize, radius: max(3, outSize / 160))
+                                                // [v28.1] Wide Stage-1 Brow-Tail Envelope (radius ~11px at 512px) guarantees 100% solid coverage across BOTH original & longer swapped source brow tails!
+                                                let dbSoft = FaceFusionMasker.boxBlurMask(FaceFusionMasker.dilateMask(db, size: outSize, radius: max(10, outSize / 48)), size: outSize, radius: max(3, outSize / 160))
                                                 for i in 0..<stage1Mask.count {
                                                     if dbSoft[i] > stage1Mask[i] { stage1Mask[i] = min(1.0, dbSoft[i]) }
                                                 }
@@ -2187,8 +2187,16 @@ final class VideoPipeline {
                                             // [v27.1] Dual-Parser Brow-Tail Continuity Rescue (when keepOriginalEyebrows == false):
                                             // Wherever SegFormer+BiSeNet confirm eyebrow tail (NOT hair!), override blurry XSeg/HairSegmenter
                                             // halos so the original video's higher brow tail NEVER pokes out as a broken smudged notch under hair!
-                                            let dbStage2: [Float]? = (!options.keepOriginalEyebrows) ? dualBrow512.map {
-                                                (outSize == 512) ? $0 : FaceFusionMasker.resizeMask($0, fromSize: 512, toSize: outSize)
+                                            // [v28.1] Dilated Stage-2 Brow-Tail Protection Envelope (~11px at 512px):
+                                            // Covers the ENTIRE swapped source eyebrow tail (even when longer/higher than the original eyebrow)
+                                            // so blurry xseg_1 or hair-edge halos can NEVER snap the outer eyebrow tail in half!
+                                            let dbStage2: [Float]? = (!options.keepOriginalEyebrows) ? dualBrow512.map { raw in
+                                                let base = (outSize == 512) ? raw : FaceFusionMasker.resizeMask(raw, fromSize: 512, toSize: outSize)
+                                                return FaceFusionMasker.boxBlurMask(
+                                                    FaceFusionMasker.dilateMask(base, size: outSize, radius: max(10, outSize / 48)),
+                                                    size: outSize,
+                                                    radius: max(3, outSize / 160)
+                                                )
                                             } : nil
                                             let sfHairS2: [Float]? = (!options.keepOriginalEyebrows) ? masker.lastSegFormerHairProb512.flatMap { h in
                                                 guard h.count == 512 * 512 else { return nil }
@@ -2225,17 +2233,19 @@ final class VideoPipeline {
                                                         let pureHair = max(1.0 - hkV, max(sfH * 0.90, max(biH * 0.85, smV)))
                                                         let ht = min(max((pureHair - 0.24) / 0.34, 0.0), 1.0)
                                                         let hairOnlyKeep = 1.0 - (ht * ht * (3.0 - 2.0 * ht))
-                                                        // [v27.4] Dual-Parser Hair Consensus inside confirmed eyebrow pixels (dbV > 0.10):
-                                                        // Prevents warm hair near the right eyebrow tail from carving a shifted dark notch into the brow!
-                                                        let parserHairConfirmed = (sfH > 0.35 && biH > 0.28) || ((1.0 - hkV) > 0.65 && (sfH > 0.25 || biH > 0.25))
-                                                        if dbV > 0.10 && occSoft[i] > 0.12 {
-                                                            // Inside confirmed eyebrow: ONLY allow hair cutout when parsers agree it is genuine hair!
-                                                            let safeKeep: Float = parserHairConfirmed ? hairOnlyKeep : 1.0
-                                                            let bwT = min(max((dbV - 0.10) / 0.20, 0.0), 1.0)
+                                                        // [v28.1] Zero-Break Eyebrow-Tail Lock (when keepOriginalEyebrows == false):
+                                                        // Inside the dilated brow-tail envelope (dbV > 0.08), xseg_1 halos can NEVER snap the tail!
+                                                        // Only allow cutout when BOTH SegFormer-B0 + hair_segmenter confirm real thick foreground hair,
+                                                        // OR a solid non-hair hand/phone completely covers the brow (occSoft < 0.06 && sfH < 0.15).
+                                                        let realHairConfirmed = (sfH > 0.42 && (1.0 - hkV) > 0.55) || (sfH > 0.62 && smV > 0.30)
+                                                        let solidNonHairOccluder = (occSoft[i] < 0.06 && sfH < 0.15)
+                                                        if dbV > 0.08 && !solidNonHairOccluder {
+                                                            let safeKeep: Float = realHairConfirmed ? hairOnlyKeep : 1.0
+                                                            let bwT = min(max((dbV - 0.08) / 0.18, 0.0), 1.0)
                                                             let bwW = bwT * bwT * (3.0 - 2.0 * bwT)
                                                             let targetKeep = fgKeep * (1.0 - bwW) + safeKeep * bwW
                                                             if targetKeep > fgKeep { fgKeep = targetKeep }
-                                                        } else if smV > 0.24 {
+                                                        } else if smV > 0.26 {
                                                             fgKeep = min(fgKeep, hairOnlyKeep)
                                                         }
                                                     }

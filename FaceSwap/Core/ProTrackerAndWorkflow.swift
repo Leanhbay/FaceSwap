@@ -843,7 +843,7 @@ enum SourceVideoHarvester {
     /// Scans a short source video (e.g. 5-20s of the source person turning left/right/up/down/smiling),
     /// scores Laplacian sharpness + yaw/pitch coverage, fills the 5 UI slots AND builds up to 12 high-sharpness
     /// 3D pose reference embeddings for ultra-accurate multi-angle identity interpolation!
-    static func harvest(url: URL, sampleCount: Int = 36) async throws -> SourceVideoHarvestResult {
+    static func harvest(url: URL, sampleCount: Int = 120) async throws -> SourceVideoHarvestResult {
         let asset = AVURLAsset(url: url)
         let dur = CMTimeGetSeconds(try await asset.load(.duration))
         guard dur.isFinite && dur > 0.15 else { throw PipelineError.noVideoTrack }
@@ -858,7 +858,7 @@ enum SourceVideoHarvester {
         guard let recURL = FaceModels.recognizer else { throw ModelError.missing("w600k_r50") }
         let recognizer = try ArcFace(url: recURL)
 
-        let totalSamples = max(10, min(sampleCount, Int((dur * 4.5).rounded())))
+        let totalSamples = max(16, min(sampleCount, Int((dur * 8.0).rounded())))
         var candidates: [HarvestedSourceAngle] = []
         candidates.reserveCapacity(totalSamples)
 
@@ -928,17 +928,24 @@ enum SourceVideoHarvester {
             slotBest[.front] = fallbackFront
         }
 
-        // 2. Build 12-Bin 3D Pose Coverage Grid (4 yaw bins x 3 pitch bins) keeping the sharpest frame per bin!
+        // 2. [v28.1] Identity Consistency Guard + 36-Bin 3D Pose Coverage Grid (9 yaw bins x 4 pitch bins):
+        // Filters out wrong-person/heavily-occluded frames (cosSim < 0.50 vs front anchor) and retains up to 36 crisp 3D angles!
+        let anchorEmb = slotBest[.front]?.embedding
+        let filteredCands: [HarvestedSourceAngle] = candidates.filter { c in
+            guard let ref = anchorEmb, ref.count == c.embedding.count else { return true }
+            var dot: Float = 0
+            for k in 0..<ref.count { dot += ref[k] * c.embedding[k] }
+            return dot >= 0.50
+        }
+        let useCands = filteredCands.isEmpty ? candidates : filteredCands
+
         var binBest: [Int: HarvestedSourceAngle] = [:]
-        for c in candidates {
-            let yBin: Int
-            if c.yawDeg < -26 { yBin = 0 }
-            else if c.yawDeg < -7 { yBin = 1 }
-            else if c.yawDeg <= 7 { yBin = 2 }
-            else if c.yawDeg <= 26 { yBin = 3 }
-            else { yBin = 4 }
-            let pBin = c.pitchDeg < -10 ? 0 : (c.pitchDeg > 10 ? 2 : 1)
-            let key = yBin * 3 + pBin
+        for c in useCands {
+            // 9 fine yaw buckets covering -60..+60 deg (~14 deg each)
+            let yBin = min(8, max(0, Int(floor((c.yawDeg + 63.0) / 14.0))))
+            // 4 fine pitch buckets covering -28..+28 deg (~14 deg each)
+            let pBin = min(3, max(0, Int(floor((c.pitchDeg + 28.0) / 14.0))))
+            let key = yBin * 4 + pBin
             if let existing = binBest[key] {
                 if c.sharpness > existing.sharpness { binBest[key] = c }
             } else {
@@ -946,11 +953,110 @@ enum SourceVideoHarvester {
             }
         }
 
-        let sortedBins = binBest.values.sorted { $0.sharpness > $1.sharpness }.prefix(12)
+        let sortedBins = binBest.values.sorted { $0.sharpness > $1.sharpness }.prefix(36)
         let allPoses = sortedBins.map {
             PoseReferenceFace(yawDeg: $0.yawDeg, pitchDeg: $0.pitchDeg, embedding: $0.embedding, geometry: $0.geometry)
         }
-        return SourceVideoHarvestResult(slotBest: slotBest, allPoses: allPoses, scannedFrames: totalSamples, validFaces: candidates.count)
+        return SourceVideoHarvestResult(slotBest: slotBest, allPoses: allPoses, scannedFrames: totalSamples, validFaces: useCands.count)
+    }
+
+    /// [v28.1] Harvests up to 36 diverse 3D yaw/pitch angles directly from a batch of user-selected Photos (up to 30 images)!
+    static func harvestFromImages(_ images: [UIImage]) async throws -> SourceVideoHarvestResult {
+        guard !images.isEmpty else {
+            throw NSError(domain: "SourceVideoHarvester", code: 2,
+                          userInfo: [NSLocalizedDescriptionKey: "Chưa chọn ảnh nguồn nào"])
+        }
+        let detector = FaceDetector()
+        guard let recURL = FaceModels.recognizer else { throw ModelError.missing("w600k_r50") }
+        let recognizer = try ArcFace(url: recURL)
+
+        var candidates: [HarvestedSourceAngle] = []
+        candidates.reserveCapacity(images.count)
+
+        for ui in images {
+            let maxSide: CGFloat = 1080
+            let scaledUI: UIImage = {
+                let s = ui.size
+                let m = max(s.width, s.height)
+                guard m > maxSide else { return ui }
+                let scale = maxSide / m
+                let newSize = CGSize(width: floor(s.width * scale), height: floor(s.height * scale))
+                let renderer = UIGraphicsImageRenderer(size: newSize)
+                return renderer.image { _ in ui.draw(in: CGRect(origin: .zero, size: newSize)) }
+            }()
+            guard let cg = scaledUI.cgImage, let pb = pixelBuffer(from: cg) else { continue }
+            guard let faces = try? detector.detect(in: pb, deepSmallFaceScan: false),
+                  let bestFace = faces.first,
+                  bestFace.box.width >= 48 else { continue }
+
+            CVPixelBufferLockBaseAddress(pb, .readOnly)
+            guard let base = CVPixelBufferGetBaseAddress(pb) else {
+                CVPixelBufferUnlockBaseAddress(pb, .readOnly)
+                continue
+            }
+            let w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb), bpr = CVPixelBufferGetBytesPerRow(pb)
+            let ptr = base.bindMemory(to: UInt8.self, capacity: bpr * h)
+
+            guard let to112 = FaceAlign.similarity(from: bestFace.points, to: FaceAlign.template(size: ArcFace.inputSize)) else {
+                CVPixelBufferUnlockBaseAddress(pb, .readOnly)
+                continue
+            }
+            var crop112 = [Float](repeating: 0, count: ArcFace.inputSize * ArcFace.inputSize * 3)
+            ImageOps.warpToFace(base: UnsafePointer(ptr), srcWidth: w, srcHeight: h, srcBPR: bpr,
+                                dstToSrc: to112.inverse(), size: ArcFace.inputSize, out: &crop112)
+            CVPixelBufferUnlockBaseAddress(pb, .readOnly)
+
+            let sharp = laplacianSharpness(crop112, size: ArcFace.inputSize)
+            guard let emb = try? recognizer.embedding(planarRGB: crop112) else { continue }
+            let thumb = FrameImage.thumbnail(from: pb, face: bestFace.box, size: 220) ?? scaledUI
+            candidates.append(HarvestedSourceAngle(
+                thumb: thumb,
+                embedding: emb,
+                yawDeg: bestFace.yawDeg,
+                pitchDeg: bestFace.pitchDeg,
+                geometry: bestFace.geometry,
+                sharpness: sharp
+            ))
+        }
+
+        guard !candidates.isEmpty else {
+            throw NSError(domain: "SourceVideoHarvester", code: 3,
+                          userInfo: [NSLocalizedDescriptionKey: "Không tìm thấy khuôn mặt rõ nét trong các ảnh đã chọn"])
+        }
+
+        var slotBest: [SourceAngleSlot: HarvestedSourceAngle] = [:]
+        for slot in SourceAngleSlot.allCases {
+            var bestCand: HarvestedSourceAngle?
+            var bestScore: Double = -1e9
+            for c in candidates {
+                let yawErr = abs(c.yawDeg - slot.targetYaw)
+                let pitchErr = abs(c.pitchDeg - slot.targetPitch)
+                if slot != .front && (yawErr > 35.0 || pitchErr > 28.0) { continue }
+                let score = Double(c.sharpness) * 120.0 - (yawErr * 1.1 + pitchErr * 1.1)
+                if score > bestScore { bestScore = score; bestCand = c }
+            }
+            if let bc = bestCand { slotBest[slot] = bc }
+        }
+        if slotBest[.front] == nil, let fallbackFront = candidates.min(by: { abs($0.yawDeg) + abs($0.pitchDeg) < abs($1.yawDeg) + abs($1.pitchDeg) }) {
+            slotBest[.front] = fallbackFront
+        }
+
+        var binBest: [Int: HarvestedSourceAngle] = [:]
+        for c in candidates {
+            let yBin = min(8, max(0, Int(floor((c.yawDeg + 63.0) / 14.0))))
+            let pBin = min(3, max(0, Int(floor((c.pitchDeg + 28.0) / 14.0))))
+            let key = yBin * 4 + pBin
+            if let existing = binBest[key] {
+                if c.sharpness > existing.sharpness { binBest[key] = c }
+            } else {
+                binBest[key] = c
+            }
+        }
+        let sortedBins = binBest.values.sorted { $0.sharpness > $1.sharpness }.prefix(36)
+        let allPoses = sortedBins.map {
+            PoseReferenceFace(yawDeg: $0.yawDeg, pitchDeg: $0.pitchDeg, embedding: $0.embedding, geometry: $0.geometry)
+        }
+        return SourceVideoHarvestResult(slotBest: slotBest, allPoses: allPoses, scannedFrames: images.count, validFaces: candidates.count)
     }
 
     private static func laplacianSharpness(_ planar: [Float], size: Int) -> Float {
