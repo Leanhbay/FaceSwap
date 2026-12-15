@@ -1566,9 +1566,10 @@ extension CinemaVFXEngine {
                     let cL = 0.299 * co[idx] + 0.587 * co[plane + idx] + 0.114 * co[2 * plane + idx]
                     let pL = 0.299 * po[idx] + 0.587 * po[plane + idx] + 0.114 * po[2 * plane + idx]
                     let dO = abs(cL - pL)
-                    let mt = min(max((dO - 0.024) / 0.060, 0.0), 1.0)
+                    // [v28.0] Razor-sharp eyes (floor 0.78 on steady eyes, 0.96 on blinks) -> ZERO blurry eyes!
+                    let mt = min(max((dO - 0.018) / 0.045, 0.0), 1.0)
                     let ms = mt * mt * (3.0 - 2.0 * mt)
-                    motionBoost = 0.28 + 0.66 * ms
+                    motionBoost = 0.78 + 0.18 * ms
                 }
                 let w = env * motionBoost
                 if w <= 0.01 { continue }

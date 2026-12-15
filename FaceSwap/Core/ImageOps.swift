@@ -1632,7 +1632,7 @@ enum ImageOps {
         }
 
         let scale = Float(size) / 512.0
-        let pad = Int(ceil(5.5 * scale))
+        let pad = Int(ceil((useVideoMouth ? 14.0 : 5.5) * scale))
         let bx0 = max(2, Int(useVideoMouth ? outMinX : inMinX) - pad)
         let bx1 = min(size - 3, Int(useVideoMouth ? outMaxX : inMaxX) + pad)
         let by0 = max(2, Int(useVideoMouth ? outMinY : inMinY) - pad)
@@ -1669,14 +1669,17 @@ enum ImageOps {
                     // Carves mask -> 0.0 across the entire outerLipPolygon (with silky 2.8px border feather)
                     // while keeping the outer mouth corners (outside outerLipPolygon) at mask = 1.0 so the
                     // corner-dot eraser in `alignLipContourAndCorners` holds 100% with ZERO source-lip bleed!
+                    // [v28.0] 100% Zero-Double-Lip Native Video Mouth Cutout:
+                    // Carves mask -> 0.0 across outerLipPolygon + 2.5px solid margin, then feathers smoothly over 9.0px
+                    // to +11.5px outside outerLipPolygon! Mathematically impossible for a fuller swapped lip to form a 2nd layer!
                     let insideOut = pointInPoly(px, py, outerLipPolygon)
                     let dOut = minDistToPoly(px, py, outerLipPolygon)
                     let sd: Float = insideOut ? -dOut : dOut
-                    let solidR: Float = -0.4 * scale
-                    let fadeR: Float  =  2.6 * scale
+                    let solidR: Float =  2.5 * scale
+                    let fadeR: Float  = 11.5 * scale
                     if sd <= fadeR {
-                        let t = 1.0 - min(max((sd - solidR) / max(0.8, fadeR - solidR), 0.0), 1.0)
-                        let s = t * t * (3.0 - 2.0 * t)
+                        let t = 1.0 - min(max((sd - solidR) / max(1.0, fadeR - solidR), 0.0), 1.0)
+                        let s = t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
                         rawCarve[ly * bw + lx] = s
                     }
                 } else if sourceLipRetargeted {

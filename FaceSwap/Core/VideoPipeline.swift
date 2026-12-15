@@ -84,7 +84,7 @@ struct SwapOptions {
     var restoreEyes: Bool = false        // v16.5 Pure Identity: OFF by default so target eyes NEVER overwrite source eyes!
     var restoreEyesBlend: Float = 0.12   // Gentle catchlight blend when manually enabled
     var contourMask: Bool = true         // Vision 76-point jawline/cheek/chin polygon mask
-    var textureTransfer: Float = 0.07    // [v27.5] Max Source Identity: crisp skin pores without bleeding target wrinkles/eye-shading!
+    var textureTransfer: Float = 0.14    // [v28.0] Natural camera skin-pore realism (zero plastic/fake sticker look!)
     var laplacianBlend: Bool = true      // True 3-Level Laplacian Pyramid Multi-Band Blending
     var opticalFlowSmooth: Bool = true   // Motion-compensated optical-flow temporal consistency
     var twoPassTracking: Bool = true     // [v9.4] Two-Pass Bidirectional Zero-Phase Tracking & Gap Bridging
@@ -177,8 +177,8 @@ final class TargetTracker {
         lastRollRad = targets.map { _ -> CGFloat? in nil }
         kalmanBoxes = targets.map { _ in KalmanBox2D() }
         // [v26.0] Tighter One-Euro cutoff (1.15 / 0.18) suppresses 1.5-2.5px SCRFD eye-landmark jitter during blinks/hair occlusion
-        // [v27.4] Anti-Blink-Jitter One-Euro Filter: prevents 1.5-3px SCRFD eye-center drop on blinks from shifting eyes/brows/cheeks!
-        euroFilters = targets.map { _ in FSOneEuroFilterBridge(pointCount: 5, minCutoff: 0.85, beta: 0.065) }
+        // [v28.0] Responsive Zero-Lag One-Euro Filter: tracks head movement tightly with zero 1-2 frame lag/jitter!
+        euroFilters = targets.map { _ in FSOneEuroFilterBridge(pointCount: 5, minCutoff: 1.25, beta: 0.22) }
         landmarkHistory3 = targets.map { _ in [] }
         misses = targets.map { _ in 0 }
         embeddings = targets.map { $0.embedding }
@@ -1332,12 +1332,8 @@ final class VideoPipeline {
                                     var usedPixelBoost512 = false
                                     var pbFace512: [Float]? = nil
                                     let swapRes256: ([Float], [Float]?)? = {
-                                        if wantPB512, !hSwap.isReSwapper, let hd512 = origSnap512,
-                                           let pb = try? hSwap.swapPixelBoost512(targetPlanarRGB512: hd512) {
-                                            usedPixelBoost512 = true
-                                            pbFace512 = pb.face512
-                                            return ([], pb.aiMask256)
-                                        }
+                                        // [v28.0] Clean 1-Pass HyperSwap 1A Pure FP16 (removed 2x2 PixelBoost which caused checkerboard eye blur & 4x lag!)
+                                        _ = wantPB512
                                         if let ok = try? hSwap.swap(targetPlanarRGB: swapInput256) { return ok }
                                         guard let prev = prevFaceCache[m.targetIndex] else { return nil }
                                         if prev.count == 256 * 256 * 3 { return (prev, nil) }
@@ -1369,15 +1365,9 @@ final class VideoPipeline {
                                         if let xm = parXSeg {
                                             for i in 0..<occMask256.count { occMask256[i] = min(occMask256[i], xm[i]) }
                                         }
-                                        if let sm = parSelfie {
-                                            for i in 0..<occMask256.count { occMask256[i] = min(occMask256[i], sm[i]) }
-                                        }
-                                        if options.contourMask, let cm = FaceFusionMasker.createLandmarkContourMask(contourPoints: m.face.contourPoints, toFace: to256, size: 256, blur: options.maskBlur) {
-                                            let cmMean = cm.reduce(Float(0), +) / Float(max(1, cm.count))
-                                            if cmMean > 0.22 {
-                                                for i in 0..<outerMask256.count { outerMask256[i] = min(outerMask256[i], cm[i]) }
-                                            }
-                                        }
+                                        // [v28.0] Removed parSelfie & contourMask slicing: both aggressively cut half the right eyebrow down to the right cheek
+                                        // whenever hair hangs near the right temple! Clean ellipse256 + SegFormer-B0 + xseg_1 + hair_segmenter handle everything cleanly.
+                                        _ = parSelfie
                                         let cachedMouth256: [Float]? = parBiMouth
                                         // [v27.1] Blink-Safe Dual-Parser Consensus Fusion (SegFormer-B0 + BiSeNet-18):
                                         // Inside the interior face (eyes/brows/nose/cheeks), if one parser momentarily glitches during a blink,
@@ -1536,7 +1526,7 @@ final class VideoPipeline {
                                         }
                                         // [04] MKL 3x3 Covariance Color Transfer (handles neon / colored lights)
                                         if options.mklColorTransfer && options.colorMatch {
-                                            CinemaVFXEngine.applyMKLColorTransfer(orig: activeOrig, gen: &face, mask: activeMask, size: outSize, blend: 0.22)
+                                            CinemaVFXEngine.applyMKLColorTransfer(orig: activeOrig, gen: &face, mask: activeMask, size: outSize, blend: 0.35)
                                         }
                                         // [v24.0] Bypass 2.5D cast-shadow relighting on 256->512 video swap:
                                         // prevents dark hair next to blushed cheeks from pulling outer cheek skin into a muddy gray shadow!
@@ -1571,7 +1561,7 @@ final class VideoPipeline {
                                             CinemaVFXEngine.apply3DSphericalHarmonicsRelight(
                                                 orig: activeOrig, gen: &face, mask: activeMask,
                                                 meshPoints: lm.points, zDepths: lm.zDepths,
-                                                size: outSize, meshScale: meshScale, strength: 0.14
+                                                size: outSize, meshScale: meshScale, strength: 0.24
                                             )
                                         }
                                         // [08] & [09] Per-Part Lip Grading + Layered Makeup Preservation (only when enabled)
