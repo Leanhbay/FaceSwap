@@ -147,3 +147,53 @@ struct ImagePicker: UIViewControllerRepresentable {
         }
     }
 }
+
+
+/// [v28.1] Multi-Photo Source Angle Picker (up to 30 photos at once for 36-angle 3D Pose Bank!)
+struct MultiImagePicker: UIViewControllerRepresentable {
+    var maxSelection: Int = 30
+    let onPick: ([UIImage]) -> Void
+
+    func makeUIViewController(context: Context) -> PHPickerViewController {
+        var config = PHPickerConfiguration(photoLibrary: .shared())
+        config.filter = .images
+        config.selectionLimit = maxSelection
+        config.preferredAssetRepresentationMode = .current
+        let vc = PHPickerViewController(configuration: config)
+        vc.delegate = context.coordinator
+        return vc
+    }
+
+    func updateUIViewController(_ uiViewController: PHPickerViewController, context: Context) {}
+
+    func makeCoordinator() -> Coordinator { Coordinator(onPick: onPick) }
+
+    final class Coordinator: NSObject, PHPickerViewControllerDelegate {
+        let onPick: ([UIImage]) -> Void
+        init(onPick: @escaping ([UIImage]) -> Void) { self.onPick = onPick }
+
+        func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
+            picker.dismiss(animated: true)
+            guard !results.isEmpty else { return }
+            let group = DispatchGroup()
+            let lock = NSLock()
+            var loaded: [UIImage] = []
+            for res in results {
+                let provider = res.itemProvider
+                guard provider.canLoadObject(ofClass: UIImage.self) else { continue }
+                group.enter()
+                provider.loadObject(ofClass: UIImage.self) { obj, _ in
+                    if let img = obj as? UIImage {
+                        lock.lock()
+                        loaded.append(img)
+                        lock.unlock()
+                    }
+                    group.leave()
+                }
+            }
+            group.notify(queue: .main) {
+                if !loaded.isEmpty { self.onPick(loaded) }
+            }
+        }
+    }
+}

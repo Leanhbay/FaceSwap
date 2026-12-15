@@ -34,6 +34,7 @@ struct RootView: View {
     @State private var showVideoPicker = false
     @State private var showImagePicker = false
     @State private var showSourceVideoPicker = false
+    @State private var showMultiSourcePhotoPicker = false
     @State private var showCustomFacePicker = false
     @State private var shareURL: URL? = nil
     @State private var previewURL: URL? = nil
@@ -92,6 +93,9 @@ struct RootView: View {
         }
         .sheet(isPresented: $showSourceVideoPicker) {
             VideoPicker { url in vm.loadSourceFromVideo(url) }.ignoresSafeArea()
+        }
+        .sheet(isPresented: $showMultiSourcePhotoPicker) {
+            MultiImagePicker(maxSelection: 30) { imgs in vm.loadMultipleSourcePhotos(imgs) }.ignoresSafeArea()
         }
         .sheet(isPresented: $showCustomFacePicker) {
             ImagePicker { img in
@@ -488,9 +492,9 @@ struct RootView: View {
                             .foregroundStyle(.cyan)
                     }
                     Text(vm.isHarvestingSourceVideo
-                         ? "Đang quét đa góc 3D từ video…"
+                         ? "Đang quét đa góc 3D…"
                          : (vm.harvestedExtraPoses.isEmpty
-                            ? "Quét khuôn mặt đa góc từ Video (3D 12 góc)"
+                            ? "Quét khuôn mặt đa góc từ Video (3D 36 góc)"
                             : "Quét lại từ Video (đã có \(vm.harvestedExtraPoses.count) góc 3D)"))
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(.white.opacity(0.92))
@@ -506,6 +510,36 @@ struct RootView: View {
                         .overlay(
                             RoundedRectangle(cornerRadius: 12, style: .continuous)
                                 .stroke(Color.cyan.opacity(0.28), lineWidth: 1)
+                        )
+                )
+            }
+            .buttonStyle(.plain)
+            .disabled(vm.isHarvestingSourceVideo)
+
+            // [v28.1] Batch Multi-Angle Photo Picker (up to 30 photos at once -> 36-angle 3D Pose Bank!)
+            Button {
+                showMultiSourcePhotoPicker = true
+            } label: {
+                HStack(spacing: 8) {
+                    FSIcon(kind: .spark, size: 14, lineWidth: 1.7)
+                        .foregroundStyle(.purple)
+                    Text(vm.harvestedExtraPoses.isEmpty
+                         ? "Chọn nhiều ảnh nguồn đa góc (tối đa 30 ảnh)"
+                         : "Chọn lại nhiều ảnh nguồn (đang có \(vm.harvestedExtraPoses.count) góc 3D)")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.92))
+                    Spacer()
+                    FSIcon(kind: .spark, size: 13, lineWidth: 1.6)
+                        .foregroundStyle(.purple.opacity(0.85))
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Color.purple.opacity(0.12))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .stroke(Color.purple.opacity(0.30), lineWidth: 1)
                         )
                 )
             }
