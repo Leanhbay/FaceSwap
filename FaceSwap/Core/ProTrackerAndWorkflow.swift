@@ -1067,7 +1067,10 @@ enum SourceVideoHarvester {
                 binBest[key] = c
             }
         }
-        let allPoses = Array(binBest.values.sorted { $0.sharpness > $1.sharpness }.prefix(36))
+        let sortedBins = binBest.values.sorted { $0.sharpness > $1.sharpness }.prefix(36)
+        let allPoses = sortedBins.map {
+            PoseReferenceFace(yawDeg: $0.yawDeg, pitchDeg: $0.pitchDeg, embedding: $0.embedding, geometry: $0.geometry)
+        }
         return SourceVideoHarvestResult(slotBest: slotBest, allPoses: allPoses, scannedFrames: providers.count, validFaces: filteredCands.count)
     }
 

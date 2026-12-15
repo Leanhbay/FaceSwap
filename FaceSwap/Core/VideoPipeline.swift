@@ -83,25 +83,25 @@ struct SwapOptions {
     var keepOriginalEyebrows: Bool = false // [v27.0] true = Giữ lông mày video gốc (tách từ SegFormer + BiSeNet), false = Lông mày ảnh nguồn
     var restoreEyes: Bool = false        // v16.5 Pure Identity: OFF by default so target eyes NEVER overwrite source eyes!
     var restoreEyesBlend: Float = 0.12   // Gentle catchlight blend when manually enabled
-    var contourMask: Bool = true         // Vision 76-point jawline/cheek/chin polygon mask
+    var contourMask: Bool = false        // [v28.3] OFF by default (SegFormer + XSeg handles edges cleanly)
     var textureTransfer: Float = 0.14    // [v28.0] Natural camera skin-pore realism (zero plastic/fake sticker look!)
     var laplacianBlend: Bool = true      // True 3-Level Laplacian Pyramid Multi-Band Blending
     var opticalFlowSmooth: Bool = true   // Motion-compensated optical-flow temporal consistency
     var twoPassTracking: Bool = true     // [v9.4] Two-Pass Bidirectional Zero-Phase Tracking & Gap Bridging
     var dense68Landmarks: Bool = true    // FaceFusion 2DFAN4 68-point 3D facial landmarker
     // v9.0 Full 20-Feature Cinema VFX Options
-    var motionBlurMatch: Bool = true     // [01] Directional shutter motion blur matching
-    var defocusMatch: Bool = true        // [02] Optical lens depth-of-field sharpness match
+    var motionBlurMatch: Bool = false    // [v28.3] OFF by default (keeps source eyes crisp; enable only for fast-panning video)
+    var defocusMatch: Bool = false       // [v28.3] OFF by default (prevents softening swapped eyes on soft/low-light video)
     var spectralReGrain: Bool = true     // [03] Reality-referenced sensor ISO re-graining
     var mklColorTransfer: Bool = true    // [04] DeepFaceLab MKL 3x3 covariance color transfer
     var hdrWideGamut: Bool = true        // [05] Preserve Display P3 / Rec.709 color profile
     var physicsRelighting: Bool = true   // [06] 2.5D cast-shadow & Cook-Torrance specular transfer
-    var glassesReflection: Bool = true   // [07] Preserve specular reflections on eyeglass lenses
+    var glassesReflection: Bool = false  // [v28.3] OFF by default (enable only when subject wears glasses)
     var lipSaturationBoost: Float = 0.0  // [08] Per-part lip color saturation (-0.5..+0.5)
     var makeupTransfer: Float = 0.0      // [v22.2] Zero-Double-Lip: never bleed original lip color/shape over swapped lips!
     var gazeAlignment: Bool = false      // v16.5 Pure Identity: OFF by default (prevents target eye/nose-bridge overwrite)
     var differencingMask: Bool = false   // [11] VisoMaster differencing mask for fine accessories
-    var autoRotation: Bool = true        // [12] Auto-rotate 90/180/270 deg for lying/tilted faces
+    var autoRotation: Bool = false       // [v28.3] OFF by default (enable only for sideways/upside-down faces)
     var useCodeFormer: Bool = false      // v14.0 Lean Pro: opt-in when bundled
     var codeFormerFidelity: Float = 0.68 // [13] CodeFormer fidelity weight w (0..1)
     var identityAnchor: Bool = true      // [14] Closed-loop ArcFace identity drift guard
