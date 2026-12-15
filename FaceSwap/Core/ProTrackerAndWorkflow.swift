@@ -960,6 +960,117 @@ enum SourceVideoHarvester {
         return SourceVideoHarvestResult(slotBest: slotBest, allPoses: allPoses, scannedFrames: totalSamples, validFaces: useCands.count)
     }
 
+    /// [v28.2] Streams an unlimited number of user-selected Photos (100..2000+) one-by-one into the 36-angle 3D Pose Bank without OOM!
+    static func harvestFromProviders(_ providers: [NSItemProvider],
+                                     onProgress: ((Int, Int) -> Void)? = nil) async throws -> SourceVideoHarvestResult {
+        guard !providers.isEmpty else {
+            throw NSError(domain: "SourceVideoHarvester", code: 2,
+                          userInfo: [NSLocalizedDescriptionKey: "Chưa chọn ảnh nguồn nào"])
+        }
+        let detector = FaceDetector()
+        guard let recURL = FaceModels.recognizer else { throw ModelError.missing("w600k_r50") }
+        let recognizer = try ArcFace(url: recURL)
+
+        var candidates: [HarvestedSourceAngle] = []
+        candidates.reserveCapacity(min(providers.count, 512))
+
+        for (idx, provider) in providers.enumerated() {
+            if idx % 5 == 0 || idx + 1 == providers.count {
+                onProgress?(idx + 1, providers.count)
+            }
+            guard let ui = await MultiImagePicker.loadFastImage(from: provider, maxPixel: 1080) else { continue }
+            autoreleasepool {
+                guard let cg = ui.cgImage, let pb = pixelBuffer(from: cg) else { return }
+                guard let faces = try? detector.detect(in: pb, deepSmallFaceScan: false),
+                      let bestFace = faces.first,
+                      bestFace.box.width >= 48 else { return }
+
+                CVPixelBufferLockBaseAddress(pb, .readOnly)
+                guard let base = CVPixelBufferGetBaseAddress(pb) else {
+                    CVPixelBufferUnlockBaseAddress(pb, .readOnly)
+                    return
+                }
+                let w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb), bpr = CVPixelBufferGetBytesPerRow(pb)
+                let ptr = base.bindMemory(to: UInt8.self, capacity: bpr * h)
+
+                guard let to112 = FaceAlign.similarity(from: bestFace.points, to: FaceAlign.template(size: ArcFace.inputSize)) else {
+                    CVPixelBufferUnlockBaseAddress(pb, .readOnly)
+                    return
+                }
+                var crop112 = [Float](repeating: 0, count: ArcFace.inputSize * ArcFace.inputSize * 3)
+                ImageOps.warpToFace(base: UnsafePointer(ptr), srcWidth: w, srcHeight: h, srcBPR: bpr,
+                                    dstToSrc: to112.inverse(), size: ArcFace.inputSize, out: &crop112)
+                CVPixelBufferUnlockBaseAddress(pb, .readOnly)
+
+                let sharp = laplacianSharpness(crop112, size: ArcFace.inputSize)
+                guard let emb = try? recognizer.embedding(planarRGB: crop112) else { return }
+                let thumb = FrameImage.thumbnail(from: pb, face: bestFace.box, size: 220) ?? ui
+                candidates.append(HarvestedSourceAngle(
+                    thumb: thumb,
+                    embedding: emb,
+                    yawDeg: bestFace.yawDeg,
+                    pitchDeg: bestFace.pitchDeg,
+                    geometry: bestFace.geometry,
+                    sharpness: sharp
+                ))
+            }
+        }
+
+        guard !candidates.isEmpty else {
+            throw NSError(domain: "SourceVideoHarvester", code: 3,
+                          userInfo: [NSLocalizedDescriptionKey: "Không tìm thấy khuôn mặt rõ nét trong các ảnh đã chọn"])
+        }
+
+        // Identity Consistency Guard against the sharpest near-front face
+        let frontAnchor = candidates.min(by: {
+            (abs($0.yawDeg) + abs($0.pitchDeg)) - Double($0.sharpness) * 20.0 <
+            (abs($1.yawDeg) + abs($1.pitchDeg)) - Double($1.sharpness) * 20.0
+        })
+        let filteredCands: [HarvestedSourceAngle]
+        if let anchor = frontAnchor {
+            let sameID = candidates.filter { cand in
+                var dot: Float = 0
+                let n = min(anchor.embedding.count, cand.embedding.count)
+                for i in 0..<n { dot += anchor.embedding[i] * cand.embedding[i] }
+                return dot >= 0.50
+            }
+            filteredCands = sameID.isEmpty ? candidates : sameID
+        } else {
+            filteredCands = candidates
+        }
+
+        var slotBest: [SourceAngleSlot: HarvestedSourceAngle] = [:]
+        for slot in SourceAngleSlot.allCases {
+            var bestCand: HarvestedSourceAngle?
+            var bestScore: Double = -1e9
+            for c in filteredCands {
+                let yawErr = abs(c.yawDeg - slot.targetYaw)
+                let pitchErr = abs(c.pitchDeg - slot.targetPitch)
+                if slot != .front && (yawErr > 35.0 || pitchErr > 28.0) { continue }
+                let score = Double(c.sharpness) * 120.0 - (yawErr * 1.1 + pitchErr * 1.1)
+                if score > bestScore { bestScore = score; bestCand = c }
+            }
+            if let bc = bestCand { slotBest[slot] = bc }
+        }
+        if slotBest[.front] == nil, let fallbackFront = filteredCands.min(by: { abs($0.yawDeg) + abs($0.pitchDeg) < abs($1.yawDeg) + abs($1.pitchDeg) }) {
+            slotBest[.front] = fallbackFront
+        }
+
+        var binBest: [Int: HarvestedSourceAngle] = [:]
+        for c in filteredCands {
+            let yBin = min(8, max(0, Int(floor((c.yawDeg + 63.0) / 14.0))))
+            let pBin = min(3, max(0, Int(floor((c.pitchDeg + 28.0) / 14.0))))
+            let key = yBin * 4 + pBin
+            if let existing = binBest[key] {
+                if c.sharpness > existing.sharpness { binBest[key] = c }
+            } else {
+                binBest[key] = c
+            }
+        }
+        let allPoses = Array(binBest.values.sorted { $0.sharpness > $1.sharpness }.prefix(36))
+        return SourceVideoHarvestResult(slotBest: slotBest, allPoses: allPoses, scannedFrames: providers.count, validFaces: filteredCands.count)
+    }
+
     /// [v28.1] Harvests up to 36 diverse 3D yaw/pitch angles directly from a batch of user-selected Photos (up to 30 images)!
     static func harvestFromImages(_ images: [UIImage]) async throws -> SourceVideoHarvestResult {
         guard !images.isEmpty else {
