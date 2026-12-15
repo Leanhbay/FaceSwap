@@ -838,6 +838,7 @@ struct SourceVideoHarvestResult {
     let allPoses: [PoseReferenceFace]
     let scannedFrames: Int
     let validFaces: Int
+    var harvestedAngles: [HarvestedSourceAngle] = []
 }
 
 enum SourceVideoHarvester {
@@ -958,7 +959,7 @@ enum SourceVideoHarvester {
         let allPoses = sortedBins.map {
             PoseReferenceFace(yawDeg: $0.yawDeg, pitchDeg: $0.pitchDeg, embedding: $0.embedding, geometry: $0.geometry)
         }
-        return SourceVideoHarvestResult(slotBest: slotBest, allPoses: allPoses, scannedFrames: totalSamples, validFaces: useCands.count)
+        return SourceVideoHarvestResult(slotBest: slotBest, allPoses: allPoses, scannedFrames: totalSamples, validFaces: useCands.count, harvestedAngles: Array(sortedBins))
     }
 
     /// [v28.2] Streams an unlimited number of user-selected Photos (100..2000+) one-by-one into the 36-angle 3D Pose Bank without OOM!
@@ -1072,7 +1073,7 @@ enum SourceVideoHarvester {
         let allPoses = sortedBins.map {
             PoseReferenceFace(yawDeg: $0.yawDeg, pitchDeg: $0.pitchDeg, embedding: $0.embedding, geometry: $0.geometry)
         }
-        return SourceVideoHarvestResult(slotBest: slotBest, allPoses: allPoses, scannedFrames: providers.count, validFaces: filteredCands.count)
+        return SourceVideoHarvestResult(slotBest: slotBest, allPoses: allPoses, scannedFrames: providers.count, validFaces: filteredCands.count, harvestedAngles: Array(sortedBins))
     }
 
     /// [v28.1] Harvests up to 36 diverse 3D yaw/pitch angles directly from a batch of user-selected Photos (up to 30 images)!
@@ -1171,7 +1172,7 @@ enum SourceVideoHarvester {
         let allPoses = sortedBins.map {
             PoseReferenceFace(yawDeg: $0.yawDeg, pitchDeg: $0.pitchDeg, embedding: $0.embedding, geometry: $0.geometry)
         }
-        return SourceVideoHarvestResult(slotBest: slotBest, allPoses: allPoses, scannedFrames: images.count, validFaces: candidates.count)
+        return SourceVideoHarvestResult(slotBest: slotBest, allPoses: allPoses, scannedFrames: images.count, validFaces: candidates.count, harvestedAngles: Array(sortedBins))
     }
 
     /// [v28.4] Extracts a single HarvestedSourceAngle from a UIImage (used for incremental 1-by-1 or batch upload up to 40 photos).
@@ -1246,7 +1247,7 @@ enum SourceVideoHarvester {
         let allPoses = bank.prefix(40).map {
             PoseReferenceFace(yawDeg: $0.yawDeg, pitchDeg: $0.pitchDeg, embedding: $0.embedding, geometry: $0.geometry)
         }
-        return SourceVideoHarvestResult(slotBest: slotBest, allPoses: allPoses, scannedFrames: scannedCount, validFaces: bank.count)
+        return SourceVideoHarvestResult(slotBest: slotBest, allPoses: allPoses, scannedFrames: scannedCount, validFaces: bank.count, harvestedAngles: Array(bank.prefix(40)))
     }
 
     /// [v28.4] Appends 1 or many photo library providers into the user's curated 40-photo bank.
