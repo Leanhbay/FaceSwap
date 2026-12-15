@@ -2189,33 +2189,61 @@ final class VideoPipeline {
                                             // [v27.1] Dual-Parser Brow-Tail Continuity Rescue (when keepOriginalEyebrows == false):
                                             // Wherever SegFormer+BiSeNet confirm eyebrow tail (NOT hair!), override blurry XSeg/HairSegmenter
                                             // halos so the original video's higher brow tail NEVER pokes out as a broken smudged notch under hair!
-                                            // [v28.6] Precise Stage-2 Brow-Tail Envelope (~4px at 512px):
-                                            // Protects the swapped eyebrow tail from blurry xseg_1 halos WITHOUT invading bangs or pulling the tail upward!
-                                            let dbStage2: [Float]? = (!options.keepOriginalEyebrows) ? dualBrow512.map { raw in
+                                            // [v28.7] Universal 512px Chroma-Guided Hair-vs-Eyebrow Matte (active in BOTH eyebrow modes!):
+                                            // Eliminates 50/50 semi-transparent double-brow smudge & frame-to-frame flicker at bangs–eyebrow intersections.
+                                            let dbStage2: [Float]? = dualBrow512.map { raw in
                                                 let base = (outSize == 512) ? raw : FaceFusionMasker.resizeMask(raw, fromSize: 512, toSize: outSize)
                                                 return FaceFusionMasker.boxBlurMask(
                                                     FaceFusionMasker.dilateMask(base, size: outSize, radius: max(4, outSize / 128)),
                                                     size: outSize,
                                                     radius: max(2, outSize / 200)
                                                 )
-                                            } : nil
-                                            let sfHairS2: [Float]? = (!options.keepOriginalEyebrows) ? masker.lastSegFormerHairProb512.flatMap { h in
+                                            }
+                                            let sfHairS2: [Float]? = masker.lastSegFormerHairProb512.flatMap { h in
                                                 guard h.count == 512 * 512 else { return nil }
                                                 return (outSize == 512) ? h : FaceFusionMasker.resizeMask(h, fromSize: 512, toSize: outSize)
-                                            } : nil
-                                            let biHairS2: [Float]? = (!options.keepOriginalEyebrows) ? masker.lastBiSeNetHairProb512.flatMap { h in
+                                            }
+                                            let biHairS2: [Float]? = masker.lastBiSeNetHairProb512.flatMap { h in
                                                 guard h.count == 512 * 512 else { return nil }
                                                 return (outSize == 512) ? h : FaceFusionMasker.resizeMask(h, fromSize: 512, toSize: outSize)
-                                            } : nil
+                                            }
 
-                                            // [v27.3] Single Authoritative Stage-2 Hair & Occluder Matte:
-                                            // Inside the eyebrow band (y: 0.16..0.38, when keepOriginalEyebrows == false):
-                                            // - Eliminate blurry 256px XSeg/Selfie 15px halos from carving into outer eyebrow tails!
-                                            // - Drive fgKeep strictly by our 3 Native-512px Hair Specialists (hair_segmenter + SegFormer Hair + BiSeNet Hair + RGB-Chroma Strand)
-                                            //   while still allowing solid large hands/phones/glasses (occSoft < 0.12) to cut cleanly!
+                                            // Sample true foreground hair RGB/chroma from high-confidence crown/bangs pixels (y: 0..30%)
+                                            let oPlaneS2 = outSize * outSize
+                                            var hairSumR: Float = 0.0, hairSumG: Float = 0.0, hairSumB: Float = 0.0
+                                            var hairSampleCount: Int = 0
+                                            let crownEndY = min(outSize, Int(Float(outSize) * 0.30))
+                                            if activeOrig.count >= oPlaneS2 * 3 {
+                                                for y in stride(from: 0, to: crownEndY, by: 2) {
+                                                    let row = y * outSize
+                                                    for x in stride(from: 0, to: outSize, by: 2) {
+                                                        let i = row + x
+                                                        let sfH = sfHairS2?[i] ?? 0.0
+                                                        let hkV = hairKeepForLock?[i] ?? 1.0
+                                                        let dbV = dbStage2?[i] ?? 0.0
+                                                        if dbV < 0.05 && (sfH > 0.72 || (1.0 - hkV) > 0.72) {
+                                                            hairSumR += activeOrig[i]
+                                                            hairSumG += activeOrig[oPlaneS2 + i]
+                                                            hairSumB += activeOrig[2 * oPlaneS2 + i]
+                                                            hairSampleCount += 1
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            let hasHairColorRef = (hairSampleCount >= 40)
+                                            let invHairN: Float = hasHairColorRef ? (1.0 / Float(hairSampleCount)) : 0.0
+                                            let hairMeanR = hairSumR * invHairN
+                                            let hairMeanG = hairSumG * invHairN
+                                            let hairMeanB = hairSumB * invHairN
+                                            let hairRG = hairMeanR - hairMeanG
+                                            let hairGB = hairMeanG - hairMeanB
+
+                                            // [v28.7] Single Monotonic Anti-50/50 Stage-2 Hair & Eyebrow Matte:
+                                            // - Zero binary threshold cliff (no min/max jump!) -> zero frame-to-frame flicker
+                                            // - Chroma-guided gate distinguishes true bangs from cool/dark eyebrow hair -> decisive 0.0 vs 1.0
                                             let browBandY0 = Int(Float(outSize) * 0.16)
                                             let browBandY1 = min(outSize, Int(Float(outSize) * 0.38))
-                                            var finalMask = [Float](repeating: 0.0, count: outSize * outSize)
+                                            var finalMask = [Float](repeating: 0.0, count: oPlaneS2)
                                             for y in 0..<outSize {
                                                 let inBrowBand = (y >= browBandY0 && y < browBandY1)
                                                 let row = y * outSize
@@ -2230,50 +2258,62 @@ final class VideoPipeline {
                                                         let sfH = sfHairS2?[i] ?? 0.0
                                                         let biH = biHairS2?[i] ?? 0.0
                                                         let dbV = dbArr[i]
-                                                        // [v28.6] Continuous Zero-Flicker Hair-Over-Brow Matte:
-                                                        // Smoothly ramps 1.0 (unoccluded brow/skin) -> 0.0 (thin or thick bangs ON TOP)
-                                                        // with ZERO binary threshold cliff -> eliminates bangs flickering & brow bleeding into hair!
-                                                        let pureHair = max(1.0 - hkV, max(sfH * 0.92, max(biH * 0.85, smV)))
-                                                        let ht = min(max((pureHair - 0.20) / 0.30, 0.0), 1.0)
+                                                        let rawHair = max(1.0 - hkV, max(sfH * 0.92, max(biH * 0.85, smV)))
+                                                        var effHair = rawHair
+                                                        if dbV > 0.08 && hasHairColorRef && activeOrig.count >= oPlaneS2 * 3 {
+                                                            let r = activeOrig[i]
+                                                            let g = activeOrig[oPlaneS2 + i]
+                                                            let b = activeOrig[2 * oPlaneS2 + i]
+                                                            let distRGB = (abs(r - hairMeanR) + abs(g - hairMeanG) + abs(b - hairMeanB)) * 0.3333
+                                                            let distChroma = (abs((r - g) - hairRG) + abs((g - b) - hairGB)) * 0.5
+                                                            let cScore = 1.0 - min(1.0, max(0.0, (distRGB * 0.55 + distChroma * 0.95 - 0.055) / 0.145))
+                                                            if cScore < 0.42 {
+                                                                // Suppress false hair-mask bleed onto cool/dark eyebrow hairs
+                                                                effHair = rawHair * (0.32 + 0.68 * (cScore / 0.42))
+                                                            } else if rawHair > 0.22 {
+                                                                // Decisive boost for genuine foreground bangs crossing the brow
+                                                                effHair = max(rawHair, min(1.0, rawHair * 1.18 + 0.12 * cScore))
+                                                            }
+                                                        }
+                                                        // Crisp Anti-50/50 S-curve (0.30..0.52) eliminates muddy half-transparent double-brow blur
+                                                        let ht = min(max((effHair - 0.30) / 0.22, 0.0), 1.0)
                                                         let hairOnlyKeep = 1.0 - (ht * ht * (3.0 - 2.0 * ht))
-                                                        let solidNonHairOccluder = (occSoft[i] < 0.08 && pureHair < 0.18)
-                                                        if dbV > 0.10 && !solidNonHairOccluder {
-                                                            let bwT = min(max((dbV - 0.10) / 0.20, 0.0), 1.0)
+                                                        let solidNonHairOccluder = (occSoft[i] < 0.08 && rawHair < 0.18)
+                                                        if dbV > 0.08 && !solidNonHairOccluder {
+                                                            let bwT = min(max((dbV - 0.08) / 0.18, 0.0), 1.0)
                                                             let bwW = bwT * bwT * (3.0 - 2.0 * bwT)
-                                                            // Blend toward crisp 512px hairOnlyKeep (protects unoccluded brow from blurry xseg_1 halos,
-                                                            // while ALWAYS letting thin/thick hair strands sit cleanly on top of the brow!)
-                                                            let targetKeep = fgKeep * (1.0 - bwW) + hairOnlyKeep * bwW
-                                                            fgKeep = (pureHair > 0.24) ? min(fgKeep, hairOnlyKeep) : max(fgKeep, targetKeep)
-                                                        } else if pureHair > 0.24 {
+                                                            // Single continuous blend (zero binary branch!) -> replaces blurry 256px xseg_1 inside brow
+                                                            fgKeep = fgKeep * (1.0 - bwW) + hairOnlyKeep * bwW
+                                                        } else if effHair > 0.34 {
                                                             fgKeep = min(fgKeep, hairOnlyKeep)
                                                         }
                                                     }
                                                     finalMask[i] = s1 * fgKeep
                                                 }
                                             }
-                                            // [v28.6] Upper-Forehead & Bangs Temporal Anti-Jitter Lock (y: 0..42%):
-                                            // Smooths Stage-2 SegFormer/hair_segmenter hairline & forehead fluctuations when steady (alpha=0.40)
-                                            // while opening instantly to 0.94 when hair/head moves -> stops forehead jitter & bangs shimmer!
+                                            // [v28.7] Upper-Forehead & Brow-Hair Intersection Temporal Anti-Flicker Lock (y: 0..42%):
+                                            // Extra-steady damping right at brow–bangs intersections (alpha=0.28..0.92) + forehead (0.40..0.94)
                                             if options.temporalSmooth,
                                                let prevFM = prevFinalMaskCache[m.targetIndex],
                                                prevFM.count == finalMask.count {
                                                 let prevO = prevOrigCache[m.targetIndex]
                                                 let hasRef = (prevO != nil && prevO!.count == activeOrig.count)
-                                                let oPlane = outSize * outSize
                                                 let fhEndY = min(outSize, Int(Float(outSize) * 0.42))
                                                 for y in 0..<fhEndY {
+                                                    let inBrowBand = (y >= browBandY0 && y < browBandY1)
                                                     let row = y * outSize
                                                     for x in 0..<outSize {
                                                         let i = row + x
                                                         var pDelta: Float = 0.0
                                                         if hasRef, let po = prevO {
                                                             pDelta = (abs(activeOrig[i] - po[i]) +
-                                                                      abs(activeOrig[oPlane + i] - po[oPlane + i]) +
-                                                                      abs(activeOrig[2 * oPlane + i] - po[2 * oPlane + i])) * 0.3333
+                                                                      abs(activeOrig[oPlaneS2 + i] - po[oPlaneS2 + i]) +
+                                                                      abs(activeOrig[2 * oPlaneS2 + i] - po[2 * oPlaneS2 + i])) * 0.3333
                                                         }
                                                         let mt = min(max((pDelta - 0.020) / 0.060, 0.0), 1.0)
                                                         let mw = mt * mt * (3.0 - 2.0 * mt)
-                                                        let a: Float = 0.40 + 0.54 * mw
+                                                        let isBrowEdge = inBrowBand && ((dbStage2?[i] ?? 0.0) > 0.08)
+                                                        let a: Float = isBrowEdge ? (0.28 + 0.64 * mw) : (0.40 + 0.54 * mw)
                                                         finalMask[i] = a * finalMask[i] + (1.0 - a) * prevFM[i]
                                                     }
                                                 }
