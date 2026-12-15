@@ -178,7 +178,7 @@ final class TargetTracker {
         kalmanBoxes = targets.map { _ in KalmanBox2D() }
         // [v26.0] Tighter One-Euro cutoff (1.15 / 0.18) suppresses 1.5-2.5px SCRFD eye-landmark jitter during blinks/hair occlusion
         // [v28.0] Responsive Zero-Lag One-Euro Filter: tracks head movement tightly with zero 1-2 frame lag/jitter!
-        euroFilters = targets.map { _ in FSOneEuroFilterBridge(pointCount: 5, minCutoff: 1.25, beta: 0.22) }
+        euroFilters = targets.map { _ in FSOneEuroFilterBridge(pointCount: 5, minCutoff: 1.05, beta: 0.22) }
         landmarkHistory3 = targets.map { _ in [] }
         misses = targets.map { _ in 0 }
         embeddings = targets.map { $0.embedding }
@@ -814,6 +814,7 @@ final class VideoPipeline {
         var prev3DPoseCache: [Int: (yaw: Double, pitch: Double)] = [:]
         var prevOrigCache: [Int: [Float]] = [:]
         var prevMaskCache: [Int: [Float]] = [:]
+        var prevFinalMaskCache: [Int: [Float]] = [:]
         var prevOccMaskCache: [Int: [Float]] = [:]
         var prevMouthOpenCache: [Int: Float] = [:]
         var prevHairPriorCache: [Int: [Float]] = [:]
@@ -896,6 +897,7 @@ final class VideoPipeline {
                                 prevFaceCache.removeAll()
                                 prevOrigCache.removeAll()
                                 prevMaskCache.removeAll()
+                                prevFinalMaskCache.removeAll()
                                 prevOccMaskCache.removeAll()
                                 prevMouthOpenCache.removeAll()
                                 prevHairPriorCache.removeAll()
@@ -2162,8 +2164,8 @@ final class VideoPipeline {
                                             let dualBrow512 = masker.combinedBrowMask512()
                                             if let db512 = dualBrow512 {
                                                 let db = (outSize == 512) ? db512 : FaceFusionMasker.resizeMask(db512, fromSize: 512, toSize: outSize)
-                                                // [v28.1] Wide Stage-1 Brow-Tail Envelope (radius ~11px at 512px) guarantees 100% solid coverage across BOTH original & longer swapped source brow tails!
-                                                let dbSoft = FaceFusionMasker.boxBlurMask(FaceFusionMasker.dilateMask(db, size: outSize, radius: max(10, outSize / 48)), size: outSize, radius: max(3, outSize / 160))
+                                                // [v28.6] Tight Stage-1 Brow-Tail Envelope (~4px at 512px): covers full brow tail WITHOUT reaching up into lower bangs/hairline!
+                                                let dbSoft = FaceFusionMasker.boxBlurMask(FaceFusionMasker.dilateMask(db, size: outSize, radius: max(4, outSize / 128)), size: outSize, radius: max(2, outSize / 200))
                                                 for i in 0..<stage1Mask.count {
                                                     if dbSoft[i] > stage1Mask[i] { stage1Mask[i] = min(1.0, dbSoft[i]) }
                                                 }
@@ -2187,15 +2189,14 @@ final class VideoPipeline {
                                             // [v27.1] Dual-Parser Brow-Tail Continuity Rescue (when keepOriginalEyebrows == false):
                                             // Wherever SegFormer+BiSeNet confirm eyebrow tail (NOT hair!), override blurry XSeg/HairSegmenter
                                             // halos so the original video's higher brow tail NEVER pokes out as a broken smudged notch under hair!
-                                            // [v28.1] Dilated Stage-2 Brow-Tail Protection Envelope (~11px at 512px):
-                                            // Covers the ENTIRE swapped source eyebrow tail (even when longer/higher than the original eyebrow)
-                                            // so blurry xseg_1 or hair-edge halos can NEVER snap the outer eyebrow tail in half!
+                                            // [v28.6] Precise Stage-2 Brow-Tail Envelope (~4px at 512px):
+                                            // Protects the swapped eyebrow tail from blurry xseg_1 halos WITHOUT invading bangs or pulling the tail upward!
                                             let dbStage2: [Float]? = (!options.keepOriginalEyebrows) ? dualBrow512.map { raw in
                                                 let base = (outSize == 512) ? raw : FaceFusionMasker.resizeMask(raw, fromSize: 512, toSize: outSize)
                                                 return FaceFusionMasker.boxBlurMask(
-                                                    FaceFusionMasker.dilateMask(base, size: outSize, radius: max(10, outSize / 48)),
+                                                    FaceFusionMasker.dilateMask(base, size: outSize, radius: max(4, outSize / 128)),
                                                     size: outSize,
-                                                    radius: max(3, outSize / 160)
+                                                    radius: max(2, outSize / 200)
                                                 )
                                             } : nil
                                             let sfHairS2: [Float]? = (!options.keepOriginalEyebrows) ? masker.lastSegFormerHairProb512.flatMap { h in
@@ -2229,29 +2230,55 @@ final class VideoPipeline {
                                                         let sfH = sfHairS2?[i] ?? 0.0
                                                         let biH = biHairS2?[i] ?? 0.0
                                                         let dbV = dbArr[i]
-                                                        // 1) Crisp 512px Hair-Only Keep (1 = clean brow/skin, 0 = crisp hair strand ON TOP!)
-                                                        let pureHair = max(1.0 - hkV, max(sfH * 0.90, max(biH * 0.85, smV)))
-                                                        let ht = min(max((pureHair - 0.24) / 0.34, 0.0), 1.0)
+                                                        // [v28.6] Continuous Zero-Flicker Hair-Over-Brow Matte:
+                                                        // Smoothly ramps 1.0 (unoccluded brow/skin) -> 0.0 (thin or thick bangs ON TOP)
+                                                        // with ZERO binary threshold cliff -> eliminates bangs flickering & brow bleeding into hair!
+                                                        let pureHair = max(1.0 - hkV, max(sfH * 0.92, max(biH * 0.85, smV)))
+                                                        let ht = min(max((pureHair - 0.20) / 0.30, 0.0), 1.0)
                                                         let hairOnlyKeep = 1.0 - (ht * ht * (3.0 - 2.0 * ht))
-                                                        // [v28.1] Zero-Break Eyebrow-Tail Lock (when keepOriginalEyebrows == false):
-                                                        // Inside the dilated brow-tail envelope (dbV > 0.08), xseg_1 halos can NEVER snap the tail!
-                                                        // Only allow cutout when BOTH SegFormer-B0 + hair_segmenter confirm real thick foreground hair,
-                                                        // OR a solid non-hair hand/phone completely covers the brow (occSoft < 0.06 && sfH < 0.15).
-                                                        let realHairConfirmed = (sfH > 0.42 && (1.0 - hkV) > 0.55) || (sfH > 0.62 && smV > 0.30)
-                                                        let solidNonHairOccluder = (occSoft[i] < 0.06 && sfH < 0.15)
-                                                        if dbV > 0.08 && !solidNonHairOccluder {
-                                                            let safeKeep: Float = realHairConfirmed ? hairOnlyKeep : 1.0
-                                                            let bwT = min(max((dbV - 0.08) / 0.18, 0.0), 1.0)
+                                                        let solidNonHairOccluder = (occSoft[i] < 0.08 && pureHair < 0.18)
+                                                        if dbV > 0.10 && !solidNonHairOccluder {
+                                                            let bwT = min(max((dbV - 0.10) / 0.20, 0.0), 1.0)
                                                             let bwW = bwT * bwT * (3.0 - 2.0 * bwT)
-                                                            let targetKeep = fgKeep * (1.0 - bwW) + safeKeep * bwW
-                                                            if targetKeep > fgKeep { fgKeep = targetKeep }
-                                                        } else if smV > 0.26 {
+                                                            // Blend toward crisp 512px hairOnlyKeep (protects unoccluded brow from blurry xseg_1 halos,
+                                                            // while ALWAYS letting thin/thick hair strands sit cleanly on top of the brow!)
+                                                            let targetKeep = fgKeep * (1.0 - bwW) + hairOnlyKeep * bwW
+                                                            fgKeep = (pureHair > 0.24) ? min(fgKeep, hairOnlyKeep) : max(fgKeep, targetKeep)
+                                                        } else if pureHair > 0.24 {
                                                             fgKeep = min(fgKeep, hairOnlyKeep)
                                                         }
                                                     }
                                                     finalMask[i] = s1 * fgKeep
                                                 }
                                             }
+                                            // [v28.6] Upper-Forehead & Bangs Temporal Anti-Jitter Lock (y: 0..42%):
+                                            // Smooths Stage-2 SegFormer/hair_segmenter hairline & forehead fluctuations when steady (alpha=0.40)
+                                            // while opening instantly to 0.94 when hair/head moves -> stops forehead jitter & bangs shimmer!
+                                            if options.temporalSmooth,
+                                               let prevFM = prevFinalMaskCache[m.targetIndex],
+                                               prevFM.count == finalMask.count {
+                                                let prevO = prevOrigCache[m.targetIndex]
+                                                let hasRef = (prevO != nil && prevO!.count == activeOrig.count)
+                                                let oPlane = outSize * outSize
+                                                let fhEndY = min(outSize, Int(Float(outSize) * 0.42))
+                                                for y in 0..<fhEndY {
+                                                    let row = y * outSize
+                                                    for x in 0..<outSize {
+                                                        let i = row + x
+                                                        var pDelta: Float = 0.0
+                                                        if hasRef, let po = prevO {
+                                                            pDelta = (abs(activeOrig[i] - po[i]) +
+                                                                      abs(activeOrig[oPlane + i] - po[oPlane + i]) +
+                                                                      abs(activeOrig[2 * oPlane + i] - po[2 * oPlane + i])) * 0.3333
+                                                        }
+                                                        let mt = min(max((pDelta - 0.020) / 0.060, 0.0), 1.0)
+                                                        let mw = mt * mt * (3.0 - 2.0 * mt)
+                                                        let a: Float = 0.40 + 0.54 * mw
+                                                        finalMask[i] = a * finalMask[i] + (1.0 - a) * prevFM[i]
+                                                    }
+                                                }
+                                            }
+                                            prevFinalMaskCache[m.targetIndex] = finalMask
 
                                             // [v24.11] True Zero-Resample Native 1080p Teeth & Inner-Lip Passthrough right before PasteBack:
                                             if (options.useVideoMouth || options.preserveInnerMouth) {
