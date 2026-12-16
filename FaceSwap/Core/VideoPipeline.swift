@@ -1915,6 +1915,8 @@ final class VideoPipeline {
                                                 ImageOps.perPartTemporalStabilize(current: &face, previous: prev, size: outSize)
                                             }
                                         }
+                                        let prevFaceForLayers = prevFaceCache[m.targetIndex]
+                                        let prevOrigForLayers = prevOrigCache[m.targetIndex]
                                         prevFaceCache[m.targetIndex] = face
                                         prevOrigCache[m.targetIndex] = activeOrig
                                         // v9.5: Disney Local Contrast Normalization (#8) + Optical Chroma 4:2:0 & Lens CA Match (#7)
@@ -2339,16 +2341,25 @@ final class VideoPipeline {
                                             // Inside the 3D eyebrow-tail boxes, ONLY pixels matching the real sampled foreground hair chroma
                                             // may carve to 0.0 (real bangs on top); cool/dark original brow tails mislabeled as hair by SegFormer
                                             // are forced to 1.0 -> ZERO floating dark brow smudge & ZERO flicker!
+                                            // [v29.0] Layer 2 — Dedicated Eyebrow Temporal Lock (decoupled from skin & hair)
+                                            if options.temporalSmooth && !options.keepOriginalEyebrows {
+                                                ImageOps.applyLayer2EyebrowTemporalLock(
+                                                    orig: activeOrig, prevOrig: prevOrigForLayers,
+                                                    gen: &face, prevGen: prevFaceForLayers,
+                                                    browMask: dbStage2, size: outSize
+                                                )
+                                            }
+
                                             let browBandY0 = Int(Float(outSize) * 0.15)
                                             let browBandY1 = min(outSize, Int(Float(outSize) * 0.40))
-                                            var finalMask = [Float](repeating: 0.0, count: oPlaneS2)
+                                            var fgKeepBuf = [Float](repeating: 1.0, count: oPlaneS2)
+                                            var browProtBuf = [Float](repeating: 0.0, count: oPlaneS2)
                                             for y in 0..<outSize {
                                                 let inBrowBand = (y >= browBandY0 && y < browBandY1)
                                                 let row = y * outSize
                                                 let fy = Float(y) + 0.5
                                                 for x in 0..<outSize {
                                                     let i = row + x
-                                                    let s1 = stage1Mask[i]
                                                     let oS = max(outerSilky[i], 1e-4)
                                                     var fgKeep = min(1.0, max(0.0, activeMask[i] / oS))
                                                     if inBrowBand {
@@ -2359,27 +2370,30 @@ final class VideoPipeline {
                                                         let dbV = dbStage2?[i] ?? 0.0
                                                         let gBrow = geomBrowWeight(Float(x) + 0.5, fy)
                                                         let browProt = max(dbV, gBrow)
+                                                        browProtBuf[i] = browProt
                                                         let hkHair = 1.0 - hkV
                                                         let rawHair = max(hkHair, max(sfH * 0.92, max(biH * 0.85, smV)))
                                                         var effHair = rawHair
                                                         if browProt > 0.08 {
-                                                            // [v28.10] Color-Agnostic Dual-Model Consensus + Vertical Hair Continuity Gate:
-                                                            // Works even when dyed hair matches eyebrow hue! Real bangs connect continuously from forehead
-                                                            // above (`y - 10px`), whereas an isolated higher original brow tail has bright forehead skin above it.
+                                                            // [v29.0] Continuous-Strand Rescue + Dual-Model Gate:
+                                                            // Real bangs flowing continuously from forehead above (`contW > 0.55`) stay crisp 100% foreground hair
+                                                            // instead of turning into a semi-transparent brown notch; isolated brow tails (`contW < 0.25`) stay 100% swapped brow.
                                                             let aboveStep = max(6, outSize / 52)
                                                             let aboveIdx = max(0, y - aboveStep) * outSize + x
                                                             let aboveHK = 1.0 - (hairKeepForLock?[aboveIdx] ?? 1.0)
                                                             let aboveSF = sfHairS2?[aboveIdx] ?? 0.0
                                                             let hairAbove = max(aboveHK, aboveSF)
-                                                            let contT = min(max((hairAbove - 0.32) / 0.28, 0.0), 1.0)
+                                                            let contT = min(max((hairAbove - 0.30) / 0.28, 0.0), 1.0)
                                                             let contW = contT * contT * (3.0 - 2.0 * contT)
-                                                            let consensusHair = (sfHairS2 != nil && hairKeepForLock != nil)
-                                                                ? min(hkHair, sfH)
+                                                            let hiHair = max(hkHair, sfH)
+                                                            let loHair = min(hkHair, sfH)
+                                                            let consensusHair: Float = (sfHairS2 != nil && hairKeepForLock != nil)
+                                                                ? ((contW > 0.55 && hiHair > 0.58) ? (0.65 * hiHair + 0.35 * loHair) : loHair)
                                                                 : rawHair * 0.85
                                                             effHair = consensusHair * contW
                                                         }
                                                         // Crisp Anti-50/50 S-curve: decisive 1.0 on brow tails, crisp 0.0 on continuous real bangs
-                                                        let ht = min(max((effHair - 0.42) / 0.22, 0.0), 1.0)
+                                                        let ht = min(max((effHair - 0.40) / 0.20, 0.0), 1.0)
                                                         let hairOnlyKeep = 1.0 - (ht * ht * (3.0 - 2.0 * ht))
                                                         let solidNonHairOccluder = (occSoft[i] < 0.08 && rawHair < 0.18)
                                                         if browProt > 0.08 && !solidNonHairOccluder {
@@ -2390,8 +2404,19 @@ final class VideoPipeline {
                                                             fgKeep = min(fgKeep, hairOnlyKeep)
                                                         }
                                                     }
-                                                    finalMask[i] = s1 * fgKeep
+                                                    fgKeepBuf[i] = fgKeep
                                                 }
+                                            }
+                                            // [v29.0] Layer 5 — Edge-Guided Foreground Hair Over-Compositing (snaps bangs razor-tight onto real strand edges!)
+                                            ImageOps.applyLayer5GuidedHairOverComposite(
+                                                orig: activeOrig,
+                                                fgKeep: &fgKeepBuf,
+                                                browProt: browProtBuf,
+                                                size: outSize
+                                            )
+                                            var finalMask = [Float](repeating: 0.0, count: oPlaneS2)
+                                            for i in 0..<oPlaneS2 {
+                                                finalMask[i] = stage1Mask[i] * fgKeepBuf[i]
                                             }
                                             // [v28.8] Upper-Forehead & 3D Brow-Hair Intersection Temporal Anti-Flicker Lock (y: 0..42%):
                                             if options.temporalSmooth,
@@ -2434,7 +2459,20 @@ final class VideoPipeline {
                                                     )
                                                 }
                                             }
-                                            // [v27.0] Single-Pass 1080p 2-Stage Composite: Stage-1 clean face + Stage-2 native 1080p hair overlay!
+                                            // [v29.0] Layer 3 — Blink-Aware Dynamic Eye & Upper-Lash Layer (native 1080p eyelids on blink + crisp upper lashes)
+                                            let layer3EyeL = !mEyeL.isEmpty ? mEyeL : vEyeL
+                                            let layer3EyeR = !mEyeR.isEmpty ? mEyeR : vEyeR
+                                            if !layer3EyeL.isEmpty || !layer3EyeR.isEmpty {
+                                                ImageOps.applyLayer3BlinkAndLashLayer(
+                                                    orig: activeOrig,
+                                                    gen: face,
+                                                    finalMask: &finalMask,
+                                                    size: outSize,
+                                                    leftEye: layer3EyeL,
+                                                    rightEye: layer3EyeR
+                                                )
+                                            }
+                                            // [v29.0] Single-Pass 1080p 5-Layer Composite (Skin -> Brow -> Eye/Blink -> Lip -> Guided Hair)!
                                             ImageOps.pasteBack(frame: ptr, width: outW, height: outH, bpr: bpr,
                                                                faceToFrame: activeToFace.inverse(), face: face, size: outSize,
                                                                mask: finalMask, strength: effBlendStr)
