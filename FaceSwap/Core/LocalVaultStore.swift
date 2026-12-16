@@ -10,6 +10,27 @@ struct SavedFaceAngle: Codable, Hashable {
     let thumbFileName: String
     let jawWidthRatio: Float?
     let faceLengthRatio: Float?
+    let sharpness: Float?
+
+    init(
+        slotRaw: String,
+        yawDeg: Double,
+        pitchDeg: Double,
+        embedding: [Float],
+        thumbFileName: String,
+        jawWidthRatio: Float?,
+        faceLengthRatio: Float?,
+        sharpness: Float? = nil
+    ) {
+        self.slotRaw = slotRaw
+        self.yawDeg = yawDeg
+        self.pitchDeg = pitchDeg
+        self.embedding = embedding
+        self.thumbFileName = thumbFileName
+        self.jawWidthRatio = jawWidthRatio
+        self.faceLengthRatio = faceLengthRatio
+        self.sharpness = sharpness
+    }
 }
 
 struct SavedFaceProfile: Codable, Identifiable, Hashable {
@@ -17,10 +38,28 @@ struct SavedFaceProfile: Codable, Identifiable, Hashable {
     var name: String
     let createdAt: Date
     let angles: [SavedFaceAngle]
+    /// [v28.11] Full scanned photo bank (up to 40 photos). Optional for 100% backward compatibility with older faces.json.
+    let bankAngles: [SavedFaceAngle]?
 
-    var angleCount: Int { angles.count }
+    init(
+        id: UUID,
+        name: String,
+        createdAt: Date,
+        angles: [SavedFaceAngle],
+        bankAngles: [SavedFaceAngle]? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.createdAt = createdAt
+        self.angles = angles
+        self.bankAngles = bankAngles
+    }
+
+    var angleCount: Int { max(angles.count, bankAngles?.count ?? 0) }
     var primaryThumbFileName: String? {
-        angles.first(where: { $0.slotRaw == SourceAngleSlot.front.rawValue })?.thumbFileName ?? angles.first?.thumbFileName
+        angles.first(where: { $0.slotRaw == SourceAngleSlot.front.rawValue })?.thumbFileName
+            ?? angles.first?.thumbFileName
+            ?? bankAngles?.first?.thumbFileName
     }
 }
 
@@ -42,7 +81,7 @@ final class LocalVaultStore {
     private let fm = FileManager.default
     private let thumbCache: NSCache<NSString, UIImage> = {
         let c = NSCache<NSString, UIImage>()
-        c.countLimit = 40
+        c.countLimit = 160
         return c
     }()
     private let baseDir: URL
@@ -171,7 +210,12 @@ final class LocalVaultStore {
     }
 
     @discardableResult
-    func saveFaceProfile(name: String, slots: [SourceAngleSlot: SourceSlotState]) -> SavedFaceProfile? {
+    func saveFaceProfile(
+        name: String,
+        slots: [SourceAngleSlot: SourceSlotState],
+        bank: [HarvestedSourceAngle] = [],
+        allowShrink: Bool = false
+    ) -> SavedFaceProfile? {
         var savedAngles: [SavedFaceAngle] = []
         for slot in SourceAngleSlot.allCases {
             guard let st = slots[slot], st.isValid, let emb = st.embedding else { continue }
@@ -186,28 +230,74 @@ final class LocalVaultStore {
                 embedding: emb,
                 thumbFileName: fName,
                 jawWidthRatio: st.geometry.jawWidthRatio,
-                faceLengthRatio: st.geometry.faceLengthRatio
+                faceLengthRatio: st.geometry.faceLengthRatio,
+                sharpness: 1.0
             ))
         }
-        guard !savedAngles.isEmpty else { return nil }
+
+        // [v28.11] Persist ALL scanned photos in the 40-photo bank (not just the 5 primary slots)
+        var savedBank: [SavedFaceAngle] = []
+        let limitedBank = Array(bank.prefix(40))
+        if !limitedBank.isEmpty {
+            savedBank.reserveCapacity(limitedBank.count)
+            for (idx, item) in limitedBank.enumerated() {
+                let fName = "bank_\(UUID().uuidString).jpg"
+                if let jpg = item.thumb.jpegData(compressionQuality: 0.80) {
+                    try? jpg.write(to: facesDir.appendingPathComponent(fName))
+                }
+                savedBank.append(SavedFaceAngle(
+                    slotRaw: "bank_\(idx)",
+                    yawDeg: item.yawDeg,
+                    pitchDeg: item.pitchDeg,
+                    embedding: item.embedding,
+                    thumbFileName: fName,
+                    jawWidthRatio: item.geometry.jawWidthRatio,
+                    faceLengthRatio: item.geometry.faceLengthRatio,
+                    sharpness: item.sharpness
+                ))
+            }
+        }
+
+        guard !savedAngles.isEmpty || !savedBank.isEmpty else { return nil }
+
+        let newCount = max(savedAngles.count, savedBank.count)
+        let primaryEmb = savedAngles.first(where: { $0.slotRaw == SourceAngleSlot.front.rawValue })?.embedding
+            ?? savedAngles.first?.embedding
+            ?? savedBank.first?.embedding
 
         // Deduplicate by primary embedding cosine similarity (> 0.90 updates existing profile)
         var all = loadFaces()
-        if let firstEmb = savedAngles.first?.embedding,
+        if let firstEmb = primaryEmb,
            let dupIdx = all.firstIndex(where: { prof in
-               guard let oldEmb = prof.angles.first?.embedding else { return false }
-               return MLUtil.cosine(oldEmb, firstEmb) > 0.90 && prof.angles.count <= savedAngles.count
+               let oldEmb = prof.angles.first(where: { $0.slotRaw == SourceAngleSlot.front.rawValue })?.embedding
+                   ?? prof.angles.first?.embedding
+                   ?? prof.bankAngles?.first?.embedding
+               guard let oldEmb else { return false }
+               return MLUtil.cosine(oldEmb, firstEmb) > 0.90 && (allowShrink || prof.angleCount <= newCount)
            }) {
             let old = all[dupIdx]
             for a in old.angles { try? fm.removeItem(at: facesDir.appendingPathComponent(a.thumbFileName)) }
-            let updated = SavedFaceProfile(id: old.id, name: old.name, createdAt: Date(), angles: savedAngles)
+            for b in (old.bankAngles ?? []) { try? fm.removeItem(at: facesDir.appendingPathComponent(b.thumbFileName)) }
+            let updated = SavedFaceProfile(
+                id: old.id,
+                name: old.name,
+                createdAt: Date(),
+                angles: savedAngles,
+                bankAngles: savedBank.isEmpty ? nil : savedBank
+            )
             all[dupIdx] = updated
             persistFaces(all)
             return updated
         }
 
         let cleanName = name.isEmpty ? "Mặt #\(all.count + 1)" : name
-        let profile = SavedFaceProfile(id: UUID(), name: cleanName, createdAt: Date(), angles: savedAngles)
+        let profile = SavedFaceProfile(
+            id: UUID(),
+            name: cleanName,
+            createdAt: Date(),
+            angles: savedAngles,
+            bankAngles: savedBank.isEmpty ? nil : savedBank
+        )
         all.insert(profile, at: 0)
         persistFaces(all)
         return profile
@@ -222,6 +312,9 @@ final class LocalVaultStore {
     func deleteFace(_ profile: SavedFaceProfile) {
         for a in profile.angles {
             try? fm.removeItem(at: facesDir.appendingPathComponent(a.thumbFileName))
+        }
+        for b in (profile.bankAngles ?? []) {
+            try? fm.removeItem(at: facesDir.appendingPathComponent(b.thumbFileName))
         }
         let remaining = loadFaces().filter { $0.id != profile.id }
         persistFaces(remaining)
