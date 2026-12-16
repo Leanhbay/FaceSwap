@@ -795,10 +795,14 @@ enum ImageOps {
                         let tRed = tr - (tg * 0.55 + tb * 0.45)
                         let redExcess = gRed - tRed
                         let lumDrop = tLum - gLum
-                        // [v28.8] Tighter perioral overhang eraser wipes even faint pink outer source-lip rims completely
-                        if redExcess > 0.008 || lumDrop > 0.012 {
-                            let rt = min(max((redExcess - 0.008) / 0.028, 0.0), 1.0)
-                            let lt = min(max((lumDrop - 0.012) / 0.032, 0.0), 1.0)
+                        // [v28.10] Asymmetric upper/lower lip overhang thresholds: preserves natural upper Cupid's bow richness
+                        // while wiping 100% of any lower-lip or corner overhang!
+                        let isUpperRim = py < (minY + maxY) * 0.5
+                        let redThresh: Float = isUpperRim ? 0.015 : 0.008
+                        let lumThresh: Float = isUpperRim ? 0.018 : 0.012
+                        if redExcess > redThresh || lumDrop > lumThresh {
+                            let rt = min(max((redExcess - redThresh) / 0.028, 0.0), 1.0)
+                            let lt = min(max((lumDrop - lumThresh) / 0.032, 0.0), 1.0)
                             let st = max(rt, lt)
                             let envT = 1.0 - min(max((distOut - solidMargin) / max(2.0, overhangRad - solidMargin), 0.0), 1.0)
                             let envS = envT * envT * (3.0 - 2.0 * envT)

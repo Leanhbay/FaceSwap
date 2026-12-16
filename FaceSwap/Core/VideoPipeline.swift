@@ -1978,7 +1978,7 @@ final class VideoPipeline {
                                             let midY = (mnY + mxY) * 0.5
                                             let halfW = max(6.0, (mxX - mnX) * 0.5)
                                             let midX = (mnX + mxX) * 0.5
-                                            let upLift = 2.6 * (CGFloat(outSize) / 512.0)
+                                            let upLift = 3.2 * (CGFloat(outSize) / 512.0)
                                             return smoothedOutLipRaw.map { pt in
                                                 if pt.y < midY {
                                                     let nx = min(1.0, abs(pt.x - midX) / halfW)
@@ -2359,25 +2359,27 @@ final class VideoPipeline {
                                                         let dbV = dbStage2?[i] ?? 0.0
                                                         let gBrow = geomBrowWeight(Float(x) + 0.5, fy)
                                                         let browProt = max(dbV, gBrow)
-                                                        let rawHair = max(1.0 - hkV, max(sfH * 0.92, max(biH * 0.85, smV)))
+                                                        let hkHair = 1.0 - hkV
+                                                        let rawHair = max(hkHair, max(sfH * 0.92, max(biH * 0.85, smV)))
                                                         var effHair = rawHair
-                                                        if browProt > 0.08 && hasHairColorRef && activeOrig.count >= oPlaneS2 * 3 {
-                                                            let r = activeOrig[i]
-                                                            let g = activeOrig[oPlaneS2 + i]
-                                                            let b = activeOrig[2 * oPlaneS2 + i]
-                                                            let distRGB = (abs(r - hairMeanR) + abs(g - hairMeanG) + abs(b - hairMeanB)) * 0.3333
-                                                            let distChroma = (abs((r - g) - hairRG) + abs((g - b) - hairGB)) * 0.5
-                                                            let cScore = 1.0 - min(1.0, max(0.0, (distRGB * 0.50 + distChroma * 1.05 - 0.052) / 0.140))
-                                                            if cScore < 0.46 {
-                                                                // Strongly suppress false hair-mask bleed onto cool/dark original brow tail!
-                                                                effHair = rawHair * (0.16 + 0.84 * (cScore / 0.46))
-                                                            } else if rawHair > 0.22 {
-                                                                // Decisive boost for genuine foreground bangs matching sampled hair chroma
-                                                                effHair = max(rawHair, min(1.0, rawHair * 1.22 + 0.14 * cScore))
-                                                            }
+                                                        if browProt > 0.08 {
+                                                            // [v28.10] Color-Agnostic Dual-Model Consensus + Vertical Hair Continuity Gate:
+                                                            // Works even when dyed hair matches eyebrow hue! Real bangs connect continuously from forehead
+                                                            // above (`y - 10px`), whereas an isolated higher original brow tail has bright forehead skin above it.
+                                                            let aboveStep = max(6, outSize / 52)
+                                                            let aboveIdx = max(0, y - aboveStep) * outSize + x
+                                                            let aboveHK = 1.0 - (hairKeepForLock?[aboveIdx] ?? 1.0)
+                                                            let aboveSF = sfHairS2?[aboveIdx] ?? 0.0
+                                                            let hairAbove = max(aboveHK, aboveSF)
+                                                            let contT = min(max((hairAbove - 0.32) / 0.28, 0.0), 1.0)
+                                                            let contW = contT * contT * (3.0 - 2.0 * contT)
+                                                            let consensusHair = (sfHairS2 != nil && hairKeepForLock != nil)
+                                                                ? min(hkHair, sfH)
+                                                                : rawHair * 0.85
+                                                            effHair = consensusHair * contW
                                                         }
-                                                        // Crisp Anti-50/50 S-curve (0.32..0.52) eliminates muddy half-transparent double-brow blur
-                                                        let ht = min(max((effHair - 0.32) / 0.20, 0.0), 1.0)
+                                                        // Crisp Anti-50/50 S-curve: decisive 1.0 on brow tails, crisp 0.0 on continuous real bangs
+                                                        let ht = min(max((effHair - 0.42) / 0.22, 0.0), 1.0)
                                                         let hairOnlyKeep = 1.0 - (ht * ht * (3.0 - 2.0 * ht))
                                                         let solidNonHairOccluder = (occSoft[i] < 0.08 && rawHair < 0.18)
                                                         if browProt > 0.08 && !solidNonHairOccluder {
