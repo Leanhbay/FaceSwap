@@ -430,7 +430,7 @@ final class SwapViewModel: ObservableObject {
                         }
                     }
                     self.hint = "Đã lưu góc \(slot.rawValue) (\(max(self.sourcePhotoBank.count, self.slots.count))/40) · 3D: \(self.accuracyPercent)%"
-                    LocalVaultStore.shared.saveFaceProfile(name: "", slots: self.slots)
+                    LocalVaultStore.shared.saveFaceProfile(name: "", slots: self.slots, bank: self.sourcePhotoBank)
                     self.savedFaces = LocalVaultStore.shared.loadFaces()
                 }
             } catch {
@@ -473,7 +473,7 @@ final class SwapViewModel: ObservableObject {
                     self.harvestedExtraPoses = res.allPoses
                     self.isHarvestingSourceVideo = false
                     self.hint = "Đã trích xuất \(res.allPoses.count) góc 3D sắc nét từ video (\(res.slotBest.count)/5 ô chính) · 3D: \(self.accuracyPercent)%"
-                    LocalVaultStore.shared.saveFaceProfile(name: "", slots: self.slots)
+                    LocalVaultStore.shared.saveFaceProfile(name: "", slots: self.slots, bank: self.sourcePhotoBank)
                     self.savedFaces = LocalVaultStore.shared.loadFaces()
                 }
             } catch {
@@ -547,7 +547,7 @@ final class SwapViewModel: ObservableObject {
     }
 
     @MainActor
-    private func applyCuratedBank(_ merged: [HarvestedSourceAngle], res: SourceVideoHarvestResult) {
+    private func applyCuratedBank(_ merged: [HarvestedSourceAngle], res: SourceVideoHarvestResult, allowShrink: Bool = false) {
         self.sourcePhotoBank = merged
         self.slots.removeAll()
         for (slot, angle) in res.slotBest {
@@ -564,8 +564,8 @@ final class SwapViewModel: ObservableObject {
         self.harvestedExtraPoses = res.allPoses
         self.isHarvestingSourceVideo = false
         self.hint = "Đã nạp \(merged.count)/40 ảnh nguồn (\(res.slotBest.count)/5 ô chính) · 3D: \(self.accuracyPercent)%"
-        if !self.slots.isEmpty {
-            LocalVaultStore.shared.saveFaceProfile(name: "", slots: self.slots)
+        if !self.slots.isEmpty || !self.sourcePhotoBank.isEmpty {
+            LocalVaultStore.shared.saveFaceProfile(name: "", slots: self.slots, bank: self.sourcePhotoBank, allowShrink: allowShrink)
             self.savedFaces = LocalVaultStore.shared.loadFaces()
         }
     }
@@ -577,7 +577,7 @@ final class SwapViewModel: ObservableObject {
             clearSourcePhotoBank()
         } else {
             let res = SourceVideoHarvester.buildResult(from: updated, scannedCount: updated.count)
-            applyCuratedBank(updated, res: res)
+            applyCuratedBank(updated, res: res, allowShrink: true)
         }
     }
 
@@ -614,10 +614,11 @@ final class SwapViewModel: ObservableObject {
                             isValid: true
                         )
                     }
+                    self.sourcePhotoBank = Array(res.harvestedAngles.prefix(40))
                     self.harvestedExtraPoses = res.allPoses
                     self.isHarvestingSourceVideo = false
-                    self.hint = "Đã quét \(res.validFaces)/\(providers.count) ảnh → lưu \(res.allPoses.count) góc 3D sắc nét nhất! · 3D: \(self.accuracyPercent)%"
-                    LocalVaultStore.shared.saveFaceProfile(name: "", slots: self.slots)
+                    self.hint = "Đã quét \(res.validFaces)/\(providers.count) ảnh → lưu \(self.sourcePhotoBank.count) góc 3D sắc nét nhất! · 3D: \(self.accuracyPercent)%"
+                    LocalVaultStore.shared.saveFaceProfile(name: "", slots: self.slots, bank: self.sourcePhotoBank)
                     self.savedFaces = LocalVaultStore.shared.loadFaces()
                 }
             } catch {
@@ -649,10 +650,11 @@ final class SwapViewModel: ObservableObject {
                             isValid: true
                         )
                     }
+                    self.sourcePhotoBank = Array(res.harvestedAngles.prefix(40))
                     self.harvestedExtraPoses = res.allPoses
                     self.isHarvestingSourceVideo = false
-                    self.hint = "Đã quét \(res.allPoses.count) góc 3D từ \(res.validFaces)/\(images.count) ảnh (\(res.slotBest.count)/5 ô chính) · 3D: \(self.accuracyPercent)%"
-                    LocalVaultStore.shared.saveFaceProfile(name: "", slots: self.slots)
+                    self.hint = "Đã quét \(self.sourcePhotoBank.count) góc 3D từ \(res.validFaces)/\(images.count) ảnh (\(res.slotBest.count)/5 ô chính) · 3D: \(self.accuracyPercent)%"
+                    LocalVaultStore.shared.saveFaceProfile(name: "", slots: self.slots, bank: self.sourcePhotoBank)
                     self.savedFaces = LocalVaultStore.shared.loadFaces()
                 }
             } catch {
@@ -764,9 +766,16 @@ final class SwapViewModel: ObservableObject {
                 lipOuter256: picked.lipOuter256,
                 lipInner256: picked.lipInner256
             )
-            LocalVaultStore.shared.saveFaceProfile(name: "", slots: slots)
+            if sourcePhotoBank.count < 40 {
+                let newAngle = HarvestedSourceAngle(thumb: picked.thumb, embedding: picked.embedding, yawDeg: picked.yawDeg, pitchDeg: picked.pitchDeg, geometry: picked.geometry, sharpness: 1.0)
+                sourcePhotoBank.append(newAngle)
+                harvestedExtraPoses = sourcePhotoBank.prefix(40).map {
+                    PoseReferenceFace(yawDeg: $0.yawDeg, pitchDeg: $0.pitchDeg, embedding: $0.embedding, geometry: $0.geometry)
+                }
+            }
+            LocalVaultStore.shared.saveFaceProfile(name: "", slots: slots, bank: sourcePhotoBank)
             savedFaces = LocalVaultStore.shared.loadFaces()
-            hint = "Đã chọn góc \(sl.rawValue) · 3D: \(accuracyPercent)%"
+            hint = "Đã chọn góc \(sl.rawValue) (\(max(sourcePhotoBank.count, slots.count))/40) · 3D: \(accuracyPercent)%"
         }
     }
 
@@ -999,9 +1008,43 @@ final class SwapViewModel: ObservableObject {
                 )
             }
         }
-        if !loaded.isEmpty {
+
+        // [v28.11] Restore ALL up to 40 scanned photos & 3D pose embeddings from Vault (compatible with legacy 5-angle profiles)
+        let bankSource = (profile.bankAngles?.isEmpty == false) ? profile.bankAngles! : profile.angles
+        var restoredBank: [HarvestedSourceAngle] = []
+        var restoredPoses: [PoseReferenceFace] = []
+        restoredBank.reserveCapacity(bankSource.count)
+        restoredPoses.reserveCapacity(bankSource.count)
+
+        let fallbackThumb = loaded[.front]?.thumb ?? loaded.values.first?.thumb ?? UIImage()
+        for item in bankSource.prefix(40) {
+            let geom = FaceGeometryMetrics(
+                jawWidthRatio: item.jawWidthRatio ?? 2.25,
+                faceLengthRatio: item.faceLengthRatio ?? 1.85
+            )
+            let img = LocalVaultStore.shared.faceThumb(fileName: item.thumbFileName) ?? fallbackThumb
+            restoredBank.append(HarvestedSourceAngle(
+                thumb: img,
+                embedding: item.embedding,
+                yawDeg: item.yawDeg,
+                pitchDeg: item.pitchDeg,
+                geometry: geom,
+                sharpness: item.sharpness ?? 1.0
+            ))
+            restoredPoses.append(PoseReferenceFace(
+                yawDeg: item.yawDeg,
+                pitchDeg: item.pitchDeg,
+                embedding: item.embedding,
+                geometry: geom
+            ))
+        }
+
+        if !loaded.isEmpty || !restoredBank.isEmpty {
             slots = loaded
-            hint = "Đã nạp \(profile.name) (\(profile.angleCount) góc · 3D \(accuracyPercent)%)"
+            sourcePhotoBank = restoredBank
+            harvestedExtraPoses = restoredPoses
+            let total = max(restoredBank.count, loaded.count)
+            hint = "Đã nạp \(profile.name) (\(total)/40 góc · 3D \(accuracyPercent)%)"
         }
     }
 
