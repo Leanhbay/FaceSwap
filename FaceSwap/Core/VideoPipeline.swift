@@ -1956,15 +1956,38 @@ final class VideoPipeline {
                                                 let d = hypot(dx, dy) / normS
                                                 let mt = min(max((d - 1.2) / 4.8, 0.0), 1.0)
                                                 let mw = mt * mt * (3.0 - 2.0 * mt)
-                                                let a: CGFloat = 0.45 + 0.47 * mw
+                                                let a: CGFloat = 0.68 + 0.27 * mw
                                                 out[k] = CGPoint(x: p[k].x + dx * a, y: p[k].y + dy * a)
                                             }
                                             return out
                                         }
-                                        let stableOutLipPoly = smoothPoly(rawOutLipPoly, prevOuterLipCache[m.targetIndex])
+                                        let smoothedOutLipRaw = smoothPoly(rawOutLipPoly, prevOuterLipCache[m.targetIndex])
                                         let stableInLipPoly = smoothPoly(rawInLipPoly, prevInnerLipCache[m.targetIndex])
-                                        if !stableOutLipPoly.isEmpty { prevOuterLipCache[m.targetIndex] = stableOutLipPoly }
+                                        if !smoothedOutLipRaw.isEmpty { prevOuterLipCache[m.targetIndex] = smoothedOutLipRaw }
                                         if !stableInLipPoly.isEmpty { prevInnerLipCache[m.targetIndex] = stableInLipPoly }
+                                        // [v28.9] Lift upper-lip arc (+2.6px at 512px, tapered to 0 at corners) so the entire Cupid's bow &
+                                        // upper vermilion edge stay 100% inside the native 1080p video lip cutout (zero pale upper-lip washout!)
+                                        let stableOutLipPoly: [CGPoint] = {
+                                            guard options.useVideoMouth, smoothedOutLipRaw.count >= 8 else { return smoothedOutLipRaw }
+                                            var mnX = CGFloat.greatestFiniteMagnitude, mxX = -CGFloat.greatestFiniteMagnitude
+                                            var mnY = CGFloat.greatestFiniteMagnitude, mxY = -CGFloat.greatestFiniteMagnitude
+                                            for pt in smoothedOutLipRaw {
+                                                if pt.x < mnX { mnX = pt.x }; if pt.x > mxX { mxX = pt.x }
+                                                if pt.y < mnY { mnY = pt.y }; if pt.y > mxY { mxY = pt.y }
+                                            }
+                                            let midY = (mnY + mxY) * 0.5
+                                            let halfW = max(6.0, (mxX - mnX) * 0.5)
+                                            let midX = (mnX + mxX) * 0.5
+                                            let upLift = 2.6 * (CGFloat(outSize) / 512.0)
+                                            return smoothedOutLipRaw.map { pt in
+                                                if pt.y < midY {
+                                                    let nx = min(1.0, abs(pt.x - midX) / halfW)
+                                                    let cornerTaper = max(0.0, 1.0 - nx * nx)
+                                                    return CGPoint(x: pt.x, y: pt.y - upLift * cornerTaper)
+                                                }
+                                                return pt
+                                            }
+                                        }()
                                         if options.useVideoMouth {
                                             if stableOutLipPoly.count >= 8 {
                                                 ImageOps.alignLipContourAndCorners(orig: activeOrig, gen: &face, size: outSize, outerLipPolygon: stableOutLipPoly, innerLipPolygon: stableInLipPoly)
@@ -2182,16 +2205,66 @@ final class VideoPipeline {
                                             //           Applies razor-sharp 512px/1080p hair + occluder alpha matte ON TOP
                                             //           of Stage 1 (strictly protecting unoccluded eyebrows -> alpha=0)!
                                             // =========================================================================
+                                            // [v28.9] 3D FaceMesh-478 Geometric Eyebrow-Tail Boxes (shared by Stage-1 & Stage-2!):
+                                            // Guarantees stage1Mask = 1.0 across outer brow tails even during head turns when outerSilky fades
+                                            // AND even when SegFormer mislabels the dark outer brow tail as hair!
+                                            let browPadX = Float(outSize) * 0.024
+                                            let browPadUp = Float(outSize) * 0.030
+                                            let browPadDn = Float(outSize) * 0.012
+                                            var lbX0: Float = (lBrowCX - 0.108) * Float(outSize), lbX1: Float = (lBrowCX + 0.095) * Float(outSize)
+                                            var lbY0: Float = (lBrowCY - 0.044) * Float(outSize), lbY1: Float = (lBrowCY + 0.028) * Float(outSize)
+                                            var rbX0: Float = (rBrowCX - 0.095) * Float(outSize), rbX1: Float = (rBrowCX + 0.108) * Float(outSize)
+                                            var rbY0: Float = (rBrowCY - 0.044) * Float(outSize), rbY1: Float = (rBrowCY + 0.028) * Float(outSize)
+                                            if let lm = lm68, lm.isMesh478, lm.points.count >= 468 {
+                                                let lAll = [70, 63, 105, 66, 107, 46, 53, 52, 65, 55]
+                                                let rAll = [300, 293, 334, 296, 336, 276, 283, 282, 295, 285]
+                                                var ax0 = Float.greatestFiniteMagnitude, ax1 = -Float.greatestFiniteMagnitude
+                                                var ay0 = Float.greatestFiniteMagnitude, ay1 = -Float.greatestFiniteMagnitude
+                                                for k in lAll {
+                                                    let px = Float(lm.points[k].x * meshScale), py = Float(lm.points[k].y * meshScale)
+                                                    if px < ax0 { ax0 = px }; if px > ax1 { ax1 = px }
+                                                    if py < ay0 { ay0 = py }; if py > ay1 { ay1 = py }
+                                                }
+                                                var bx0 = Float.greatestFiniteMagnitude, bx1 = -Float.greatestFiniteMagnitude
+                                                var by0 = Float.greatestFiniteMagnitude, by1 = -Float.greatestFiniteMagnitude
+                                                for k in rAll {
+                                                    let px = Float(lm.points[k].x * meshScale), py = Float(lm.points[k].y * meshScale)
+                                                    if px < bx0 { bx0 = px }; if px > bx1 { bx1 = px }
+                                                    if py < by0 { by0 = py }; if py > by1 { by1 = py }
+                                                }
+                                                lbX0 = ax0 - browPadX; lbX1 = ax1 + browPadX; lbY0 = ay0 - browPadUp; lbY1 = ay1 + browPadDn
+                                                rbX0 = bx0 - browPadX; rbX1 = bx1 + browPadX; rbY0 = by0 - browPadUp; rbY1 = by1 + browPadDn
+                                            }
+                                            let boxFeather = max(3.5, Float(outSize) * 0.008)
+                                            let geomBrowWeight: (Float, Float) -> Float = { px, py in
+                                                let dl = max(max(lbX0 - px, px - lbX1), max(lbY0 - py, py - lbY1))
+                                                let dr = max(max(rbX0 - px, px - rbX1), max(rbY0 - py, py - rbY1))
+                                                let d = min(dl, dr)
+                                                if d <= 0.0 { return 1.0 }
+                                                if d >= boxFeather { return 0.0 }
+                                                let t = 1.0 - d / boxFeather
+                                                return t * t * (3.0 - 2.0 * t)
+                                            }
+
                                             var stage1Mask = outerSilky
-                                            // Guarantee 100% solid Stage-1 coverage across both eyebrows (Dual-Parser SegFormer+BiSeNet)
-                                            // so original higher-arched eyebrows NEVER poke out above swapped eyebrows!
+                                            // Guarantee 100% solid Stage-1 coverage across both eyebrows (Dual-Parser + 3D FaceMesh-478)
+                                            // so original higher-arched outer brow tails NEVER poke out during head turns!
                                             let dualBrow512 = masker.combinedBrowMask512()
                                             if let db512 = dualBrow512 {
                                                 let db = (outSize == 512) ? db512 : FaceFusionMasker.resizeMask(db512, fromSize: 512, toSize: outSize)
-                                                // [v28.6] Tight Stage-1 Brow-Tail Envelope (~4px at 512px): covers full brow tail WITHOUT reaching up into lower bangs/hairline!
                                                 let dbSoft = FaceFusionMasker.boxBlurMask(FaceFusionMasker.dilateMask(db, size: outSize, radius: max(4, outSize / 128)), size: outSize, radius: max(2, outSize / 200))
                                                 for i in 0..<stage1Mask.count {
                                                     if dbSoft[i] > stage1Mask[i] { stage1Mask[i] = min(1.0, dbSoft[i]) }
+                                                }
+                                            }
+                                            let s1BrowY0 = Int(Float(outSize) * 0.14)
+                                            let s1BrowY1 = min(outSize, Int(Float(outSize) * 0.42))
+                                            for y in s1BrowY0..<s1BrowY1 {
+                                                let row = y * outSize
+                                                let fy = Float(y) + 0.5
+                                                for x in 0..<outSize {
+                                                    let gb = geomBrowWeight(Float(x) + 0.5, fy)
+                                                    if gb > stage1Mask[row + x] { stage1Mask[row + x] = min(1.0, gb) }
                                                 }
                                             }
                                             // Stage 1 seamless skin blend strictly on smooth hair-free `stage1Mask` -> ZERO cheek scar!
@@ -2261,45 +2334,6 @@ final class VideoPipeline {
                                             let hairMeanB = hairSumB * invHairN
                                             let hairRG = hairMeanR - hairMeanG
                                             let hairGB = hairMeanG - hairMeanB
-
-                                            // [v28.8] 3D FaceMesh-478 Geometric Eyebrow-Tail Boxes (100% immune to SegFormer mislabeling brow tails as hair!):
-                                            let browPadX = Float(outSize) * 0.022
-                                            let browPadUp = Float(outSize) * 0.028
-                                            let browPadDn = Float(outSize) * 0.012
-                                            var lbX0: Float = (lBrowCX - 0.105) * Float(outSize), lbX1: Float = (lBrowCX + 0.095) * Float(outSize)
-                                            var lbY0: Float = (lBrowCY - 0.042) * Float(outSize), lbY1: Float = (lBrowCY + 0.028) * Float(outSize)
-                                            var rbX0: Float = (rBrowCX - 0.095) * Float(outSize), rbX1: Float = (rBrowCX + 0.105) * Float(outSize)
-                                            var rbY0: Float = (rBrowCY - 0.042) * Float(outSize), rbY1: Float = (rBrowCY + 0.028) * Float(outSize)
-                                            if let lm = lm68, lm.isMesh478, lm.points.count >= 468 {
-                                                let lAll = [70, 63, 105, 66, 107, 46, 53, 52, 65, 55]
-                                                let rAll = [300, 293, 334, 296, 336, 276, 283, 282, 295, 285]
-                                                var ax0 = Float.greatestFiniteMagnitude, ax1 = -Float.greatestFiniteMagnitude
-                                                var ay0 = Float.greatestFiniteMagnitude, ay1 = -Float.greatestFiniteMagnitude
-                                                for k in lAll {
-                                                    let px = Float(lm.points[k].x * meshScale), py = Float(lm.points[k].y * meshScale)
-                                                    if px < ax0 { ax0 = px }; if px > ax1 { ax1 = px }
-                                                    if py < ay0 { ay0 = py }; if py > ay1 { ay1 = py }
-                                                }
-                                                var bx0 = Float.greatestFiniteMagnitude, bx1 = -Float.greatestFiniteMagnitude
-                                                var by0 = Float.greatestFiniteMagnitude, by1 = -Float.greatestFiniteMagnitude
-                                                for k in rAll {
-                                                    let px = Float(lm.points[k].x * meshScale), py = Float(lm.points[k].y * meshScale)
-                                                    if px < bx0 { bx0 = px }; if px > bx1 { bx1 = px }
-                                                    if py < by0 { by0 = py }; if py > by1 { by1 = py }
-                                                }
-                                                lbX0 = ax0 - browPadX; lbX1 = ax1 + browPadX; lbY0 = ay0 - browPadUp; lbY1 = ay1 + browPadDn
-                                                rbX0 = bx0 - browPadX; rbX1 = bx1 + browPadX; rbY0 = by0 - browPadUp; rbY1 = by1 + browPadDn
-                                            }
-                                            let boxFeather = max(3.5, Float(outSize) * 0.008)
-                                            let geomBrowWeight: (Float, Float) -> Float = { px, py in
-                                                let dl = max(max(lbX0 - px, px - lbX1), max(lbY0 - py, py - lbY1))
-                                                let dr = max(max(rbX0 - px, px - rbX1), max(rbY0 - py, py - rbY1))
-                                                let d = min(dl, dr)
-                                                if d <= 0.0 { return 1.0 }
-                                                if d >= boxFeather { return 0.0 }
-                                                let t = 1.0 - d / boxFeather
-                                                return t * t * (3.0 - 2.0 * t)
-                                            }
 
                                             // [v28.8] 3D-Anchored Chroma-Guided Stage-2 Hair vs Eyebrow Matte:
                                             // Inside the 3D eyebrow-tail boxes, ONLY pixels matching the real sampled foreground hair chroma
