@@ -1579,7 +1579,8 @@ extension CinemaVFXEngine {
                 stabilized[2 * plane + idx] = stabilized[2 * plane + idx] * invW + raw[2 * plane + idx] * w
             }
         }
-        // 2. Mouth band (y: 0.62..0.82, x: 0.30..0.70)
+        // 2. [v31.1] Motion-Adaptive Mouth Band (y: 0.62..0.82, x: 0.30..0.70):
+        // Keeps inner lip seam crisp during fast talking & head turns (0.68 -> 0.94) while staying smooth when still!
         let yM0 = Int(Float(size) * 0.62), yM1 = min(size - 1, Int(Float(size) * 0.82))
         let xM0 = Int(Float(size) * 0.30), xM1 = min(size - 1, Int(Float(size) * 0.70))
         for y in yM0...yM1 {
@@ -1590,8 +1591,19 @@ extension CinemaVFXEngine {
                 let dx = (Float(x) * invS - 0.50) / 0.20
                 let r2 = dx * dx + dy2
                 if r2 >= 1.0 { continue }
-                let w = (1.0 - r2) * 0.60
+                let tM = min(max((1.0 - r2) / 0.45, 0.0), 1.0)
+                let envM = tM * tM * (3.0 - 2.0 * tM)
                 let idx = row + x
+                var mouthBoost: Float = 0.68
+                if hasOrigDelta, let co = currOrig, let po = prevOrig {
+                    let cL = 0.299 * co[idx] + 0.587 * co[plane + idx] + 0.114 * co[2 * plane + idx]
+                    let pL = 0.299 * po[idx] + 0.587 * po[plane + idx] + 0.114 * po[2 * plane + idx]
+                    let dO = abs(cL - pL)
+                    let mt = min(max((dO - 0.014) / 0.032, 0.0), 1.0)
+                    let ms = mt * mt * (3.0 - 2.0 * mt)
+                    mouthBoost = 0.68 + 0.26 * ms
+                }
+                let w = envM * mouthBoost
                 let invW = 1.0 - w
                 stabilized[idx]             = stabilized[idx]             * invW + raw[idx]             * w
                 stabilized[plane + idx]     = stabilized[plane + idx]     * invW + raw[plane + idx]     * w
