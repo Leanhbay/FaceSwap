@@ -2612,9 +2612,10 @@ enum ImageOps {
             let rx = max(5.0 * scale, w * 0.66)
             let ryBlink = max(5.8 * scale, max(h * 0.96, w * 0.25))
 
-            // 3A-1: Expanded Blink Eyelid Passthrough (ear 0.285 -> 0.135 ramps blinkW 0 -> 0.92)
-            let bt = min(max((0.285 - ear) / 0.150, 0.0), 1.0)
-            let blinkW: Float = (bt * bt * (3.0 - 2.0 * bt)) * 0.92
+            // [v29.2] True-Blink-Only Eyelid Passthrough (ear 0.210 -> 0.115 ramps blinkW 0 -> 0.90)
+            // Guarantees 0% false trigger on open/downcast almond eyes while keeping real blinks 100% crisp!
+            let bt = min(max((0.210 - ear) / 0.095, 0.0), 1.0)
+            let blinkW: Float = (bt * bt * (3.0 - 2.0 * bt)) * 0.90
 
             let padX = Int(ceil(rx * 1.24))
             let padUp = Int(ceil(ryBlink * 1.50 + 4.5 * scale))

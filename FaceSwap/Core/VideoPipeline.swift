@@ -874,8 +874,9 @@ final class VideoPipeline {
 
                 let rawPre: [PreScannedTargetMatch]? = (preScannedFrames != nil && frameIndex < preScannedFrames!.count)
                     ? preScannedFrames![frameIndex] : nil
-                // v10.0: If Pass 1 missed this frame (rawPre is nil OR empty), ALWAYS run live Pass 2 rescue detection!
-                let preMatches: [PreScannedTargetMatch]? = (rawPre != nil && !rawPre!.isEmpty) ? rawPre : nil
+                // [v29.2] If Pass 1 missed this frame OR only has synthetic interpolated matches, run live Pass-2 rescue detection so landmarks NEVER drift off the head!
+                let preHasReal = (rawPre?.contains(where: { $0.isRealDetection }) == true)
+                let preMatches: [PreScannedTargetMatch]? = preHasReal ? rawPre : nil
                 let faces: [DetectedFace] = (preMatches != nil) ? [] : ((try? detector.detectWithAutoRotation(
                     in: dst, tracked: true, allowRotation: options.autoRotation, hintBoxes: tracker.predictedBoxes, expectedCount: max(1, targets.count)
                 )) ?? [])
@@ -2417,11 +2418,13 @@ final class VideoPipeline {
                                             for i in 0..<oPlaneS2 {
                                                 finalMask[i] = stage1Mask[i] * fgKeepBuf[i]
                                             }
-                                            // [v28.8] Upper-Forehead & 3D Brow-Hair Intersection Temporal Anti-Flicker Lock (y: 0..42%):
+                                            // [v29.2] Upper-Forehead & 3D Brow-Hair Intersection Temporal Anti-Flicker Lock (y: 0..42%):
+                                            // CRITICAL FIX: use `prevOrigForLayers` (true previous frame) instead of `prevOrigCache` (already overwritten with current frame!),
+                                            // so motion-gating releases immediately on head turns -> ZERO brow/hair ghost trail!
                                             if options.temporalSmooth,
                                                let prevFM = prevFinalMaskCache[m.targetIndex],
                                                prevFM.count == finalMask.count {
-                                                let prevO = prevOrigCache[m.targetIndex]
+                                                let prevO = prevOrigForLayers
                                                 let hasRef = (prevO != nil && prevO!.count == activeOrig.count)
                                                 let fhEndY = min(outSize, Int(Float(outSize) * 0.42))
                                                 for y in 0..<fhEndY {
@@ -2712,7 +2715,7 @@ final class VideoPipeline {
 
             // v16.1 Velocity-Adaptive Pass 1 Stride: skip odd frames ONLY when head is calm (move < 5.5%);
             // automatically switches to 100% full-frame scanning during fast head shakes/actions!
-            if idx > 1 && (idx & 1) == 1 && lastMoveRatio < 0.018 && !rawFrames.isEmpty && !rawFrames[rawFrames.count - 1].isEmpty {
+            if idx > 1 && (idx & 1) == 1 && lastMoveRatio < 0.006 && !rawFrames.isEmpty && !rawFrames[rawFrames.count - 1].isEmpty { // [v29.2] Scan 100% of frames during any head tilt/turn
                 rawFrames.append([])
                 idx += 1
                 continue

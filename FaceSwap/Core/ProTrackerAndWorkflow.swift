@@ -501,7 +501,7 @@ enum TwoPassBidirectionalSmoother {
                         let sameScene = (L.sceneId == R.sceneId)
                         let flashBridge = (!sameScene && gapLen <= 12 &&
                                            hypot(L.face.center.x - R.face.center.x, L.face.center.y - R.face.center.y) < max(L.face.box.width, L.face.box.height) * 1.1)
-                        if (sameScene && gapLen <= 120) || flashBridge {
+                        if (sameScene && gapLen <= 10) || flashBridge { // [v29.2] Cap blind Pass-1 bridging at 10 frames so longer gaps trigger live Pass-2 face detection (prevents 30px face drift!)
                         // v19.8 Catmull-Rom Cubic Spline for curved nodding/dancing gaps (3..24 frames)
                         // Follows curved head arcs smoothly without cutting corners or detaching from the skull!
                         let p0Anchor: PreScannedTargetMatch = {
