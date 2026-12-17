@@ -2670,18 +2670,32 @@ enum ImageOps {
         let hasFh = (foreheadMask != nil && foreheadMask!.count == plane)
         guard hasBrow || hasFh else { return }
         let hasPrevOrig = (prevOrig != nil && prevOrig!.count == plane * 3 && orig.count == plane * 3)
-        let y0 = Int(Float(size) * 0.12)
-        let fhEndY = Int(Float(size) * 0.28)
-        let y1 = min(size, Int(Float(size) * 0.42))
+        // [v30.3] Wide vertical smoothstep feather on forehead band (y: 10%..35%) -> ZERO horizontal seam above eyebrows during blinks!
+        let fSize = Float(size)
+        let y0 = Int(fSize * 0.10)
+        let y1 = min(size, Int(fSize * 0.42))
         for y in y0..<y1 {
-            let inFhBand = (y < fhEndY)
+            let yn = (Float(y) + 0.5) / fSize
+            // Smooth vertical envelope: ramps in 0.10->0.15, holds 0.15->0.20, feathers smoothly out 0.20->0.35
+            let fhVertW: Float
+            if yn < 0.15 {
+                let t = min(max((yn - 0.10) / 0.05, 0.0), 1.0)
+                fhVertW = t * t * (3.0 - 2.0 * t)
+            } else if yn <= 0.20 {
+                fhVertW = 1.0
+            } else if yn < 0.35 {
+                let t = 1.0 - min(max((yn - 0.20) / 0.15, 0.0), 1.0)
+                fhVertW = t * t * (3.0 - 2.0 * t)
+            } else {
+                fhVertW = 0.0
+            }
             let row = y * size
             for x in 0..<size {
                 let i = row + x
                 let bw: Float = hasBrow ? browMask![i] : 0.0
-                let fw: Float = (inFhBand && hasFh) ? foreheadMask![i] : 0.0
+                let fw: Float = (fhVertW > 0.005 && hasFh) ? foreheadMask![i] : 0.0
                 let isBrow = (bw > 0.10)
-                let isFh = (fw > 0.22)
+                let isFh = (fw > 0.22 && fhVertW > 0.005)
                 if !isBrow && !isFh { continue }
                 var pDelta: Float = 0.0
                 if hasPrevOrig, let po = prevOrig {
@@ -2689,20 +2703,18 @@ enum ImageOps {
                               abs(orig[plane + i] - po[plane + i]) +
                               abs(orig[2 * plane + i] - po[2 * plane + i])) * 0.3333
                 }
-                // [v30.2] Decoupled brow vs forehead motion response:
-                // - Eyebrows release immediately when hair crosses or brow moves -> ZERO brow-tail smear!
-                // - Forehead holds stronger across subtle blink luminance shifts -> ZERO blink-triggered forehead twitch!
+                // [v30.3] Smooth decoupled brow vs feathered forehead temporal response (no brightness lag band!)
                 let curAlpha: Float
                 if isBrow {
                     let mtB = min(max((pDelta - 0.006) / 0.022, 0.0), 1.0)
                     let mwB = mtB * mtB * (3.0 - 2.0 * mtB)
                     curAlpha = 0.62 + 0.36 * mwB
                 } else {
-                    let mtF = min(max((pDelta - 0.018) / 0.055, 0.0), 1.0)
+                    let mtF = min(max((pDelta - 0.012) / 0.040, 0.0), 1.0)
                     let mwF = mtF * mtF * (3.0 - 2.0 * mtF)
-                    curAlpha = 0.28 + 0.70 * mwF
+                    curAlpha = 0.50 + 0.48 * mwF
                 }
-                let zoneW: Float = isBrow ? min(1.0, (bw - 0.10) / 0.28) : min(1.0, (fw - 0.22) / 0.36) * 0.92
+                let zoneW: Float = isBrow ? min(1.0, (bw - 0.10) / 0.28) : min(1.0, (fw - 0.22) / 0.36) * fhVertW * 0.80
                 let effAlpha = 1.0 - (1.0 - curAlpha) * zoneW
                 let invA = 1.0 - effAlpha
                 gen[i]             = effAlpha * gen[i]             + invA * pg[i]
