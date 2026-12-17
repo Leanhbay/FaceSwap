@@ -51,6 +51,9 @@ HYPERSWAP_URLS = [
     "https://huggingface.co/facefusion/models-3.3.0/resolve/main/hyperswap_1a_256.onnx",
     "https://huggingface.co/facefusion/models-3.3.0/resolve/main/hyperswap_1b_256.onnx",
 ]
+HYPERSWAP_1C_URLS = [
+    "https://huggingface.co/facefusion/models-3.3.0/resolve/main/hyperswap_1c_256.onnx",
+]
 
 XSEG1_URLS = [
     "https://huggingface.co/facefusion/models-3.1.0/resolve/main/xseg_1.onnx",
@@ -1031,7 +1034,7 @@ def convert_single(onnx_path: Path, out_pkg: Path, size_override=None, fp32=Fals
     # Cuts RAM bandwidth & IPA size by ~50% on ANE while keeping FP16 activations (~99.8% visual fidelity).
     # Automatically falls back to pure FP16 if quantization fails or numerical self-test rejects it!
     quantized_ok = False
-    is_primary_swapper = out_pkg.name in ("reswapper_256.mlpackage", "hyperswap_256.mlpackage", "inswapper.mlpackage")
+    is_primary_swapper = out_pkg.name in ("reswapper_256.mlpackage", "hyperswap_256.mlpackage", "hyperswap_1c_256.mlpackage", "inswapper.mlpackage")
     if (not fp32) and (not is_primary_swapper) and onnx_path.stat().st_size >= 15_000_000:
         try:
             import coremltools.optimize as cto
@@ -1221,6 +1224,12 @@ def main():
     if hyper_ok:
         shutil.rmtree(reswap_pkg, ignore_errors=True)
         emap_bin.unlink(missing_ok=True)
+        # 2b. [v31.0] DUAL SWAPPER: Also bundle HyperSwap 1C 256px (Pure FP16) for in-app 1A / 1C switching (1 model loaded at a time)
+        hyper_1c_pkg = out / "hyperswap_1c_256.mlpackage"
+        try_optional_model(
+            HYPERSWAP_1C_URLS, work / "hyperswap_1c_256.onnx", hyper_1c_pkg,
+            size=256, min_bytes=250_000_000, out_root=out, expect_non_black=True
+        )
     else:
         reswap_ok = reswap_pkg.exists() and emap_bin.exists()
         if not reswap_ok:
