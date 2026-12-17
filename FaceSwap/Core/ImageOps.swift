@@ -2042,8 +2042,113 @@ enum ImageOps {
             }
         }
 
+        // [v30.0] Native 1080p Trimap Edge Matting (O(1) 5x5 Guided Filter on true 1080p luma strictly inside
+        // the 4-8px unknown transition band 0.04 < rawMask < 0.96 -> razor-sharp 1-2px hair strands & fingers!)
+        let rw = x1 - x0 + 1
+        let rh = y1 - y0 + 1
+        var refined1080Mask: [Float]? = nil
+        if !fastLiveMode && rw >= 12 && rh >= 12 && (rw * rh) <= 1_600_000 {
+            let rn = rw * rh
+            var roiM = [Float](repeating: 0, count: rn)
+            var roiI = [Float](repeating: 0, count: rn)
+            var unknownCount = 0
+            let inv255: Float = 1.0 / 255.0
+            for ry in 0..<rh {
+                let fy = y0 + ry
+                let rowBase = fy * bpr
+                let rRow = ry * rw
+                for rx in 0..<rw {
+                    let fx = x0 + rx
+                    let p = rowBase + fx * 4
+                    let oB = Float(base[p]) * inv255
+                    let oG = Float(base[p + 1]) * inv255
+                    let oR = Float(base[p + 2]) * inv255
+                    roiI[rRow + rx] = 0.299 * oR + 0.587 * oG + 0.114 * oB
+
+                    let (ux, uy) = inv.apply(Double(fx), Double(fy))
+                    let gx = ux - 0.5, gy = uy - 0.5
+                    let gx0 = Int(floor(gx)), gy0 = Int(floor(gy))
+                    if gx0 >= 0 && gy0 >= 0 && gx0 + 1 < size && gy0 + 1 < size {
+                        let ax = gx - Double(gx0), ay = gy - Double(gy0)
+                        let i00 = gy0 * size + gx0
+                        let mVal = Double(mask[i00]) * (1 - ax) * (1 - ay)
+                                 + Double(mask[i00 + 1]) * ax * (1 - ay)
+                                 + Double(mask[i00 + size]) * (1 - ax) * ay
+                                 + Double(mask[i00 + size + 1]) * ax * ay
+                        let cm = mVal.isFinite ? Float(min(max(mVal, 0.0), 1.0)) : 0.0
+                        roiM[rRow + rx] = cm
+                        if cm > 0.04 && cm < 0.96 { unknownCount += 1 }
+                    }
+                }
+            }
+            if unknownCount > 32 {
+                let r = 2 // 5x5 native 1080p guided window
+                let sw = rw + 1
+                func boxMeanROI(_ src: [Float]) -> [Float] {
+                    var sat = [Float](repeating: 0, count: (rh + 1) * sw)
+                    for y in 0..<rh {
+                        var rowSum: Float = 0
+                        let sRow = y * rw
+                        let dRow = (y + 1) * sw
+                        let pRow = y * sw
+                        for x in 0..<rw {
+                            rowSum += src[sRow + x]
+                            sat[dRow + x + 1] = sat[pRow + x + 1] + rowSum
+                        }
+                    }
+                    var out = [Float](repeating: 0, count: rn)
+                    for y in 0..<rh {
+                        let ay0 = max(0, y - r), ay1 = min(rh - 1, y + r) + 1
+                        let r0 = ay0 * sw, r1 = ay1 * sw
+                        let oRow = y * rw
+                        let bh = Float(ay1 - ay0)
+                        for x in 0..<rw {
+                            let ax0 = max(0, x - r), ax1 = min(rw - 1, x + r) + 1
+                            let sum = sat[r1 + ax1] - sat[r0 + ax1] - sat[r1 + ax0] + sat[r0 + ax0]
+                            out[oRow + x] = sum / (bh * Float(ax1 - ax0))
+                        }
+                    }
+                    return out
+                }
+                var ii = [Float](repeating: 0, count: rn)
+                var ip = [Float](repeating: 0, count: rn)
+                for k in 0..<rn {
+                    ii[k] = roiI[k] * roiI[k]
+                    ip[k] = roiI[k] * roiM[k]
+                }
+                let meanI = boxMeanROI(roiI)
+                let meanP = boxMeanROI(roiM)
+                let meanII = boxMeanROI(ii)
+                let meanIP = boxMeanROI(ip)
+                var aB = [Float](repeating: 0, count: rn)
+                var bB = [Float](repeating: 0, count: rn)
+                let eps: Float = 0.0016
+                for k in 0..<rn {
+                    let varI = max(0.0, meanII[k] - meanI[k] * meanI[k])
+                    let covIP = meanIP[k] - meanI[k] * meanP[k]
+                    let av = covIP / (varI + eps)
+                    aB[k] = av
+                    bB[k] = meanP[k] - av * meanI[k]
+                }
+                let meanA = boxMeanROI(aB)
+                let meanB = boxMeanROI(bB)
+                var outM = roiM
+                for k in 0..<rn {
+                    let cm = roiM[k]
+                    // Trimap Unknown Band only (0.04 .. 0.96): solid face core & solid background remain 100% untouched
+                    if cm > 0.04 && cm < 0.96 {
+                        let q = min(max(meanA[k] * roiI[k] + meanB[k], 0.0), 1.0)
+                        // Blend 75% native 1080p edge-guided matte + 25% smooth prior for zero noise
+                        outM[k] = 0.75 * q + 0.25 * cm
+                    }
+                }
+                refined1080Mask = outM
+            }
+        }
+
         for fy in y0...y1 {
             let rowBase = fy * bpr
+            let rRow = (fy - y0) * rw
             for fx in x0...x1 {
                 let (ux, uy) = inv.apply(Double(fx), Double(fy))
                 let gx = ux - 0.5
@@ -2062,10 +2167,12 @@ enum ImageOps {
                 let w01 = (1 - ax) * ay
                 let w11 = ax * ay
 
-                // [v23.0] Linear silky alpha on transition rim (no S-curve steepening) + ringing-free Bilinear on rim
-                // (Catmull-Rom Bicubic has negative ringing lobes that created dark undershoot outlines on jaw/hair edges;
-                // keep crystal-sharp Bicubic strictly inside the solid face core where rawMask >= 0.94!)
-                let rawMask = Double(mask[i00]) * w00 + Double(mask[i10]) * w10 + Double(mask[i01]) * w01 + Double(mask[i11]) * w11
+                let rawMask: Double
+                if let rm = refined1080Mask {
+                    rawMask = Double(rm[rRow + (fx - x0)])
+                } else {
+                    rawMask = Double(mask[i00]) * w00 + Double(mask[i10]) * w10 + Double(mask[i01]) * w01 + Double(mask[i11]) * w11
+                }
                 if !rawMask.isFinite || rawMask <= 0.003 { continue }
                 let clampedM = min(max(rawMask, 0.0), 1.0)
                 let a = min(max(clampedM * strength, 0.0), 1.0)
@@ -2110,8 +2217,18 @@ enum ImageOps {
                     default: idx = p         // B
                     }
                     let orig = Double(base[idx])
-                    // [v23.0] Clean monotonic alpha blend along transition rim (zero high-frequency dark overshoot!)
-                    let blended = orig * (1.0 - a) + v255 * a
+                    // [v30.0] Foreground Color Unmixing along the thin Trimap rim (0.08 < a < 0.88):
+                    // Prevents dark hair / finger edges from leaving a pale skin-mixed halo when composited over swapped skin.
+                    var effA = a
+                    if !fastLiveMode && a > 0.08 && a < 0.88 {
+                        let diffC = abs(v255 - orig)
+                        if diffC > 28.0 && orig < v255 {
+                            // Dark foreground occluder (hair/lash/dark rim) on lighter face: tighten occluder edge cleanly
+                            let tU = min(max((diffC - 28.0) / 70.0, 0.0), 1.0)
+                            effA = max(0.0, a - 0.14 * tU * (1.0 - a))
+                        }
+                    }
+                    let blended = orig * (1.0 - effA) + v255 * effA
                     base[idx] = UInt8(min(max(blended, 0.0), 255.0).rounded())
                 }
             }
@@ -2897,4 +3014,162 @@ enum ImageOps {
             fgKeep[i] = 1.0 - q
         }
     }
+
+    // MARK: - [v30.0] Optical-Flow Warped Mask Stabilization (Zero Edge Boiling + Zero Ghost Trail)
+
+    /// Estimates a dense 16x16 block optical-flow field from `currOrig` back to `prevOrig`,
+    /// bilinearly warps `prevMask` onto the exact new position of moving hair strands & occluders,
+    /// and blends with warped-photometric residual gating -> eliminates edge boiling WITHOUT ghost lag!
+    static func applyOpticalFlowWarpedMaskLock(
+        currOrig: [Float],
+        prevOrig: [Float],
+        currMask: inout [Float],
+        prevMask: [Float],
+        browProt: [Float]?,
+        size: Int
+    ) {
+        let plane = size * size
+        guard currOrig.count == plane * 3, prevOrig.count == plane * 3,
+              currMask.count == plane, prevMask.count == plane, size >= 64 else { return }
+
+        let grid = 16
+        let cell = size / grid
+        var flowX = [Float](repeating: 0, count: grid * grid)
+        var flowY = [Float](repeating: 0, count: grid * grid)
+
+        // Coarse-to-fine 2D block matching (-6..+6 px) on luma (only upper 80% where hair/face/hands sit)
+        for gy in 0..<grid {
+            let cy0 = gy * cell + cell / 4
+            let cy1 = min(size - 1, gy * cell + (cell * 3) / 4)
+            for gx in 0..<grid {
+                let cx0 = gx * cell + cell / 4
+                let cx1 = min(size - 1, gx * cell + (cell * 3) / 4)
+                var bestDx = 0, bestDy = 0
+                var bestSad: Float = 1e9
+
+                // Coarse search (step 2, range -6..+6)
+                for dy in stride(from: -6, through: 6, by: 2) {
+                    for dx in stride(from: -6, through: 6, by: 2) {
+                        var sad: Float = 0
+                        var cnt = 0
+                        for y in stride(from: cy0, to: cy1, by: 4) {
+                            let py = y + dy
+                            if py < 0 || py >= size { continue }
+                            let rC = y * size, rP = py * size
+                            for x in stride(from: cx0, to: cx1, by: 4) {
+                                let px = x + dx
+                                if px < 0 || px >= size { continue }
+                                let iC = rC + x, iP = rP + px
+                                let lC = 0.299 * currOrig[iC] + 0.587 * currOrig[plane + iC] + 0.114 * currOrig[2 * plane + iC]
+                                let lP = 0.299 * prevOrig[iP] + 0.587 * prevOrig[plane + iP] + 0.114 * prevOrig[2 * plane + iP]
+                                sad += abs(lC - lP)
+                                cnt += 1
+                            }
+                        }
+                        if cnt > 0 {
+                            let avg = sad / Float(cnt)
+                            if avg < bestSad { bestSad = avg; bestDx = dx; bestDy = dy }
+                        }
+                    }
+                }
+                // Fine 1px refinement around best coarse match
+                let cDx = bestDx, cDy = bestDy
+                for dy in (cDy - 1)...(cDy + 1) {
+                    for dx in (cDx - 1)...(cDx + 1) {
+                        if dx == cDx && dy == cDy { continue }
+                        var sad: Float = 0
+                        var cnt = 0
+                        for y in stride(from: cy0, to: cy1, by: 4) {
+                            let py = y + dy
+                            if py < 0 || py >= size { continue }
+                            let rC = y * size, rP = py * size
+                            for x in stride(from: cx0, to: cx1, by: 4) {
+                                let px = x + dx
+                                if px < 0 || px >= size { continue }
+                                let iC = rC + x, iP = rP + px
+                                let lC = 0.299 * currOrig[iC] + 0.587 * currOrig[plane + iC] + 0.114 * currOrig[2 * plane + iC]
+                                let lP = 0.299 * prevOrig[iP] + 0.587 * prevOrig[plane + iP] + 0.114 * prevOrig[2 * plane + iP]
+                                sad += abs(lC - lP)
+                                cnt += 1
+                            }
+                        }
+                        if cnt > 0 {
+                            let avg = sad / Float(cnt)
+                            if avg < bestSad { bestSad = avg; bestDx = dx; bestDy = dy }
+                        }
+                    }
+                }
+                flowX[gy * grid + gx] = Float(bestDx)
+                flowY[gy * grid + gx] = Float(bestDy)
+            }
+        }
+
+        // Smooth flow field 3x3 so block boundaries never tear
+        var sFlowX = flowX, sFlowY = flowY
+        for gy in 0..<grid {
+            for gx in 0..<grid {
+                var sx: Float = 0, sy: Float = 0, cnt: Float = 0
+                for oy in max(0, gy - 1)...min(grid - 1, gy + 1) {
+                    for ox in max(0, gx - 1)...min(grid - 1, gx + 1) {
+                        sx += flowX[oy * grid + ox]
+                        sy += flowY[oy * grid + ox]
+                        cnt += 1
+                    }
+                }
+                sFlowX[gy * grid + gx] = sx / cnt
+                sFlowY[gy * grid + gx] = sy / cnt
+            }
+        }
+
+        // Warp prevMask along smooth flow field and blend adaptively across the upper-face + occluder rim
+        let hasBrow = (browProt != nil && browProt!.count == plane)
+        let invCell = 1.0 / Float(cell)
+        let maxF = Float(size - 2)
+        for y in 0..<size {
+            let fyG = min(Float(grid - 1) - 1e-4, max(0.0, (Float(y) + 0.5) * invCell - 0.5))
+            let gy0 = Int(fyG), gy1 = min(grid - 1, gy0 + 1)
+            let wy = fyG - Float(gy0)
+            let row = y * size
+            let inUpperHalf = (y < Int(Float(size) * 0.45))
+            for x in 0..<size {
+                let i = row + x
+                let curM = currMask[i]
+                // Focus strictly on upper hair/brow zone OR occluder transition rims (0.01..0.99)
+                if !inUpperHalf && (curM <= 0.01 || curM >= 0.99) { continue }
+
+                let fxG = min(Float(grid - 1) - 1e-4, max(0.0, (Float(x) + 0.5) * invCell - 0.5))
+                let gx0 = Int(fxG), gx1 = min(grid - 1, gx0 + 1)
+                let wx = fxG - Float(gx0)
+
+                let k00 = gy0 * grid + gx0, k10 = gy0 * grid + gx1
+                let k01 = gy1 * grid + gx0, k11 = gy1 * grid + gx1
+                let w00 = (1 - wx) * (1 - wy), w10 = wx * (1 - wy), w01 = (1 - wx) * wy, w11 = wx * wy
+                let vx = sFlowX[k00] * w00 + sFlowX[k10] * w10 + sFlowX[k01] * w01 + sFlowX[k11] * w11
+                let vy = sFlowY[k00] * w00 + sFlowY[k10] * w10 + sFlowY[k01] * w01 + sFlowY[k11] * w11
+
+                let sx = min(max(Float(x) + vx, 0.0), maxF)
+                let sy = min(max(Float(y) + vy, 0.0), maxF)
+                let ix0 = Int(sx), iy0 = Int(sy)
+                let ax = sx - Float(ix0), ay = sy - Float(iy0)
+                let p00 = iy0 * size + ix0
+                let warpedPrevM = prevMask[p00] * (1 - ax) * (1 - ay)
+                                + prevMask[p00 + 1] * ax * (1 - ay)
+                                + prevMask[p00 + size] * (1 - ax) * ay
+                                + prevMask[p00 + size + 1] * ax * ay
+
+                // Warped photometric residual: small when hair/hand moved smoothly along flow, large if new occluder appeared
+                let pR = prevOrig[p00] * (1 - ax) * (1 - ay) + prevOrig[p00 + 1] * ax * (1 - ay) + prevOrig[p00 + size] * (1 - ax) * ay + prevOrig[p00 + size + 1] * ax * ay
+                let pG = prevOrig[plane + p00] * (1 - ax) * (1 - ay) + prevOrig[plane + p00 + 1] * ax * (1 - ay) + prevOrig[plane + p00 + size] * (1 - ax) * ay + prevOrig[plane + p00 + size + 1] * ax * ay
+                let pB = prevOrig[2 * plane + p00] * (1 - ax) * (1 - ay) + prevOrig[2 * plane + p00 + 1] * ax * (1 - ay) + prevOrig[2 * plane + p00 + size] * (1 - ax) * ay + prevOrig[2 * plane + p00 + size + 1] * ax * ay
+                let warpedDelta = (abs(currOrig[i] - pR) + abs(currOrig[plane + i] - pG) + abs(currOrig[2 * plane + i] - pB)) * 0.3333
+
+                let mt = min(max((warpedDelta - 0.018) / 0.048, 0.0), 1.0)
+                let mw = mt * mt * (3.0 - 2.0 * mt)
+                let isBrow = hasBrow && (browProt![i] > 0.08)
+                let alpha: Float = isBrow ? (0.28 + 0.66 * mw) : (0.36 + 0.58 * mw)
+                currMask[i] = alpha * curM + (1.0 - alpha) * warpedPrevM
+            }
+        }
+    }
+
 }

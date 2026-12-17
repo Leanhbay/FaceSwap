@@ -2457,34 +2457,22 @@ final class VideoPipeline {
                                             for i in 0..<oPlaneS2 {
                                                 finalMask[i] = stage1Mask[i] * fgKeepBuf[i]
                                             }
-                                            // [v29.2] Upper-Forehead & 3D Brow-Hair Intersection Temporal Anti-Flicker Lock (y: 0..42%):
-                                            // CRITICAL FIX: use `prevOrigForLayers` (true previous frame) instead of `prevOrigCache` (already overwritten with current frame!),
-                                            // so motion-gating releases immediately on head turns -> ZERO brow/hair ghost trail!
+                                            // [v30.0] Optical-Flow Warped Mask Stabilization:
+                                            // Warps prevFinalMaskCache along the true 2D motion field of swinging hair strands & moving occluders
+                                            // before blending -> eliminates edge boiling/flicker across hair & fingers WITHOUT ghost trails!
                                             if options.temporalSmooth,
                                                let prevFM = prevFinalMaskCache[m.targetIndex],
-                                               prevFM.count == finalMask.count {
-                                                let prevO = prevOrigForLayers
-                                                let hasRef = (prevO != nil && prevO!.count == activeOrig.count)
-                                                let fhEndY = min(outSize, Int(Float(outSize) * 0.42))
-                                                for y in 0..<fhEndY {
-                                                    let inBrowBand = (y >= browBandY0 && y < browBandY1)
-                                                    let row = y * outSize
-                                                    let fy = Float(y) + 0.5
-                                                    for x in 0..<outSize {
-                                                        let i = row + x
-                                                        var pDelta: Float = 0.0
-                                                        if hasRef, let po = prevO {
-                                                            pDelta = (abs(activeOrig[i] - po[i]) +
-                                                                      abs(activeOrig[oPlaneS2 + i] - po[oPlaneS2 + i]) +
-                                                                      abs(activeOrig[2 * oPlaneS2 + i] - po[2 * oPlaneS2 + i])) * 0.3333
-                                                        }
-                                                        let mt = min(max((pDelta - 0.020) / 0.060, 0.0), 1.0)
-                                                        let mw = mt * mt * (3.0 - 2.0 * mt)
-                                                        let isBrowEdge = inBrowBand && (((dbStage2?[i] ?? 0.0) > 0.08) || (geomBrowWeight(Float(x) + 0.5, fy) > 0.08))
-                                                        let a: Float = isBrowEdge ? (0.26 + 0.66 * mw) : (0.40 + 0.54 * mw)
-                                                        finalMask[i] = a * finalMask[i] + (1.0 - a) * prevFM[i]
-                                                    }
-                                                }
+                                               prevFM.count == finalMask.count,
+                                               let prevO = prevOrigForLayers,
+                                               prevO.count == activeOrig.count {
+                                                ImageOps.applyOpticalFlowWarpedMaskLock(
+                                                    currOrig: activeOrig,
+                                                    prevOrig: prevO,
+                                                    currMask: &finalMask,
+                                                    prevMask: prevFM,
+                                                    browProt: browProtBuf,
+                                                    size: outSize
+                                                )
                                             }
                                             prevFinalMaskCache[m.targetIndex] = finalMask
 
