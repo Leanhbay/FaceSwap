@@ -874,9 +874,9 @@ final class VideoPipeline {
 
                 let rawPre: [PreScannedTargetMatch]? = (preScannedFrames != nil && frameIndex < preScannedFrames!.count)
                     ? preScannedFrames![frameIndex] : nil
-                // [v29.2] If Pass 1 missed this frame OR only has synthetic interpolated matches, run live Pass-2 rescue detection so landmarks NEVER drift off the head!
-                let preHasReal = (rawPre?.contains(where: { $0.isRealDetection }) == true)
-                let preMatches: [PreScannedTargetMatch]? = preHasReal ? rawPre : nil
+                // [v30.1] Trust Pass-1 zero-phase bidirectional matches whenever non-empty (Pass 1 already caps gaps at <=3 frames,
+                // so any longer gap is empty and triggers live Pass-2 rescue WITHOUT causing even/odd frame switching strobe!)
+                let preMatches: [PreScannedTargetMatch]? = (rawPre != nil && !rawPre!.isEmpty) ? rawPre : nil
                 let faces: [DetectedFace] = (preMatches != nil) ? [] : ((try? detector.detectWithAutoRotation(
                     in: dst, tracked: true, allowRotation: options.autoRotation, hintBoxes: tracker.predictedBoxes, expectedCount: max(1, targets.count)
                 )) ?? [])
@@ -2729,13 +2729,7 @@ final class VideoPipeline {
             }
             guard let sample = out1.copyNextSampleBuffer() else { break }
 
-            // v16.1 Velocity-Adaptive Pass 1 Stride: skip odd frames ONLY when head is calm (move < 5.5%);
-            // automatically switches to 100% full-frame scanning during fast head shakes/actions!
-            if idx > 1 && (idx & 1) == 1 && lastMoveRatio < 0.006 && !rawFrames.isEmpty && !rawFrames[rawFrames.count - 1].isEmpty { // [v29.2] Scan 100% of frames during any head tilt/turn
-                rawFrames.append([])
-                idx += 1
-                continue
-            }
+            // [v30.1] Always scan 100% of frames in Pass 1 (no odd-frame skipping) -> zero even/odd trajectory strobe!
 
             var frameMatches: [PreScannedTargetMatch] = []
             autoreleasepool {

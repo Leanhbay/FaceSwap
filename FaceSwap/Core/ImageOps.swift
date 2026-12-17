@@ -2083,29 +2083,27 @@ enum ImageOps {
             }
             if unknownCount > 32 {
                 let r = 2 // 5x5 native 1080p guided window
-                let sw = rw + 1
+                // [v30.1] Exact separable 2-pass box filter (zero Float32 SAT catastrophic cancellation on large 1080p close-ups!)
                 func boxMeanROI(_ src: [Float]) -> [Float] {
-                    var sat = [Float](repeating: 0, count: (rh + 1) * sw)
+                    var tmp = [Float](repeating: 0, count: rn)
                     for y in 0..<rh {
-                        var rowSum: Float = 0
-                        let sRow = y * rw
-                        let dRow = (y + 1) * sw
-                        let pRow = y * sw
+                        let row = y * rw
                         for x in 0..<rw {
-                            rowSum += src[sRow + x]
-                            sat[dRow + x + 1] = sat[pRow + x + 1] + rowSum
+                            let x0b = max(0, x - r), x1b = min(rw - 1, x + r)
+                            var s: Float = 0
+                            for kx in x0b...x1b { s += src[row + kx] }
+                            tmp[row + x] = s / Float(x1b - x0b + 1)
                         }
                     }
                     var out = [Float](repeating: 0, count: rn)
                     for y in 0..<rh {
-                        let ay0 = max(0, y - r), ay1 = min(rh - 1, y + r) + 1
-                        let r0 = ay0 * sw, r1 = ay1 * sw
+                        let y0b = max(0, y - r), y1b = min(rh - 1, y + r)
+                        let invH = 1.0 / Float(y1b - y0b + 1)
                         let oRow = y * rw
-                        let bh = Float(ay1 - ay0)
                         for x in 0..<rw {
-                            let ax0 = max(0, x - r), ax1 = min(rw - 1, x + r) + 1
-                            let sum = sat[r1 + ax1] - sat[r0 + ax1] - sat[r1 + ax0] + sat[r0 + ax0]
-                            out[oRow + x] = sum / (bh * Float(ax1 - ax0))
+                            var s: Float = 0
+                            for ky in y0b...y1b { s += tmp[ky * rw + x] }
+                            out[oRow + x] = s * invH
                         }
                     }
                     return out
@@ -2135,11 +2133,11 @@ enum ImageOps {
                 var outM = roiM
                 for k in 0..<rn {
                     let cm = roiM[k]
-                    // Trimap Unknown Band only (0.04 .. 0.96): solid face core & solid background remain 100% untouched
-                    if cm > 0.04 && cm < 0.96 {
+                    // [v30.1] Trimap Unknown Band only (0.04 .. 0.92): solid face core & cheeks remain 100% untouched!
+                    if cm > 0.04 && cm < 0.92 {
                         let q = min(max(meanA[k] * roiI[k] + meanB[k], 0.0), 1.0)
-                        // Blend 75% native 1080p edge-guided matte + 25% smooth prior for zero noise
-                        outM[k] = 0.75 * q + 0.25 * cm
+                        // Blend 65% native 1080p edge-guided matte + 35% smooth prior for crisp & flicker-free edges
+                        outM[k] = 0.65 * q + 0.35 * cm
                     }
                 }
                 refined1080Mask = outM
@@ -3067,8 +3065,9 @@ enum ImageOps {
                             }
                         }
                         if cnt > 0 {
-                            let avg = sad / Float(cnt)
-                            if avg < bestSad { bestSad = avg; bestDx = dx; bestDy = dy }
+                            // [v30.1] Tiny zero-motion prior prevents flat forehead/hair regions from drifting to (-6, -6)!
+                            let score = (sad / Float(cnt)) + 0.0008 * Float(abs(dx) + abs(dy))
+                            if score < bestSad { bestSad = score; bestDx = dx; bestDy = dy }
                         }
                     }
                 }
@@ -3094,8 +3093,8 @@ enum ImageOps {
                             }
                         }
                         if cnt > 0 {
-                            let avg = sad / Float(cnt)
-                            if avg < bestSad { bestSad = avg; bestDx = dx; bestDy = dy }
+                            let score = (sad / Float(cnt)) + 0.0008 * Float(abs(dx) + abs(dy))
+                            if score < bestSad { bestSad = score; bestDx = dx; bestDy = dy }
                         }
                     }
                 }
