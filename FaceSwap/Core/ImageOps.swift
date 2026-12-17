@@ -2536,30 +2536,38 @@ enum ImageOps {
         return h / w
     }
 
-    /// Layer 2 — Dedicated 3D-Anchored Eyebrow Temporal Lock:
-    /// Stabilizes swapped eyebrow pixels across BOTH Dual-Parser and 3D FaceMesh-478 eyebrow-tail boxes
-    /// independently from skin optical flow & hair occlusion so brows never shimmer or double.
+    /// Layer 2 — Unified Forehead & Eyebrow Temporal Lock (v29.4):
+    /// Stabilizes swapped eyebrows AND the upper forehead band (y: 12%..27%) together as one solid unit
+    /// BEFORE micro-sharpening so blinks & head turns never cause forehead flicker or brow softening.
     static func applyLayer2EyebrowTemporalLock(
         orig: [Float],
         prevOrig: [Float]?,
         gen: inout [Float],
         prevGen: [Float]?,
         browMask: [Float]?,
+        foreheadMask: [Float]? = nil,
         size: Int
     ) {
         let plane = size * size
-        guard let bm = browMask, bm.count == plane,
-              let pg = prevGen, pg.count == plane * 3,
+        guard let pg = prevGen, pg.count == plane * 3,
               gen.count == plane * 3 else { return }
+        let hasBrow = (browMask != nil && browMask!.count == plane)
+        let hasFh = (foreheadMask != nil && foreheadMask!.count == plane)
+        guard hasBrow || hasFh else { return }
         let hasPrevOrig = (prevOrig != nil && prevOrig!.count == plane * 3 && orig.count == plane * 3)
-        let y0 = Int(Float(size) * 0.14)
+        let y0 = Int(Float(size) * 0.12)
+        let fhEndY = Int(Float(size) * 0.28)
         let y1 = min(size, Int(Float(size) * 0.42))
         for y in y0..<y1 {
+            let inFhBand = (y < fhEndY)
             let row = y * size
             for x in 0..<size {
                 let i = row + x
-                let bw = bm[i]
-                if bw <= 0.10 { continue }
+                let bw: Float = hasBrow ? browMask![i] : 0.0
+                let fw: Float = (inFhBand && hasFh) ? foreheadMask![i] : 0.0
+                let isBrow = (bw > 0.10)
+                let isFh = (fw > 0.22)
+                if !isBrow && !isFh { continue }
                 var pDelta: Float = 0.0
                 if hasPrevOrig, let po = prevOrig {
                     pDelta = (abs(orig[i] - po[i]) +
@@ -2568,8 +2576,9 @@ enum ImageOps {
                 }
                 let mt = min(max((pDelta - 0.012) / 0.044, 0.0), 1.0)
                 let mw = mt * mt * (3.0 - 2.0 * mt)
-                let curAlpha: Float = 0.38 + 0.54 * mw
-                let effAlpha = 1.0 - (1.0 - curAlpha) * min(1.0, (bw - 0.10) / 0.28)
+                let curAlpha: Float = isBrow ? (0.38 + 0.54 * mw) : (0.48 + 0.46 * mw)
+                let zoneW: Float = isBrow ? min(1.0, (bw - 0.10) / 0.28) : min(1.0, (fw - 0.22) / 0.40) * 0.85
+                let effAlpha = 1.0 - (1.0 - curAlpha) * zoneW
                 let invA = 1.0 - effAlpha
                 gen[i]             = effAlpha * gen[i]             + invA * pg[i]
                 gen[plane + i]     = effAlpha * gen[plane + i]     + invA * pg[plane + i]

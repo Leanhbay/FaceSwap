@@ -1928,8 +1928,24 @@ final class VideoPipeline {
                                         }
                                         let prevFaceForLayers = prevFaceCache[m.targetIndex]
                                         let prevOrigForLayers = prevOrigCache[m.targetIndex]
-                                        // [v29.3] Run Layer 3B (Eye-Socket & Iris Stabilizer) BEFORE pureSourceMicroDetail so both current &
-                                        // prevFaceForLayers are in the exact same pre-sharpen domain -> 100% razor-sharp eyes with zero softening!
+                                        // [v29.4] Run Layer 2 (Unified Forehead + Eyebrow Lock) & Layer 3B (Eye-Socket & Iris Stabilizer)
+                                        // BEFORE pureSourceMicroDetail so both current & prevFaceForLayers share the exact same pre-sharpen domain
+                                        // -> 100% razor-sharp eyebrows & eyes with ZERO forehead/brow twitch during blinks or turns!
+                                        if options.temporalSmooth && !options.keepOriginalEyebrows {
+                                            let preBrowMask: [Float]? = masker.combinedBrowMask512().map { raw in
+                                                let base = (outSize == 512) ? raw : FaceFusionMasker.resizeMask(raw, fromSize: 512, toSize: outSize)
+                                                return FaceFusionMasker.dilateMask(base, size: outSize, radius: max(4, outSize / 128))
+                                            }
+                                            ImageOps.applyLayer2EyebrowTemporalLock(
+                                                orig: activeOrig,
+                                                prevOrig: prevOrigForLayers,
+                                                gen: &face,
+                                                prevGen: prevFaceForLayers,
+                                                browMask: preBrowMask,
+                                                foreheadMask: outerSilky,
+                                                size: outSize
+                                            )
+                                        }
                                         let layer3EyeLPre = !mEyeL.isEmpty ? mEyeL : vEyeL
                                         let layer3EyeRPre = !mEyeR.isEmpty ? mEyeR : vEyeR
                                         if options.temporalSmooth && (!layer3EyeLPre.isEmpty || !layer3EyeRPre.isEmpty) {
@@ -2395,11 +2411,17 @@ final class VideoPipeline {
                                                             // [v29.0] Continuous-Strand Rescue + Dual-Model Gate:
                                                             // Real bangs flowing continuously from forehead above (`contW > 0.55`) stay crisp 100% foreground hair
                                                             // instead of turning into a semi-transparent brown notch; isolated brow tails (`contW < 0.25`) stay 100% swapped brow.
+                                                            // [v29.4] 3-Ray Diagonal Fan Continuity (-31 deg, 0 deg, +31 deg) so side-swept curtain bangs
+                                                            // crossing outer eyebrow tails stay 100% crisp while isolated brow tails remain blocked!
                                                             let aboveStep = max(6, outSize / 52)
-                                                            let aboveIdx = max(0, y - aboveStep) * outSize + x
-                                                            let aboveHK = 1.0 - (hairKeepForLock?[aboveIdx] ?? 1.0)
-                                                            let aboveSF = sfHairS2?[aboveIdx] ?? 0.0
-                                                            let hairAbove = max(aboveHK, aboveSF)
+                                                            let fanDX = max(4, (aboveStep * 3) / 5)
+                                                            let aboveRow = max(0, y - aboveStep) * outSize
+                                                            let xL = max(0, x - fanDX)
+                                                            let xR = min(outSize - 1, x + fanDX)
+                                                            let hC = max(1.0 - (hairKeepForLock?[aboveRow + x] ?? 1.0),  sfHairS2?[aboveRow + x] ?? 0.0)
+                                                            let hL = max(1.0 - (hairKeepForLock?[aboveRow + xL] ?? 1.0), sfHairS2?[aboveRow + xL] ?? 0.0)
+                                                            let hR = max(1.0 - (hairKeepForLock?[aboveRow + xR] ?? 1.0), sfHairS2?[aboveRow + xR] ?? 0.0)
+                                                            let hairAbove = max(hC, max(hL, hR))
                                                             let contT = min(max((hairAbove - 0.30) / 0.28, 0.0), 1.0)
                                                             let contW = contT * contT * (3.0 - 2.0 * contT)
                                                             let hiHair = max(hkHair, sfH)
@@ -2423,14 +2445,6 @@ final class VideoPipeline {
                                                     }
                                                     fgKeepBuf[i] = fgKeep
                                                 }
-                                            }
-                                            // [v29.1] Layer 2 — Dedicated 3D-Anchored Eyebrow Temporal Lock (covers Dual-Parser + 3D FaceMesh-478 outer tails!)
-                                            if options.temporalSmooth && !options.keepOriginalEyebrows {
-                                                ImageOps.applyLayer2EyebrowTemporalLock(
-                                                    orig: activeOrig, prevOrig: prevOrigForLayers,
-                                                    gen: &face, prevGen: prevFaceForLayers,
-                                                    browMask: browProtBuf, size: outSize
-                                                )
                                             }
                                             // [v29.1] Layer 6 — Multi-Scale 7x7 Integral Guided Foreground Hair Over-Compositing
                                             ImageOps.applyLayer5GuidedHairOverComposite(
