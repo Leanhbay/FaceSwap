@@ -89,6 +89,7 @@ final class SwapViewModel: ObservableObject {
     @Published var slots: [SourceAngleSlot: SourceSlotState] = [:]
     @Published var harvestedExtraPoses: [PoseReferenceFace] = []
     @Published var sourcePhotoBank: [HarvestedSourceAngle] = []
+    @Published var isSourceBankLocked: Bool = false
     @Published var isHarvestingSourceVideo: Bool = false
     @Published var activePickerSlot: SourceAngleSlot = .front
     // Per-person custom source photos mapped by detected FaceCandidate.id
@@ -105,6 +106,7 @@ final class SwapViewModel: ObservableObject {
 
     private var isRestoringSettings = false
     private static let savedTuningKey = "faceswap.pro.savedTuning.v1"
+    private static let sourceBankLockKey = "faceswap.pro.sourceBankLocked.v1"
 
     @Published var options = SwapOptions() { didSet { saveTuningSettingsIfReady() } }
     @Published var activePreset: CinemaPreset = .ultraMax { didSet { saveTuningSettingsIfReady() } }
@@ -114,6 +116,7 @@ final class SwapViewModel: ObservableObject {
     func applyCinemaPreset(_ preset: CinemaPreset) {
         activePreset = preset
         var o = SwapOptions()
+        o.hyperSwapVariant = options.hyperSwapVariant
         o.speedMode = options.speedMode
         o.trimStartSeconds = options.trimStartSeconds
         o.trimEndSeconds = options.trimEndSeconds
@@ -252,7 +255,37 @@ final class SwapViewModel: ObservableObject {
     init() {
         restoreTuningSettings()
         reloadVault()
+        isSourceBankLocked = UserDefaults.standard.bool(forKey: Self.sourceBankLockKey)
+        // [v31.0] Auto-restore locked 40-angle source profile on every app launch
+        if isSourceBankLocked,
+           let bestProfile = savedFaces.max(by: {
+               max($0.bankAngles?.count ?? 0, $0.angles.count) < max($1.bankAngles?.count ?? 0, $1.angles.count)
+           }) {
+            applySavedFace(bestProfile, force: true)
+            let total = max(sourcePhotoBank.count, slots.count)
+            hint = "🔒 Đã tự nạp cố định \(total)/40 ảnh nguồn"
+        }
         // v16.3 Anti-Crash: NEVER invoke UNUserNotificationCenter during app launch (prevents SIGABRT/SIGTRAP on sideloaded IPAs).
+    }
+
+    @MainActor
+    func toggleSourceBankLock() {
+        if isSourceBankLocked {
+            isSourceBankLocked = false
+            UserDefaults.standard.set(false, forKey: Self.sourceBankLockKey)
+            hint = "Đã mở khoá ảnh nguồn — có thể thêm, đổi hoặc xoá ảnh."
+            return
+        }
+        let total = max(sourcePhotoBank.count, slots.count)
+        guard total > 0 else {
+            hint = "Cần nạp ảnh nguồn trước khi khoá cố định."
+            return
+        }
+        LocalVaultStore.shared.saveFaceProfile(name: "", slots: slots, bank: sourcePhotoBank)
+        savedFaces = LocalVaultStore.shared.loadFaces()
+        isSourceBankLocked = true
+        UserDefaults.standard.set(true, forKey: Self.sourceBankLockKey)
+        hint = "🔒 Đã khoá cố định \(total)/40 ảnh — tự động nạp lại mỗi lần mở app."
     }
 
     func reloadVault() {
@@ -270,7 +303,16 @@ final class SwapViewModel: ObservableObject {
     var hasExpressionRestorer: Bool { FaceModels.hasExpressionRestorer }
     var hasFrameEnhancer: Bool { FaceModels.hasFrameEnhancer }
     var hasHyperSwap: Bool { FaceModels.hasHyperSwap }
-    var activeSwapperName: String { FaceModels.hasReSwapper ? "ReSwapper 256" : (FaceModels.hyperSwapper != nil ? "HyperSwap 1A" : "InSwapper 128") }
+    var hasDualHyperSwap: Bool { FaceModels.hasDualHyperSwap }
+    var activeSwapperName: String {
+        if FaceModels.hasReSwapper && FaceModels.hyperSwapper == nil && FaceModels.hyperSwapper1C == nil {
+            return "ReSwapper 256"
+        }
+        if let url = FaceModels.hyperSwapURL(for: options.hyperSwapVariant) {
+            return (url == FaceModels.hyperSwapper1C) ? "HyperSwap 1C" : "HyperSwap 1A"
+        }
+        return "InSwapper 128"
+    }
     var hasXSeg: Bool { FaceModels.occluder != nil }
     var hasBiSeNet: Bool { FaceModels.faceParser != nil }
     var missingModels: [String] { FaceModels.missingList }
@@ -399,6 +441,10 @@ final class SwapViewModel: ObservableObject {
     // MARK: - 5-Angle Source Photo Validation
 
     func loadSource(_ image: UIImage, for slot: SourceAngleSlot) {
+        guard !isSourceBankLocked else {
+            hint = "🔒 Bộ ảnh nguồn đang khoá cố định. Bấm Mở khoá để thay đổi."
+            return
+        }
         hint = "Đang kiểm tra góc mặt (\(slot.rawValue))…"
         Task.detached(priority: .userInitiated) { [weak self] in
             do {
@@ -451,6 +497,10 @@ final class SwapViewModel: ObservableObject {
 
     /// v9.9: Auto-harvest 5 UI slots + up to 12 sharp 3D yaw/pitch pose embeddings from a 5-20s source video!
     func loadSourceFromVideo(_ url: URL) {
+        guard !isSourceBankLocked else {
+            hint = "🔒 Bộ ảnh nguồn đang khoá cố định. Bấm Mở khoá để quét lại."
+            return
+        }
         isHarvestingSourceVideo = true
         hint = "Đang quét video nguồn trích xuất đa góc 3D…"
         Task { [weak self] in
@@ -489,6 +539,10 @@ final class SwapViewModel: ObservableObject {
     /// [v28.4] Appends 1 or many photos from Photos library into the 40-photo bank.
     func addSourcePhotosFromLibrary(_ providers: [NSItemProvider]) {
         guard !providers.isEmpty else { return }
+        guard !isSourceBankLocked else {
+            hint = "🔒 Bộ ảnh nguồn đang khoá cố định. Bấm Mở khoá để thêm ảnh."
+            return
+        }
         if sourcePhotoBank.count >= 40 {
             hint = "Đã đạt tối đa 40 ảnh nguồn. Hãy xóa bớt nếu muốn thêm ảnh mới."
             return
@@ -519,6 +573,10 @@ final class SwapViewModel: ObservableObject {
     /// [v28.4] Appends 1 or many image files from the iOS Files app into the 40-photo bank.
     func addSourcePhotosFromFiles(_ urls: [URL]) {
         guard !urls.isEmpty else { return }
+        guard !isSourceBankLocked else {
+            hint = "🔒 Bộ ảnh nguồn đang khoá cố định. Bấm Mở khoá để thêm tệp ảnh."
+            return
+        }
         if sourcePhotoBank.count >= 40 {
             hint = "Đã đạt tối đa 40 ảnh nguồn. Hãy xóa bớt nếu muốn thêm ảnh mới."
             return
@@ -572,6 +630,10 @@ final class SwapViewModel: ObservableObject {
 
     @MainActor
     func removeSourcePhotoFromBank(id: UUID) {
+        guard !isSourceBankLocked else {
+            hint = "🔒 Bộ ảnh nguồn đang khoá cố định. Bấm Mở khoá để xoá ảnh."
+            return
+        }
         let updated = sourcePhotoBank.filter { $0.id != id }
         if updated.isEmpty {
             clearSourcePhotoBank()
@@ -583,6 +645,10 @@ final class SwapViewModel: ObservableObject {
 
     @MainActor
     func clearSourcePhotoBank() {
+        guard !isSourceBankLocked else {
+            hint = "🔒 Bộ ảnh nguồn đang khoá cố định. Bấm Mở khoá để xoá."
+            return
+        }
         sourcePhotoBank.removeAll()
         harvestedExtraPoses.removeAll()
         slots.removeAll()
@@ -991,7 +1057,11 @@ final class SwapViewModel: ObservableObject {
         return out
     }
 
-    func applySavedFace(_ profile: SavedFaceProfile) {
+    func applySavedFace(_ profile: SavedFaceProfile, force: Bool = false) {
+        if isSourceBankLocked && !force {
+            hint = "🔒 Bộ ảnh nguồn đang khoá cố định. Bấm Mở khoá nếu muốn đổi khuôn mặt khác."
+            return
+        }
         var loaded: [SourceAngleSlot: SourceSlotState] = [:]
         for angle in profile.angles {
             if let slot = SourceAngleSlot(rawValue: angle.slotRaw) {
@@ -1336,13 +1406,19 @@ final class SwapViewModel: ObservableObject {
         videoMetaSummary = ""
         candidates = []
         selectedIDs = []
-        slots = [:]
+        if !isSourceBankLocked {
+            slots = [:]
+            sourcePhotoBank = []
+            harvestedExtraPoses = []
+        }
         customSources = [:]
         outputURL = nil
         phase = .idle
         progress = 0
         progressDetail = ""
-        hint = ""
+        hint = isSourceBankLocked
+            ? "Đã làm mới video (giữ nguyên bộ \(max(sourcePhotoBank.count, slots.count))/40 ảnh đang khoá)."
+            : ""
     }
 
     // MARK: - [17] Live 1-Frame Preview Before Full Render
@@ -1432,6 +1508,7 @@ final class SwapViewModel: ObservableObject {
     // MARK: - v17.1 Persistent Tuning Memory (Auto-saves every slider, toggle, preset & speed mode!)
 
     private struct PersistedTuningSettings: Codable {
+        var hyperSwapVariantRaw: Int?
         var speedModeRaw: Int
         var activePresetRaw: String
         var autoAITuning: Bool
@@ -1494,6 +1571,7 @@ final class SwapViewModel: ObservableObject {
         guard !isRestoringSettings else { return }
         let o = options
         let s = PersistedTuningSettings(
+            hyperSwapVariantRaw: o.hyperSwapVariant.rawValue,
             speedModeRaw: o.speedMode.rawValue,
             activePresetRaw: activePreset.rawValue,
             autoAITuning: autoAITuning,
@@ -1565,6 +1643,7 @@ final class SwapViewModel: ObservableObject {
         defer { isRestoringSettings = false }
 
         var o = SwapOptions()
+        o.hyperSwapVariant = HyperSwapVariant(rawValue: s.hyperSwapVariantRaw ?? 0) ?? .v1a
         o.speedMode = RenderSpeedMode(rawValue: s.speedModeRaw) ?? .balanced
         o.colorMatch = s.colorMatch
         o.detailBoost2x = s.detailBoost2x
