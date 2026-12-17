@@ -442,9 +442,9 @@ struct RootView: View {
     private var sourceAnglesCard: some View {
         let totalCount = max(vm.sourcePhotoBank.count, vm.slots.count)
         return glassSection(
-            title: "Ảnh mặt đa góc (\(totalCount)/40)",
-            badge: "3D \(vm.accuracyPercent)%",
-            badgeColor: vm.accuracyPercent >= 88 ? .green : .cyan
+            title: vm.isSourceBankLocked ? "🔒 Ảnh mặt cố định (\(totalCount)/40)" : "Ảnh mặt đa góc (\(totalCount)/40)",
+            badge: vm.isSourceBankLocked ? "ĐÃ KHOÁ · 3D \(vm.accuracyPercent)%" : "3D \(vm.accuracyPercent)%",
+            badgeColor: vm.isSourceBankLocked ? .orange : (vm.accuracyPercent >= 88 ? .green : .cyan)
         ) {
             // [v28.5] Unified 40-Angle Photo Strip: 5 primary anchor slots + up to 40 uploaded angles + inline "+ Thêm" tile!
             ScrollView(.horizontal, showsIndicators: false) {
@@ -452,6 +452,7 @@ struct RootView: View {
                     ForEach(SourceAngleSlot.allCases) { slot in
                         let st = vm.slots[slot]
                         Button {
+                            guard !vm.isSourceBankLocked else { return }
                             vm.activePickerSlot = slot
                             showImagePicker = true
                         } label: {
@@ -501,16 +502,18 @@ struct RootView: View {
                                     .resizable().scaledToFill()
                                     .frame(width: 60, height: 60)
                                     .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                                Button {
-                                    vm.removeSourcePhotoFromBank(id: item.id)
-                                } label: {
-                                    ZStack {
-                                        Circle().fill(Color.black.opacity(0.75)).frame(width: 18, height: 18)
-                                        FSIcon(kind: .close, size: 9, lineWidth: 2.0).foregroundStyle(.white)
+                                if !vm.isSourceBankLocked {
+                                    Button {
+                                        vm.removeSourcePhotoFromBank(id: item.id)
+                                    } label: {
+                                        ZStack {
+                                            Circle().fill(Color.black.opacity(0.75)).frame(width: 18, height: 18)
+                                            FSIcon(kind: .close, size: 9, lineWidth: 2.0).foregroundStyle(.white)
+                                        }
+                                        .padding(2)
                                     }
-                                    .padding(2)
+                                    .buttonStyle(.plain)
                                 }
-                                .buttonStyle(.plain)
                             }
                             Text(String(format: "#%d %+.0f°", idx + 1, item.yawDeg))
                                 .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
@@ -521,7 +524,7 @@ struct RootView: View {
                     }
 
                     // Inline "+ Thêm" tile to add 1 or many photos (up to 40) from Photos or Files
-                    if vm.sourcePhotoBank.count < 40 {
+                    if !vm.isSourceBankLocked && vm.sourcePhotoBank.count < 40 {
                         Button {
                             showAddAngleSourceMenu = true
                         } label: {
@@ -559,6 +562,50 @@ struct RootView: View {
                 Button("Hủy", role: .cancel) {}
             }
 
+            // [v31.0] Lock/Unlock fixed 40-photo bank bar
+            if totalCount > 0 {
+                HStack(spacing: 8) {
+                    Image(systemName: vm.isSourceBankLocked ? "lock.fill" : "lock.open")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(vm.isSourceBankLocked ? .orange : .cyan)
+                    Text(vm.isSourceBankLocked
+                         ? "Đang giữ cố định \(totalCount)/40 ảnh · Tự nạp khi mở app"
+                         : "Khoá cố định để giữ nguyên \(totalCount)/40 ảnh không bị xoá nhầm")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.85))
+                        .lineLimit(1)
+                    Spacer()
+                    Button {
+                        vm.toggleSourceBankLock()
+                    } label: {
+                        Text(vm.isSourceBankLocked ? "Mở khoá" : "Khoá 40 ảnh")
+                            .font(.system(size: 10.5, weight: .bold))
+                            .foregroundStyle(vm.isSourceBankLocked ? .orange : .cyan)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(
+                                Capsule()
+                                    .fill((vm.isSourceBankLocked ? Color.orange : Color.cyan).opacity(0.16))
+                                    .overlay(
+                                        Capsule().stroke((vm.isSourceBankLocked ? Color.orange : Color.cyan).opacity(0.45), lineWidth: 1)
+                                    )
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill((vm.isSourceBankLocked ? Color.orange : Color.white).opacity(vm.isSourceBankLocked ? 0.10 : 0.04))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .stroke((vm.isSourceBankLocked ? Color.orange : Color.white).opacity(vm.isSourceBankLocked ? 0.35 : 0.10), lineWidth: 1)
+                        )
+                )
+            }
+
+            if !vm.isSourceBankLocked {
             // Quick batch / 1-by-1 upload buttons (Photos Library + Files App) + Clear All
             HStack(spacing: 8) {
                 Button {
@@ -669,6 +716,7 @@ struct RootView: View {
             }
             .buttonStyle(.plain)
             .disabled(vm.isHarvestingSourceVideo)
+            }
         }
     }
 
@@ -969,6 +1017,28 @@ struct RootView: View {
                                 .stroke(Color.cyan.opacity(vm.autoAITuning ? 0.28 : 0.10), lineWidth: 1)
                         )
                 )
+
+                // [v31.0] Dual HyperSwap 1A / 1C Selector (loads only 1 model in RAM per swap)
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("Model ghép mặt (HyperSwap)")
+                            .font(.caption2)
+                            .foregroundStyle(.white.opacity(0.75))
+                        Spacer()
+                        Text(vm.hasDualHyperSwap ? "2 bản · Nạp 1/lần" : vm.activeSwapperName)
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(.cyan.opacity(0.85))
+                    }
+                    Picker("Model ghép mặt", selection: $vm.options.hyperSwapVariant) {
+                        ForEach(HyperSwapVariant.allCases) { variant in
+                            Text(variant.shortTitle).tag(variant)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    Text(vm.options.hyperSwapVariant.subtitle)
+                        .font(.system(size: 10))
+                        .foregroundStyle(.white.opacity(0.62))
+                }
 
                 // v16.4: 3-Level Render Speed Selector (Siêu tốc 3.5× · Cân bằng 2× · Siêu nét 512)
                 VStack(alignment: .leading, spacing: 4) {
