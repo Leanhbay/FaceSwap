@@ -169,25 +169,27 @@ final class HyperSwapper {
     private var sourceArray: MLMultiArray
     private let emap: [Float]?
     let isReSwapper: Bool
+    let variant: HyperSwapVariant
 
-    var displayName: String { isReSwapper ? "ReSwapper 256" : "HyperSwap 256" }
+    var displayName: String { isReSwapper ? "ReSwapper 256" : variant.badgeName }
 
-    /// v16.4 Factory: prefers ReSwapper 256 (InSwapper-lineage 256x256 + emap) for superior identity & expression lock,
-    /// seamlessly falling back to HyperSwap 1A 256 if ReSwapper is absent.
-    /// [v21.7] Prefer HyperSwap 1A 256 (pure FP16) for straight eyes + smooth crisp skin; fallback to ReSwapper 256.
-    static func makeBestAvailable() -> HyperSwapper? {
-        if let hURL = FaceModels.hyperSwapper,
-           let hs = try? HyperSwapper(url: hURL, emapURL: nil) {
-            return hs
+    /// [v31.0] Loads ONLY the single selected HyperSwap variant (1A or 1C) into RAM, with graceful fallback.
+    static func makeBestAvailable(variant: HyperSwapVariant = .v1a) -> HyperSwapper? {
+        if let hURL = FaceModels.hyperSwapURL(for: variant) {
+            let resolvedVariant: HyperSwapVariant = (hURL == FaceModels.hyperSwapper1C) ? .v1c : .v1a
+            if let hs = try? HyperSwapper(url: hURL, emapURL: nil, variant: resolvedVariant) {
+                return hs
+            }
         }
         if let rURL = FaceModels.reSwapper, let eURL = FaceModels.emap,
-           let rs = try? HyperSwapper(url: rURL, emapURL: eURL) {
+           let rs = try? HyperSwapper(url: rURL, emapURL: eURL, variant: .v1a) {
             return rs
         }
         return nil
     }
 
-    init(url: URL, emapURL: URL? = nil) throws {
+    init(url: URL, emapURL: URL? = nil, variant: HyperSwapVariant = .v1a) throws {
+        self.variant = variant
         do {
             model = try BackgroundSafeMLModel(url: url, foregroundUnits: .all) // v19.1 Turbo-ANE: unlocks 16-core Neural Engine
         } catch {

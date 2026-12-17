@@ -72,6 +72,7 @@ enum RenderSpeedMode: Int, CaseIterable, Identifiable {
 }
 
 struct SwapOptions {
+    var hyperSwapVariant: HyperSwapVariant = .v1a
     var speedMode: RenderSpeedMode = .balanced
     var colorMatch: Bool = true
     var detailBoost2x: Bool = false      // v13.1 Turbo Realism: 1-pass 256px VFX + Face-Only SPAN x4 (6x faster, zero 4-tile seam!)
@@ -638,10 +639,10 @@ final class VideoPipeline {
         let outW = max(2, Int((baseW * scale).rounded()) & ~1)
         let outH = max(2, Int((baseH * scale).rounded()) & ~1)
 
-        progress(PipelineProgress(fraction: 0.01, currentFrame: 0, totalFrames: 1, etaSeconds: nil, thermalWarning: false, stageLabel: "Đang nạp model HyperSwap…"))
+        progress(PipelineProgress(fraction: 0.01, currentFrame: 0, totalFrames: 1, etaSeconds: nil, thermalWarning: false, stageLabel: "Đang nạp \(options.hyperSwapVariant.badgeName)…"))
 
-        // Load LiveFaceCam HyperSwap 256 (preferred) or InSwapper 128 fallback
-        let hyperSwapper: HyperSwapper? = HyperSwapper.makeBestAvailable()
+        // [v31.0] Load ONLY the user-selected HyperSwap variant (1A or 1C) into RAM
+        let hyperSwapper: HyperSwapper? = HyperSwapper.makeBestAvailable(variant: options.hyperSwapVariant)
         let classicSwapper: FaceSwapper? = (hyperSwapper == nil)
             ? (try? FaceSwapper(swapperURL: try req(FaceModels.swapper, "inswapper"), emapURL: try req(FaceModels.emap, "emap.bin")))
             : nil

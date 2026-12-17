@@ -16,6 +16,35 @@ enum ModelError: LocalizedError {
     }
 }
 
+/// [v31.0] Selectable HyperSwap 256 variant (only 1 model is loaded in RAM at any time).
+enum HyperSwapVariant: Int, CaseIterable, Identifiable {
+    case v1a = 0
+    case v1c = 1
+
+    var id: Int { rawValue }
+
+    var shortTitle: String {
+        switch self {
+        case .v1a: return "1A · Tự nhiên"
+        case .v1c: return "1C · Giống nhất"
+        }
+    }
+
+    var badgeName: String {
+        switch self {
+        case .v1a: return "HyperSwap 1A"
+        case .v1c: return "HyperSwap 1C"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .v1a: return "Tách tóc/vật che, giữ trang điểm & chuyển động mượt nhất"
+        case .v1c: return "Bám nét mắt, mũi, phom xương ảnh nguồn tối đa"
+        }
+    }
+}
+
 /// Locates the converted Core ML models inside the app bundle.
 enum FaceModels {
     static func url(_ name: String) -> URL? {
@@ -25,7 +54,17 @@ enum FaceModels {
 
     static var reSwapper: URL? { url("reswapper_256") }
     static var hasReSwapper: Bool { reSwapper != nil && emap != nil }
-    static var hyperSwapper: URL? { url("hyperswap_256") }
+    static var hyperSwapper: URL? { url("hyperswap_256") ?? url("hyperswap_1a_256") }
+    static var hyperSwapper1C: URL? { url("hyperswap_1c_256") }
+    static var hasHyperSwap1C: Bool { hyperSwapper1C != nil }
+    static var hasDualHyperSwap: Bool { hyperSwapper != nil && hyperSwapper1C != nil }
+
+    static func hyperSwapURL(for variant: HyperSwapVariant) -> URL? {
+        switch variant {
+        case .v1a: return hyperSwapper ?? hyperSwapper1C
+        case .v1c: return hyperSwapper1C ?? hyperSwapper
+        }
+    }
     static var swapper: URL? { url("inswapper") }
     static var recognizer: URL? { url("w600k_r50") }
     static var scrfdDetector: URL? { url("scrfd_10g") }
@@ -60,15 +99,15 @@ enum FaceModels {
     static var hasExpressionRestorer: Bool { lpFeature != nil && lpMotion != nil && lpGenerator != nil }
     static var hasFrameEnhancer: Bool { frameEnhancerSpan != nil || frameEnhancerESRGAN != nil }
 
-    static var hasHyperSwap: Bool { hasReSwapper || hyperSwapper != nil }
+    static var hasHyperSwap: Bool { hasReSwapper || hyperSwapper != nil || hyperSwapper1C != nil }
     static var isReady: Bool {
-        recognizer != nil && (hasReSwapper || hyperSwapper != nil || (swapper != nil && emap != nil))
+        recognizer != nil && (hasReSwapper || hyperSwapper != nil || hyperSwapper1C != nil || (swapper != nil && emap != nil))
     }
 
     static var missingList: [String] {
         var m: [String] = []
         if recognizer == nil { m.append("w600k_r50.mlmodelc") }
-        if !hasReSwapper && hyperSwapper == nil && (swapper == nil || emap == nil) {
+        if !hasReSwapper && hyperSwapper == nil && hyperSwapper1C == nil && (swapper == nil || emap == nil) {
             m.append("reswapper_256.mlmodelc")
         }
         return m

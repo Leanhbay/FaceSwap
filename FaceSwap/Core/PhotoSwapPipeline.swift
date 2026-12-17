@@ -20,7 +20,7 @@ final class PhotoSwapPipeline {
         let faces = try detector.detectWithAutoRotation(in: buffer, tracked: false, allowRotation: options.autoRotation)
         guard !faces.isEmpty else { throw ModelError.badIO("no face in target photo") }
 
-        let hyperSwapper: HyperSwapper? = HyperSwapper.makeBestAvailable()
+        let hyperSwapper: HyperSwapper? = HyperSwapper.makeBestAvailable(variant: options.hyperSwapVariant)
         let classicSwapper: FaceSwapper? = (hyperSwapper == nil)
             ? {
                 guard let sURL = FaceModels.swapper, let eURL = FaceModels.emap else { return nil }
