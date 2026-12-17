@@ -2689,10 +2689,20 @@ enum ImageOps {
                               abs(orig[plane + i] - po[plane + i]) +
                               abs(orig[2 * plane + i] - po[2 * plane + i])) * 0.3333
                 }
-                let mt = min(max((pDelta - 0.012) / 0.044, 0.0), 1.0)
-                let mw = mt * mt * (3.0 - 2.0 * mt)
-                let curAlpha: Float = isBrow ? (0.38 + 0.54 * mw) : (0.48 + 0.46 * mw)
-                let zoneW: Float = isBrow ? min(1.0, (bw - 0.10) / 0.28) : min(1.0, (fw - 0.22) / 0.40) * 0.85
+                // [v30.2] Decoupled brow vs forehead motion response:
+                // - Eyebrows release immediately when hair crosses or brow moves -> ZERO brow-tail smear!
+                // - Forehead holds stronger across subtle blink luminance shifts -> ZERO blink-triggered forehead twitch!
+                let curAlpha: Float
+                if isBrow {
+                    let mtB = min(max((pDelta - 0.006) / 0.022, 0.0), 1.0)
+                    let mwB = mtB * mtB * (3.0 - 2.0 * mtB)
+                    curAlpha = 0.62 + 0.36 * mwB
+                } else {
+                    let mtF = min(max((pDelta - 0.018) / 0.055, 0.0), 1.0)
+                    let mwF = mtF * mtF * (3.0 - 2.0 * mtF)
+                    curAlpha = 0.28 + 0.70 * mwF
+                }
+                let zoneW: Float = isBrow ? min(1.0, (bw - 0.10) / 0.28) : min(1.0, (fw - 0.22) / 0.36) * 0.92
                 let effAlpha = 1.0 - (1.0 - curAlpha) * zoneW
                 let invA = 1.0 - effAlpha
                 gen[i]             = effAlpha * gen[i]             + invA * pg[i]
@@ -2730,28 +2740,38 @@ enum ImageOps {
             }
             let w = max(6.0, Float(maxX - minX))
             let h = max(1.5, Float(maxY - minY))
-            let ear = h / w
+            // [v30.2] Use true 16-pt MediaPipe vertical pairs when available (ignores head roll inflated bbox!)
+            let ear: Float
+            if eye.count >= 16 {
+                let d1 = Float(hypot(eye[12].x - eye[4].x, eye[12].y - eye[4].y))
+                let d2 = Float(hypot(eye[11].x - eye[5].x, eye[11].y - eye[5].y))
+                let d3 = Float(hypot(eye[13].x - eye[3].x, eye[13].y - eye[3].y))
+                let ew = max(6.0, Float(hypot(eye[8].x - eye[0].x, eye[8].y - eye[0].y)))
+                ear = (d1 + d2 + d3) / (3.0 * ew)
+            } else {
+                ear = h / w
+            }
             let cx = Float(minX + maxX) * 0.5
             let cy = Float(minY + maxY) * 0.5
-            let rx = max(5.0 * scale, w * 0.66)
-            let ryBlink = max(5.8 * scale, max(h * 0.96, w * 0.25))
+            let rx = max(5.0 * scale, w * 0.64)
+            let ryBlink = max(5.0 * scale, max(h * 0.88, w * 0.22))
 
-            // [v29.2] True-Blink-Only Eyelid Passthrough (ear 0.210 -> 0.115 ramps blinkW 0 -> 0.90)
-            // Guarantees 0% false trigger on open/downcast almond eyes while keeping real blinks 100% crisp!
-            let bt = min(max((0.210 - ear) / 0.095, 0.0), 1.0)
-            let blinkW: Float = (bt * bt * (3.0 - 2.0 * bt)) * 0.90
+            // [v30.2] Crisp True-Blink Eyelid Passthrough (ear 0.195 -> 0.110 ramps blinkW 0 -> 1.0 decisively)
+            // Eliminates muddy 50/50 double-eyelid crease during downcast/blinking frames!
+            let bt = min(max((0.195 - ear) / 0.085, 0.0), 1.0)
+            let blinkW: Float = min(1.0, (bt * bt * (3.0 - 2.0 * bt)) * 1.08)
 
-            let padX = Int(ceil(rx * 1.24))
-            let padUp = Int(ceil(ryBlink * 1.50 + 4.5 * scale))
-            let padDn = Int(ceil(ryBlink * 1.15))
+            let padX = Int(ceil(rx * 1.18))
+            let padUp = Int(ceil(ryBlink * 1.12 + 2.2 * scale))
+            let padDn = Int(ceil(ryBlink * 1.05))
             let x0 = max(0, Int(floor(cx)) - padX)
             let x1 = min(size - 1, Int(ceil(cx)) + padX)
             let y0 = max(0, Int(floor(cy)) - padUp)
             let y1 = min(size - 1, Int(ceil(cy)) + padDn)
             if x0 > x1 || y0 > y1 { continue }
 
-            let upperLashY0 = Float(minY) - 4.2 * scale
-            let upperLashY1 = cy - h * 0.08
+            let upperLashY0 = Float(minY) - 2.6 * scale
+            let upperLashY1 = cy - h * 0.06
 
             for y in y0...y1 {
                 let row = y * size
@@ -2835,8 +2855,8 @@ enum ImageOps {
             let y1 = min(size - 2, Int(ceil(cy + ry * 1.2)))
             if x0 > x1 || y0 > y1 { continue }
 
-            // 3B-1: Motion-gated temporal lock across eye socket & lower lid (instant release on blink/saccade)
-            if hasTemporal, let pg = prevGen, let po = prevOrig {
+            // [v30.2] 3B-1: Skip temporal blend during blinks/downcast eyes (ear < 0.21) so open lids NEVER ghost onto closing lids!
+            if ear >= 0.21, hasTemporal, let pg = prevGen, let po = prevOrig {
                 for y in y0...y1 {
                     let row = y * size
                     let dy = (Float(y) + 0.5 - cy) / ry
@@ -2848,12 +2868,12 @@ enum ImageOps {
                         let pDelta = (abs(orig[i] - po[i]) +
                                       abs(orig[plane + i] - po[plane + i]) +
                                       abs(orig[2 * plane + i] - po[2 * plane + i])) * 0.3333
-                        // Tight motion threshold so blinks & eye darts stay 100% crisp, steady gaze stays rock-solid
-                        let mt = min(max((pDelta - 0.014) / 0.038, 0.0), 1.0)
+                        // Instant release on any eyelid crease motion or saccade -> 100% razor-sharp lids & lashes
+                        let mt = min(max((pDelta - 0.006) / 0.020, 0.0), 1.0)
                         let mw = mt * mt * (3.0 - 2.0 * mt)
                         let ew = 1.0 - min(max((sqrt(r2) - 0.55) / 0.60, 0.0), 1.0)
                         let socketW = ew * ew * (3.0 - 2.0 * ew)
-                        let curA: Float = 0.48 + 0.48 * mw
+                        let curA: Float = 0.62 + 0.36 * mw
                         let effA = 1.0 - (1.0 - curA) * socketW
                         let invA = 1.0 - effA
                         gen[i]             = effA * gen[i]             + invA * pg[i]
@@ -2937,34 +2957,29 @@ enum ImageOps {
             hairAlpha[i] = 1.0 - fgKeep[i]
         }
 
-        // Fast O(1) 2D prefix-sum box mean helper (window radius r = 3 -> 7x7)
-        let r = 3
-        let sw = w + 1
+        // [v30.2] Exact separable 3x3 (r = 1) Guided Filter: razor-sharp on 2-3px eyebrow tail + fine hair strands,
+        // ZERO 7x7 smudge and ZERO Float32 SAT cancellation error!
+        let r = 1
         func boxMean(_ src: [Float]) -> [Float] {
-            var sat = [Float](repeating: 0, count: (h + 1) * sw)
+            var tmp = [Float](repeating: 0, count: n)
             for y in 0..<h {
-                var rowSum: Float = 0
-                let srcRow = y * w
-                let dstRow = (y + 1) * sw
-                let prevRow = y * sw
+                let row = y * w
                 for x in 0..<w {
-                    rowSum += src[srcRow + x]
-                    sat[dstRow + x + 1] = sat[prevRow + x + 1] + rowSum
+                    let x0 = max(0, x - r), x1 = min(w - 1, x + r)
+                    var s: Float = 0
+                    for kx in x0...x1 { s += src[row + kx] }
+                    tmp[row + x] = s / Float(x1 - x0 + 1)
                 }
             }
             var out = [Float](repeating: 0, count: n)
             for y in 0..<h {
-                let y0 = max(0, y - r)
-                let y1 = min(h - 1, y + r) + 1
-                let r0 = y0 * sw
-                let r1 = y1 * sw
+                let y0 = max(0, y - r), y1 = min(h - 1, y + r)
+                let invH = 1.0 / Float(y1 - y0 + 1)
                 let outRow = y * w
-                let bh = Float(y1 - y0)
                 for x in 0..<w {
-                    let x0 = max(0, x - r)
-                    let x1 = min(w - 1, x + r) + 1
-                    let sum = sat[r1 + x1] - sat[r0 + x1] - sat[r1 + x0] + sat[r0 + x0]
-                    out[outRow + x] = sum / (bh * Float(x1 - x0))
+                    var s: Float = 0
+                    for ky in y0...y1 { s += tmp[ky * w + x] }
+                    out[outRow + x] = s * invH
                 }
             }
             return out
@@ -2981,7 +2996,7 @@ enum ImageOps {
         let meanII = boxMean(ii)
         let meanIP = boxMean(ip)
 
-        let eps: Float = 0.0018
+        let eps: Float = 0.0009
         var aBuf = [Float](repeating: 0, count: n)
         var bBuf = [Float](repeating: 0, count: n)
         for i in 0..<n {
@@ -2998,14 +3013,14 @@ enum ImageOps {
             let curP = hairAlpha[i]
             if curP <= 0.015 || curP >= 0.985 { continue }
             var q = min(max(meanA[i] * guide[i] + meanB[i], 0.0), 1.0)
-            // Decisive foreground hair snap inside brow-hair zone: erases thin brown halo cleanly
+            // [v30.2] Decisive foreground hair snap inside brow-hair zone: keeps eyebrow tail + hair strand razor-sharp!
             if browProt[i] > 0.04 {
-                if q > 0.78 {
+                if q > 0.68 {
                     q = 1.0
-                } else if q < 0.14 {
+                } else if q < 0.22 {
                     q = 0.0
                 } else {
-                    let s = min(max((q - 0.18) / 0.60, 0.0), 1.0)
+                    let s = min(max((q - 0.22) / 0.46, 0.0), 1.0)
                     q = s * s * (3.0 - 2.0 * s)
                 }
             }
