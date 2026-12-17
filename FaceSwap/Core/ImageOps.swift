@@ -2518,7 +2518,7 @@ enum ImageOps {
         }
     }
 
-    // MARK: - [v29.0] 5-Layer Independent Feature Compositing (Skin / Brow / Eye-Blink / Lip / Hair)
+    // MARK: - [v29.1] 7-Layer Independent Feature Compositing (Skin / 3D-Brow / Eyelid-Lash / EyeSocket-Iris / Nose / Lip / 7x7-Guided-Hair)
 
     /// Computes Eye Aspect Ratio (height / width) from a FaceMesh or Vision eye contour polygon.
     static func computeEyeAspectRatio(points: [CGPoint]) -> Float {
@@ -2536,9 +2536,9 @@ enum ImageOps {
         return h / w
     }
 
-    /// Layer 2 — Dedicated Eyebrow Temporal Lock:
-    /// Stabilizes swapped eyebrow pixels independently from skin optical flow & hair occlusion
-    /// so eyebrows stay rock-solid without shimmering or double-brow vibration.
+    /// Layer 2 — Dedicated 3D-Anchored Eyebrow Temporal Lock:
+    /// Stabilizes swapped eyebrow pixels across BOTH Dual-Parser and 3D FaceMesh-478 eyebrow-tail boxes
+    /// independently from skin optical flow & hair occlusion so brows never shimmer or double.
     static func applyLayer2EyebrowTemporalLock(
         orig: [Float],
         prevOrig: [Float]?,
@@ -2559,17 +2559,17 @@ enum ImageOps {
             for x in 0..<size {
                 let i = row + x
                 let bw = bm[i]
-                if bw <= 0.12 { continue }
+                if bw <= 0.10 { continue }
                 var pDelta: Float = 0.0
                 if hasPrevOrig, let po = prevOrig {
                     pDelta = (abs(orig[i] - po[i]) +
                               abs(orig[plane + i] - po[plane + i]) +
                               abs(orig[2 * plane + i] - po[2 * plane + i])) * 0.3333
                 }
-                let mt = min(max((pDelta - 0.014) / 0.045, 0.0), 1.0)
+                let mt = min(max((pDelta - 0.012) / 0.044, 0.0), 1.0)
                 let mw = mt * mt * (3.0 - 2.0 * mt)
-                let curAlpha: Float = 0.42 + 0.50 * mw
-                let effAlpha = 1.0 - (1.0 - curAlpha) * min(1.0, (bw - 0.12) / 0.30)
+                let curAlpha: Float = 0.38 + 0.54 * mw
+                let effAlpha = 1.0 - (1.0 - curAlpha) * min(1.0, (bw - 0.10) / 0.28)
                 let invA = 1.0 - effAlpha
                 gen[i]             = effAlpha * gen[i]             + invA * pg[i]
                 gen[plane + i]     = effAlpha * gen[plane + i]     + invA * pg[plane + i]
@@ -2578,11 +2578,10 @@ enum ImageOps {
         }
     }
 
-    /// Layer 3 — Blink-Aware Dynamic Eye & Upper-Lash Layer:
-    /// 3A: When blinking / closing eyes (EAR < 0.235), smoothly carves finalMask so native 1080p eyelids &
-    ///     curled lashes pass through with zero polygonal pupil distortion or smeared lashes.
-    /// 3B: When eyes are open, protects ultra-thin dark upper lash-line crispness while keeping 100% of
-    ///     the swapped iris & sclera intact.
+    /// Layer 3A — Blink-Aware Eyelid Crease & Upper-Lash Ring Layer (decoupled from inner iris):
+    /// - Expanded blink range (EAR 0.285 -> 0.135) keeps half-open / transitional blink frames (e.g. f113)
+    ///   100% crisp with native 1080p curled eyelashes & smooth eyelid fold.
+    /// - Protects open-eye upper lash-line crispness during glances while preserving 100% of swapped iris & sclera.
     static func applyLayer3BlinkAndLashLayer(
         orig: [Float],
         gen: [Float],
@@ -2610,15 +2609,15 @@ enum ImageOps {
             let ear = h / w
             let cx = Float(minX + maxX) * 0.5
             let cy = Float(minY + maxY) * 0.5
-            let rx = max(5.0 * scale, w * 0.64)
-            let ryBlink = max(5.5 * scale, max(h * 0.92, w * 0.24))
+            let rx = max(5.0 * scale, w * 0.66)
+            let ryBlink = max(5.8 * scale, max(h * 0.96, w * 0.25))
 
-            // 3A: Blink eyelid passthrough (ear 0.235 -> 0.125 ramps blinkW 0 -> 0.88)
-            let bt = min(max((0.235 - ear) / 0.110, 0.0), 1.0)
-            let blinkW: Float = (bt * bt * (3.0 - 2.0 * bt)) * 0.88
+            // 3A-1: Expanded Blink Eyelid Passthrough (ear 0.285 -> 0.135 ramps blinkW 0 -> 0.92)
+            let bt = min(max((0.285 - ear) / 0.150, 0.0), 1.0)
+            let blinkW: Float = (bt * bt * (3.0 - 2.0 * bt)) * 0.92
 
-            let padX = Int(ceil(rx * 1.20))
-            let padUp = Int(ceil(ryBlink * 1.45 + 4.0 * scale))
+            let padX = Int(ceil(rx * 1.24))
+            let padUp = Int(ceil(ryBlink * 1.50 + 4.5 * scale))
             let padDn = Int(ceil(ryBlink * 1.15))
             let x0 = max(0, Int(floor(cx)) - padX)
             let x1 = min(size - 1, Int(ceil(cx)) + padX)
@@ -2626,8 +2625,8 @@ enum ImageOps {
             let y1 = min(size - 1, Int(ceil(cy)) + padDn)
             if x0 > x1 || y0 > y1 { continue }
 
-            let upperLashY0 = Float(minY) - 3.6 * scale
-            let upperLashY1 = cy - h * 0.10
+            let upperLashY0 = Float(minY) - 4.2 * scale
+            let upperLashY1 = cy - h * 0.08
 
             for y in y0...y1 {
                 let row = y * size
@@ -2640,40 +2639,158 @@ enum ImageOps {
                     let r2 = dxNorm * dxNorm + dyNorm * dyNorm
 
                     var carve: Float = 0.0
-                    // Sub-layer 3A: Blinking eyelid & curled lash passthrough
-                    if blinkW > 0.01 && r2 < 1.35 {
-                        let ew = 1.0 - min(max((sqrt(r2) - 0.52) / 0.64, 0.0), 1.0)
+                    if blinkW > 0.01 && r2 < 1.38 {
+                        let ew = 1.0 - min(max((sqrt(r2) - 0.50) / 0.67, 0.0), 1.0)
                         let eSmooth = ew * ew * (3.0 - 2.0 * ew)
                         carve = max(carve, blinkW * eSmooth)
                     }
 
-                    // Sub-layer 3B: Open-eye upper lash-line crispness protection (dark lashes only, never sclera/iris)
-                    if fy >= upperLashY0 && fy <= upperLashY1 && abs(dxNorm) <= 1.02 {
+                    // 3A-2: Open/glancing upper lash-line & eyeliner ring crispness protection (dark lashes only)
+                    if fy >= upperLashY0 && fy <= upperLashY1 && abs(dxNorm) <= 1.08 {
                         let oLum = 0.299 * orig[i] + 0.587 * orig[plane + i] + 0.114 * orig[2 * plane + i]
                         let gLum = 0.299 * gen[i]  + 0.587 * gen[plane + i]  + 0.114 * gen[2 * plane + i]
                         let darkExcess = gLum - oLum
-                        if oLum < 0.30 && darkExcess > 0.055 {
-                            let lt = min(max((darkExcess - 0.055) / 0.14, 0.0), 1.0)
-                            let xFade = 1.0 - min(max((abs(dxNorm) - 0.72) / 0.30, 0.0), 1.0)
+                        if oLum < 0.34 && darkExcess > 0.042 {
+                            let lt = min(max((darkExcess - 0.042) / 0.13, 0.0), 1.0)
+                            let xFade = 1.0 - min(max((abs(dxNorm) - 0.76) / 0.32, 0.0), 1.0)
                             let yMid = (upperLashY0 + upperLashY1) * 0.5
-                            let yHalf = max(1.5, (upperLashY1 - upperLashY0) * 0.5)
-                            let yFade = 1.0 - min(max((abs(fy - yMid) / yHalf - 0.35) / 0.65, 0.0), 1.0)
-                            let lashCarve = (lt * lt * (3.0 - 2.0 * lt)) * xFade * yFade * 0.46
+                            let yHalf = max(1.6, (upperLashY1 - upperLashY0) * 0.5)
+                            let yFade = 1.0 - min(max((abs(fy - yMid) / yHalf - 0.38) / 0.62, 0.0), 1.0)
+                            let lashCarve = (lt * lt * (3.0 - 2.0 * lt)) * xFade * yFade * 0.62
                             carve = max(carve, lashCarve)
                         }
                     }
 
                     if carve > 0.005 {
-                        finalMask[i] *= (1.0 - min(0.92, carve))
+                        finalMask[i] *= (1.0 - min(0.94, carve))
                     }
                 }
             }
         }
     }
 
-    /// Layer 5 — Edge-Guided Foreground Hair Over-Compositing:
-    /// Refines the upper-face hair/eyebrow alpha matte using a fast 3x3 Guided Filter (guide = orig luma)
-    /// so thin bangs strands crossing eyebrows snap razor-tight onto real hair edges with zero smudged notch.
+    /// Layer 3B — Dedicated Eye-Socket Temporal Lock + Pupil-Rim Anti-Polygon Smooth:
+    /// Reduces frame-to-frame eye jitter down to native video stability without blink ghosting
+    /// (motion-gated on orig) and gently rounds jagged oblique-angle pupil rims while keeping catchlights crisp.
+    static func applyLayer3BEyeSocketAndIrisStabilizer(
+        orig: [Float],
+        prevOrig: [Float]?,
+        gen: inout [Float],
+        prevGen: [Float]?,
+        size: Int,
+        leftEye: [CGPoint],
+        rightEye: [CGPoint]
+    ) {
+        let plane = size * size
+        guard orig.count == plane * 3, gen.count == plane * 3 else { return }
+        let hasTemporal = (prevGen != nil && prevGen!.count == plane * 3 && prevOrig != nil && prevOrig!.count == plane * 3)
+        let scale = Float(size) / 512.0
+
+        for eye in [leftEye, rightEye] {
+            guard eye.count >= 4 else { continue }
+            var minX = CGFloat.greatestFiniteMagnitude, maxX = -CGFloat.greatestFiniteMagnitude
+            var minY = CGFloat.greatestFiniteMagnitude, maxY = -CGFloat.greatestFiniteMagnitude
+            for p in eye {
+                if p.x < minX { minX = p.x }
+                if p.x > maxX { maxX = p.x }
+                if p.y < minY { minY = p.y }
+                if p.y > maxY { maxY = p.y }
+            }
+            let w = max(6.0, Float(maxX - minX))
+            let h = max(1.5, Float(maxY - minY))
+            let ear = h / w
+            let cx = Float(minX + maxX) * 0.5
+            let cy = Float(minY + maxY) * 0.5
+            let rx = max(6.0 * scale, w * 0.78)
+            let ry = max(5.5 * scale, max(h * 1.15, w * 0.34))
+
+            let x0 = max(1, Int(floor(cx - rx * 1.2)))
+            let x1 = min(size - 2, Int(ceil(cx + rx * 1.2)))
+            let y0 = max(1, Int(floor(cy - ry * 1.2)))
+            let y1 = min(size - 2, Int(ceil(cy + ry * 1.2)))
+            if x0 > x1 || y0 > y1 { continue }
+
+            // 3B-1: Motion-gated temporal lock across eye socket & lower lid (instant release on blink/saccade)
+            if hasTemporal, let pg = prevGen, let po = prevOrig {
+                for y in y0...y1 {
+                    let row = y * size
+                    let dy = (Float(y) + 0.5 - cy) / ry
+                    for x in x0...x1 {
+                        let dx = (Float(x) + 0.5 - cx) / rx
+                        let r2 = dx * dx + dy * dy
+                        if r2 >= 1.35 { continue }
+                        let i = row + x
+                        let pDelta = (abs(orig[i] - po[i]) +
+                                      abs(orig[plane + i] - po[plane + i]) +
+                                      abs(orig[2 * plane + i] - po[2 * plane + i])) * 0.3333
+                        // Tight motion threshold so blinks & eye darts stay 100% crisp, steady gaze stays rock-solid
+                        let mt = min(max((pDelta - 0.014) / 0.038, 0.0), 1.0)
+                        let mw = mt * mt * (3.0 - 2.0 * mt)
+                        let ew = 1.0 - min(max((sqrt(r2) - 0.55) / 0.60, 0.0), 1.0)
+                        let socketW = ew * ew * (3.0 - 2.0 * ew)
+                        let curA: Float = 0.48 + 0.48 * mw
+                        let effA = 1.0 - (1.0 - curA) * socketW
+                        let invA = 1.0 - effA
+                        gen[i]             = effA * gen[i]             + invA * pg[i]
+                        gen[plane + i]     = effA * gen[plane + i]     + invA * pg[plane + i]
+                        gen[2 * plane + i] = effA * gen[2 * plane + i] + invA * pg[2 * plane + i]
+                    }
+                }
+            }
+
+            // 3B-2: Gentle anti-polygon pupil-rim anti-aliasing on open eyes (protects bright catchlights!)
+            if ear >= 0.21 {
+                let irx = max(3.0, w * 0.42)
+                let iry = max(2.5, h * 0.56)
+                let ix0 = max(1, Int(floor(cx - irx)))
+                let ix1 = min(size - 2, Int(ceil(cx + irx)))
+                let iy0 = max(1, Int(floor(cy - iry)))
+                let iy1 = min(size - 2, Int(ceil(cy + iry)))
+                if ix0 <= ix1 && iy0 <= iy1 {
+                    let bw = ix1 - ix0 + 1
+                    let bh = iy1 - iy0 + 1
+                    var tmpR = [Float](repeating: 0, count: bw * bh)
+                    var tmpG = [Float](repeating: 0, count: bw * bh)
+                    var tmpB = [Float](repeating: 0, count: bw * bh)
+                    for ly in 0..<bh {
+                        let y = iy0 + ly
+                        let ym = (y - 1) * size, yRow = y * size, yp = (y + 1) * size
+                        for lx in 0..<bw {
+                            let x = ix0 + lx
+                            let idx = yRow + x
+                            let cR = gen[idx], cG = gen[plane + idx], cB = gen[2 * plane + idx]
+                            let lum = 0.299 * cR + 0.587 * cG + 0.114 * cB
+                            // Never soften bright white specular catchlights (lum > 0.55)
+                            if lum > 0.55 {
+                                tmpR[ly * bw + lx] = cR; tmpG[ly * bw + lx] = cG; tmpB[ly * bw + lx] = cB
+                                continue
+                            }
+                            let avgR = (gen[ym + x] + gen[yp + x] + gen[yRow + x - 1] + gen[yRow + x + 1] + cR * 4.0) * 0.125
+                            let avgG = (gen[plane + ym + x] + gen[plane + yp + x] + gen[plane + yRow + x - 1] + gen[plane + yRow + x + 1] + cG * 4.0) * 0.125
+                            let avgB = (gen[2 * plane + ym + x] + gen[2 * plane + yp + x] + gen[2 * plane + yRow + x - 1] + gen[2 * plane + yRow + x + 1] + cB * 4.0) * 0.125
+                            let wAA: Float = 0.24
+                            tmpR[ly * bw + lx] = cR * (1.0 - wAA) + avgR * wAA
+                            tmpG[ly * bw + lx] = cG * (1.0 - wAA) + avgG * wAA
+                            tmpB[ly * bw + lx] = cB * (1.0 - wAA) + avgB * wAA
+                        }
+                    }
+                    for ly in 0..<bh {
+                        let row = (iy0 + ly) * size
+                        for lx in 0..<bw {
+                            let idx = row + ix0 + lx
+                            gen[idx]             = tmpR[ly * bw + lx]
+                            gen[plane + idx]     = tmpG[ly * bw + lx]
+                            gen[2 * plane + idx] = tmpB[ly * bw + lx]
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Layer 6 — Multi-Scale 7x7 (r=3) Integral-Image Guided Foreground Hair Over-Compositing:
+    /// Uses O(1) prefix-sum box filters so a full 7x7 guided window runs even faster than 3x3 while
+    /// snapping both thick bangs and fine 2px wispy hair strands razor-tight onto real strand edges.
     static func applyLayer5GuidedHairOverComposite(
         orig: [Float],
         fgKeep: inout [Float],
@@ -2683,9 +2800,11 @@ enum ImageOps {
         let plane = size * size
         guard orig.count == plane * 3, fgKeep.count == plane, browProt.count == plane else { return }
         let bandH = min(size, Int(Float(size) * 0.46))
-        guard bandH > 6 else { return }
+        guard bandH > 10 else { return }
 
-        let n = bandH * size
+        let w = size
+        let h = bandH
+        let n = w * h
         var guide = [Float](repeating: 0, count: n)
         var hairAlpha = [Float](repeating: 0, count: n)
         for i in 0..<n {
@@ -2693,64 +2812,79 @@ enum ImageOps {
             hairAlpha[i] = 1.0 - fgKeep[i]
         }
 
-        // Fast 3x3 local linear Guided Filter (He et al.): q = a * I + b
+        // Fast O(1) 2D prefix-sum box mean helper (window radius r = 3 -> 7x7)
+        let r = 3
+        let sw = w + 1
+        func boxMean(_ src: [Float]) -> [Float] {
+            var sat = [Float](repeating: 0, count: (h + 1) * sw)
+            for y in 0..<h {
+                var rowSum: Float = 0
+                let srcRow = y * w
+                let dstRow = (y + 1) * sw
+                let prevRow = y * sw
+                for x in 0..<w {
+                    rowSum += src[srcRow + x]
+                    sat[dstRow + x + 1] = sat[prevRow + x + 1] + rowSum
+                }
+            }
+            var out = [Float](repeating: 0, count: n)
+            for y in 0..<h {
+                let y0 = max(0, y - r)
+                let y1 = min(h - 1, y + r) + 1
+                let r0 = y0 * sw
+                let r1 = y1 * sw
+                let outRow = y * w
+                let bh = Float(y1 - y0)
+                for x in 0..<w {
+                    let x0 = max(0, x - r)
+                    let x1 = min(w - 1, x + r) + 1
+                    let sum = sat[r1 + x1] - sat[r0 + x1] - sat[r1 + x0] + sat[r0 + x0]
+                    out[outRow + x] = sum / (bh * Float(x1 - x0))
+                }
+            }
+            return out
+        }
+
+        var ii = [Float](repeating: 0, count: n)
+        var ip = [Float](repeating: 0, count: n)
+        for i in 0..<n {
+            ii[i] = guide[i] * guide[i]
+            ip[i] = guide[i] * hairAlpha[i]
+        }
+        let meanI = boxMean(guide)
+        let meanP = boxMean(hairAlpha)
+        let meanII = boxMean(ii)
+        let meanIP = boxMean(ip)
+
+        let eps: Float = 0.0018
         var aBuf = [Float](repeating: 0, count: n)
         var bBuf = [Float](repeating: 0, count: n)
-        let eps: Float = 0.0022
-        let inv9: Float = 1.0 / 9.0
-
-        for y in 1..<(bandH - 1) {
-            let ym = (y - 1) * size
-            let y0 = y * size
-            let yp = (y + 1) * size
-            for x in 1..<(size - 1) {
-                var sumI: Float = 0, sumP: Float = 0, sumII: Float = 0, sumIP: Float = 0
-                for rowOff in [ym, y0, yp] {
-                    let i0 = rowOff + x - 1
-                    let i1 = rowOff + x
-                    let i2 = rowOff + x + 1
-                    let g0 = guide[i0], g1 = guide[i1], g2 = guide[i2]
-                    let p0 = hairAlpha[i0], p1 = hairAlpha[i1], p2 = hairAlpha[i2]
-                    sumI += g0 + g1 + g2
-                    sumP += p0 + p1 + p2
-                    sumII += g0 * g0 + g1 * g1 + g2 * g2
-                    sumIP += g0 * p0 + g1 * p1 + g2 * p2
-                }
-                let meanI = sumI * inv9
-                let meanP = sumP * inv9
-                let varI = max(0.0, sumII * inv9 - meanI * meanI)
-                let covIP = sumIP * inv9 - meanI * meanP
-                let a = covIP / (varI + eps)
-                let b = meanP - a * meanI
-                aBuf[y0 + x] = a
-                bBuf[y0 + x] = b
-            }
+        for i in 0..<n {
+            let varI = max(0.0, meanII[i] - meanI[i] * meanI[i])
+            let covIP = meanIP[i] - meanI[i] * meanP[i]
+            let a = covIP / (varI + eps)
+            aBuf[i] = a
+            bBuf[i] = meanP[i] - a * meanI[i]
         }
+        let meanA = boxMean(aBuf)
+        let meanB = boxMean(bBuf)
 
-        for y in 1..<(bandH - 1) {
-            let ym = (y - 1) * size
-            let y0 = y * size
-            let yp = (y + 1) * size
-            for x in 1..<(size - 1) {
-                let idx = y0 + x
-                // Only refine pixels near hair/brow transition (0.02 .. 0.98) to preserve solid zones 100%
-                let curP = hairAlpha[idx]
-                if curP <= 0.02 || curP >= 0.98 { continue }
-                let meanA = (aBuf[ym + x - 1] + aBuf[ym + x] + aBuf[ym + x + 1] +
-                             aBuf[y0 + x - 1] + aBuf[idx]    + aBuf[y0 + x + 1] +
-                             aBuf[yp + x - 1] + aBuf[yp + x] + aBuf[yp + x + 1]) * inv9
-                let meanB = (bBuf[ym + x - 1] + bBuf[ym + x] + bBuf[ym + x + 1] +
-                             bBuf[y0 + x - 1] + bBuf[idx]    + bBuf[y0 + x + 1] +
-                             bBuf[yp + x - 1] + bBuf[yp + x] + bBuf[yp + x + 1]) * inv9
-                var q = min(max(meanA * guide[idx] + meanB, 0.0), 1.0)
-                // Decisive edge snap inside brow-hair zone so 50/50 semi-transparent notches vanish
-                if browProt[idx] > 0.05 {
-                    let s = min(max((q - 0.16) / 0.68, 0.0), 1.0)
+        for i in 0..<n {
+            let curP = hairAlpha[i]
+            if curP <= 0.015 || curP >= 0.985 { continue }
+            var q = min(max(meanA[i] * guide[i] + meanB[i], 0.0), 1.0)
+            // Decisive foreground hair snap inside brow-hair zone: erases thin brown halo cleanly
+            if browProt[i] > 0.04 {
+                if q > 0.78 {
+                    q = 1.0
+                } else if q < 0.14 {
+                    q = 0.0
+                } else {
+                    let s = min(max((q - 0.18) / 0.60, 0.0), 1.0)
                     q = s * s * (3.0 - 2.0 * s)
                 }
-                fgKeep[idx] = 1.0 - q
             }
+            fgKeep[i] = 1.0 - q
         }
     }
-
 }

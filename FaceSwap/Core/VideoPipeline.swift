@@ -2341,15 +2341,6 @@ final class VideoPipeline {
                                             // Inside the 3D eyebrow-tail boxes, ONLY pixels matching the real sampled foreground hair chroma
                                             // may carve to 0.0 (real bangs on top); cool/dark original brow tails mislabeled as hair by SegFormer
                                             // are forced to 1.0 -> ZERO floating dark brow smudge & ZERO flicker!
-                                            // [v29.0] Layer 2 — Dedicated Eyebrow Temporal Lock (decoupled from skin & hair)
-                                            if options.temporalSmooth && !options.keepOriginalEyebrows {
-                                                ImageOps.applyLayer2EyebrowTemporalLock(
-                                                    orig: activeOrig, prevOrig: prevOrigForLayers,
-                                                    gen: &face, prevGen: prevFaceForLayers,
-                                                    browMask: dbStage2, size: outSize
-                                                )
-                                            }
-
                                             let browBandY0 = Int(Float(outSize) * 0.15)
                                             let browBandY1 = min(outSize, Int(Float(outSize) * 0.40))
                                             var fgKeepBuf = [Float](repeating: 1.0, count: oPlaneS2)
@@ -2407,7 +2398,15 @@ final class VideoPipeline {
                                                     fgKeepBuf[i] = fgKeep
                                                 }
                                             }
-                                            // [v29.0] Layer 5 — Edge-Guided Foreground Hair Over-Compositing (snaps bangs razor-tight onto real strand edges!)
+                                            // [v29.1] Layer 2 — Dedicated 3D-Anchored Eyebrow Temporal Lock (covers Dual-Parser + 3D FaceMesh-478 outer tails!)
+                                            if options.temporalSmooth && !options.keepOriginalEyebrows {
+                                                ImageOps.applyLayer2EyebrowTemporalLock(
+                                                    orig: activeOrig, prevOrig: prevOrigForLayers,
+                                                    gen: &face, prevGen: prevFaceForLayers,
+                                                    browMask: browProtBuf, size: outSize
+                                                )
+                                            }
+                                            // [v29.1] Layer 6 — Multi-Scale 7x7 Integral Guided Foreground Hair Over-Compositing
                                             ImageOps.applyLayer5GuidedHairOverComposite(
                                                 orig: activeOrig,
                                                 fgKeep: &fgKeepBuf,
@@ -2459,10 +2458,21 @@ final class VideoPipeline {
                                                     )
                                                 }
                                             }
-                                            // [v29.0] Layer 3 — Blink-Aware Dynamic Eye & Upper-Lash Layer (native 1080p eyelids on blink + crisp upper lashes)
+                                            // [v29.1] Layer 3A + 3B — Decoupled Eyelid/Lash Ring + Motion-Gated Eye-Socket & Pupil-Rim Stabilizer
                                             let layer3EyeL = !mEyeL.isEmpty ? mEyeL : vEyeL
                                             let layer3EyeR = !mEyeR.isEmpty ? mEyeR : vEyeR
                                             if !layer3EyeL.isEmpty || !layer3EyeR.isEmpty {
+                                                if options.temporalSmooth {
+                                                    ImageOps.applyLayer3BEyeSocketAndIrisStabilizer(
+                                                        orig: activeOrig,
+                                                        prevOrig: prevOrigForLayers,
+                                                        gen: &face,
+                                                        prevGen: prevFaceForLayers,
+                                                        size: outSize,
+                                                        leftEye: layer3EyeL,
+                                                        rightEye: layer3EyeR
+                                                    )
+                                                }
                                                 ImageOps.applyLayer3BlinkAndLashLayer(
                                                     orig: activeOrig,
                                                     gen: face,
