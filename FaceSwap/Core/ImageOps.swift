@@ -855,6 +855,10 @@ enum ImageOps {
                                            size: Int,
                                            outerLipPolygon: [CGPoint],
                                            innerLipPolygon: [CGPoint]) {
+        // [v31.3] Disabled vertical pre-swap lip-shift: pushing the mouth opening downward before HyperSwap
+        // stiffened subtle lip articulation AND caused vertical mismatch against 1080p `carveNativeInnerMouthMask`.
+        // Preserving 1:1 native mouth coordinates keeps lips fluid and inner cavity razor-sharp.
+        return
         let plane = size * size
         guard img.count == plane * 3, outerLipPolygon.count >= 8, innerLipPolygon.count >= 8 else { return }
 
@@ -1707,14 +1711,13 @@ enum ImageOps {
                     // Tier 2 (wide-open mouth showing full teeth): only carve strictly BELOW the source upper lip with a 100%
                     //        pink-lip shield across the upper 75% of the inner window so crisp 1080p teeth show cleanly with ZERO split!
                     if !insideIn { continue }
-                    // [v31.2] Crisp 1080p Inner-Mouth Cavity & Teeth Passthrough for Source-Lip Mode (`!useVideoMouth`):
-                    // Triggers even on slender parted lips (innerH > 1.0% of crop), lets BOTH dark mouth cavity
-                    // (`oLum < 0.28`) and crisp white/ivory teeth (`oRedness < 0.055`) pass through cleanly,
-                    // while shielding ONLY the top/bottom swapped source lip borders (never blocking center cavity smudges).
+                    // [v31.3] 1:1 Aligned 1080p Inner-Mouth Cavity & Teeth Passthrough for Source-Lip Mode (`!useVideoMouth`):
+                    // With pre-swap lip-shift disabled, swapped inner lips align 1:1 with `innerLipPolygon`, so slender parted
+                    // mouths reach full 100% crisp 1080p dark cavity & teeth without double-edge blur or upper-lip slicing.
                     let minOpenFrac: Float = 0.010
                     guard innerH > Float(size) * minOpenFrac else { continue }
-                    let topProtect = min(innerH * (livePortraitActive ? 0.22 : 0.16), 2.5 * scale)
-                    let topFade = max(1.0, 1.4 * scale)
+                    let topProtect = min(innerH * (livePortraitActive ? 0.14 : 0.10), 1.4 * scale)
+                    let topFade = max(0.8, 1.0 * scale)
                     let topGate = min(max((py - (inMinY + topProtect - topFade * 0.5)) / topFade, 0.0), 1.0)
                     let topSmooth = topGate * topGate * (3.0 - 2.0 * topGate)
                     if topSmooth <= 0.01 { continue }
@@ -1723,32 +1726,29 @@ enum ImageOps {
                     let oR = orig[idx], oG = orig[plane + idx], oB = orig[2 * plane + idx]
                     let oLum = 0.299 * oR + 0.587 * oG + 0.114 * oB
                     let oRedness = oR - (oG * 0.55 + oB * 0.45)
-                    // Dark cavity shadows (oLum < 0.28) bypass redness exclusion; bright pink orig lips stay excluded
-                    let darkCavityW = 1.0 - min(max((oLum - 0.18) / 0.14, 0.0), 1.0)
-                    let teethNonLipW = 1.0 - min(max((oRedness - 0.050) / 0.038, 0.0), 1.0)
+                    let darkCavityW = 1.0 - min(max((oLum - 0.20) / 0.14, 0.0), 1.0)
+                    let teethNonLipW = 1.0 - min(max((oRedness - 0.052) / 0.036, 0.0), 1.0)
                     let nonLipW = max(darkCavityW, teethNonLipW)
                     if nonLipW <= 0.01 { continue }
 
-                    // Shield swapped source upper/lower lip borders ONLY (upper 28% / lower 20%),
-                    // leaving the center cavity 100% open to overwrite blurry HyperSwap coral smudges with crisp 1080p cavity/teeth!
                     var srcLipShield: Float = 1.0
                     let inRelY = (py - inMinY) / max(1.0, innerH)
-                    if let gBuf = gen, gBuf.count == plane * 3, (inRelY < 0.28 || inRelY > 0.80) {
+                    if let gBuf = gen, gBuf.count == plane * 3, (inRelY < 0.18 || inRelY > 0.82) {
                         let gR = gBuf[idx], gG = gBuf[plane + idx], gB = gBuf[2 * plane + idx]
                         let gLum = 0.299 * gR + 0.587 * gG + 0.114 * gB
                         let gRed = gR - (gG * 0.55 + gB * 0.45)
-                        if gLum > 0.28 && gRed > 0.095 {
-                            let sT = min(max((gRed - 0.095) / 0.055, 0.0), 1.0)
-                            let borderFade: Float = inRelY < 0.28
-                                ? (1.0 - min(max(inRelY / 0.28, 0.0), 1.0))
-                                : min(max((inRelY - 0.80) / 0.20, 0.0), 1.0)
+                        if gLum > 0.28 && gRed > 0.100 {
+                            let sT = min(max((gRed - 0.100) / 0.055, 0.0), 1.0)
+                            let borderFade: Float = inRelY < 0.18
+                                ? (1.0 - min(max(inRelY / 0.18, 0.0), 1.0))
+                                : min(max((inRelY - 0.82) / 0.18, 0.0), 1.0)
                             srcLipShield = 1.0 - (sT * sT * (3.0 - 2.0 * sT)) * borderFade
                         }
                     }
                     if srcLipShield <= 0.01 { continue }
 
-                    let openRamp = min(1.0, (innerH / Float(size) - minOpenFrac) / 0.008)
-                    let edgeRamp = min(1.0, dEdge / max(0.8, 1.2 * scale))
+                    let openRamp = min(1.0, (innerH / Float(size) - minOpenFrac) / 0.006)
+                    let edgeRamp = min(1.0, dEdge / max(0.6, 0.9 * scale))
                     rawCarve[ly * bw + lx] = nonLipW * topSmooth * srcLipShield * edgeRamp * cornerGuard * openRamp
                 }
             }
@@ -2871,39 +2871,13 @@ enum ImageOps {
         let plane = size * size
         guard orig.count == plane * 3, gen.count == plane * 3 else { return }
         let hasTemporal = (prevGen != nil && prevGen!.count == plane * 3 && prevOrig != nil && prevOrig!.count == plane * 3)
+        guard hasTemporal, let pg = prevGen, let po = prevOrig else { return }
         let scale = Float(size) / 512.0
 
-        func pointInPoly(_ px: Float, _ py: Float, _ poly: [CGPoint]) -> Bool {
-            var inside = false
-            var j = poly.count - 1
-            for i in 0..<poly.count {
-                let xi = Float(poly[i].x), yi = Float(poly[i].y)
-                let xj = Float(poly[j].x), yj = Float(poly[j].y)
-                if ((yi > py) != (yj > py)) && (px < (xj - xi) * (py - yi) / ((yj - yi) + 1e-6) + xi) {
-                    inside.toggle()
-                }
-                j = i
-            }
-            return inside
-        }
-
-        func minDistToPoly(_ px: Float, _ py: Float, _ poly: [CGPoint]) -> Float {
-            var best2: Float = Float.greatestFiniteMagnitude
-            let n = poly.count
-            for k in 0..<n {
-                let a = poly[k], b = poly[(k + 1) % n]
-                let ax = Float(a.x), ay = Float(a.y)
-                let bx = Float(b.x), by = Float(b.y)
-                let vx = bx - ax, vy = by - ay
-                let len2 = vx * vx + vy * vy
-                let t = len2 > 1e-4 ? min(max(((px - ax) * vx + (py - ay) * vy) / len2, 0.0), 1.0) : 0.0
-                let dx = px - (ax + t * vx), dy = py - (ay + t * vy)
-                let d2 = dx * dx + dy * dy
-                if d2 < best2 { best2 = d2 }
-            }
-            return sqrt(best2)
-        }
-
+        // [v31.3] Crystal-Clear Iris & Sclera Stabilizer:
+        // Removed 3B-2 (5-tap iris/sclera blur) and 3B-3 (lower-sclera cleanup that bleached dark brown iris rims).
+        // Keeps ONLY a light, instant-release temporal lock (`curA = 0.82..1.00`) so static eyes never shimmer
+        // while moving eyes, catchlights, limbal rings, and sclera stay 100% sharp and clean.
         for eye in [leftEye, rightEye] {
             guard eye.count >= 4 else { continue }
             var minX = CGFloat.greatestFiniteMagnitude, maxX = -CGFloat.greatestFiniteMagnitude
@@ -2917,179 +2891,42 @@ enum ImageOps {
             let w = max(6.0, Float(maxX - minX))
             let h = max(1.5, Float(maxY - minY))
             let ear = h / w
+            // Skip temporal blend during blinks/downcast eyes (ear < 0.21) so open lids never ghost onto closing lids
+            if ear < 0.21 { continue }
+
             let cx = Float(minX + maxX) * 0.5
             let cy = Float(minY + maxY) * 0.5
-            let rx = max(6.0 * scale, w * 0.78)
-            let ry = max(5.5 * scale, max(h * 1.15, w * 0.34))
+            let rx = max(6.0 * scale, w * 0.75)
+            let ry = max(5.5 * scale, max(h * 1.10, w * 0.32))
 
-            let x0 = max(1, Int(floor(cx - rx * 1.2)))
-            let x1 = min(size - 2, Int(ceil(cx + rx * 1.2)))
-            let y0 = max(1, Int(floor(cy - ry * 1.2)))
-            let y1 = min(size - 2, Int(ceil(cy + ry * 1.2)))
+            let x0 = max(1, Int(floor(cx - rx * 1.15)))
+            let x1 = min(size - 2, Int(ceil(cx + rx * 1.15)))
+            let y0 = max(1, Int(floor(cy - ry * 1.15)))
+            let y1 = min(size - 2, Int(ceil(cy + ry * 1.15)))
             if x0 > x1 || y0 > y1 { continue }
 
-            // [v30.2] 3B-1: Skip temporal blend during blinks/downcast eyes (ear < 0.21) so open lids NEVER ghost onto closing lids!
-            if ear >= 0.21, hasTemporal, let pg = prevGen, let po = prevOrig {
-                for y in y0...y1 {
-                    let row = y * size
-                    let dy = (Float(y) + 0.5 - cy) / ry
-                    for x in x0...x1 {
-                        let dx = (Float(x) + 0.5 - cx) / rx
-                        let r2 = dx * dx + dy * dy
-                        if r2 >= 1.35 { continue }
-                        let i = row + x
-                        let pDelta = (abs(orig[i] - po[i]) +
-                                      abs(orig[plane + i] - po[plane + i]) +
-                                      abs(orig[2 * plane + i] - po[2 * plane + i])) * 0.3333
-                        // Instant release on any eyelid crease motion or saccade -> 100% razor-sharp lids & lashes
-                        let mt = min(max((pDelta - 0.006) / 0.020, 0.0), 1.0)
-                        let mw = mt * mt * (3.0 - 2.0 * mt)
-                        let ew = 1.0 - min(max((sqrt(r2) - 0.55) / 0.60, 0.0), 1.0)
-                        let socketW = ew * ew * (3.0 - 2.0 * ew)
-                        let curA: Float = 0.62 + 0.36 * mw
-                        let effA = 1.0 - (1.0 - curA) * socketW
-                        let invA = 1.0 - effA
-                        gen[i]             = effA * gen[i]             + invA * pg[i]
-                        gen[plane + i]     = effA * gen[plane + i]     + invA * pg[plane + i]
-                        gen[2 * plane + i] = effA * gen[2 * plane + i] + invA * pg[2 * plane + i]
-                    }
-                }
-            }
-
-            // 3B-2: Gentle anti-polygon pupil-rim anti-aliasing on open eyes (protects bright catchlights!)
-            if ear >= 0.21 {
-                let irx = max(3.0, w * 0.42)
-                let iry = max(2.5, h * 0.56)
-                let ix0 = max(1, Int(floor(cx - irx)))
-                let ix1 = min(size - 2, Int(ceil(cx + irx)))
-                let iy0 = max(1, Int(floor(cy - iry)))
-                let iy1 = min(size - 2, Int(ceil(cy + iry)))
-                if ix0 <= ix1 && iy0 <= iy1 {
-                    let bw = ix1 - ix0 + 1
-                    let bh = iy1 - iy0 + 1
-                    var tmpR = [Float](repeating: 0, count: bw * bh)
-                    var tmpG = [Float](repeating: 0, count: bw * bh)
-                    var tmpB = [Float](repeating: 0, count: bw * bh)
-                    for ly in 0..<bh {
-                        let y = iy0 + ly
-                        let ym = (y - 1) * size, yRow = y * size, yp = (y + 1) * size
-                        for lx in 0..<bw {
-                            let x = ix0 + lx
-                            let idx = yRow + x
-                            let cR = gen[idx], cG = gen[plane + idx], cB = gen[2 * plane + idx]
-                            let lum = 0.299 * cR + 0.587 * cG + 0.114 * cB
-                            // Never soften bright white specular catchlights (lum > 0.55)
-                            if lum > 0.55 {
-                                tmpR[ly * bw + lx] = cR; tmpG[ly * bw + lx] = cG; tmpB[ly * bw + lx] = cB
-                                continue
-                            }
-                            let avgR = (gen[ym + x] + gen[yp + x] + gen[yRow + x - 1] + gen[yRow + x + 1] + cR * 4.0) * 0.125
-                            let avgG = (gen[plane + ym + x] + gen[plane + yp + x] + gen[plane + yRow + x - 1] + gen[plane + yRow + x + 1] + cG * 4.0) * 0.125
-                            let avgB = (gen[2 * plane + ym + x] + gen[2 * plane + yp + x] + gen[2 * plane + yRow + x - 1] + gen[2 * plane + yRow + x + 1] + cB * 4.0) * 0.125
-                            let wAA: Float = 0.24
-                            tmpR[ly * bw + lx] = cR * (1.0 - wAA) + avgR * wAA
-                            tmpG[ly * bw + lx] = cG * (1.0 - wAA) + avgG * wAA
-                            tmpB[ly * bw + lx] = cB * (1.0 - wAA) + avgB * wAA
-                        }
-                    }
-                    for ly in 0..<bh {
-                        let row = (iy0 + ly) * size
-                        for lx in 0..<bw {
-                            let idx = row + ix0 + lx
-                            gen[idx]             = tmpR[ly * bw + lx]
-                            gen[plane + idx]     = tmpG[ly * bw + lx]
-                            gen[2 * plane + idx] = tmpB[ly * bw + lx]
-                        }
-                    }
-                }
-
-                // [v31.1] 3B-3: Lower-Sclera Lens-Ghost Cleanup + Lower Waterline Crispness
-                // Removes the dark-grey arc left on exposed lower sclera when target video wears big circle lenses
-                // while source face has smaller natural irises (strictly inside eye polygon, zero iris/skin impact).
-                if eye.count >= 8 {
-                    let sx0 = max(1, Int(floor(Float(minX))))
-                    let sx1 = min(size - 2, Int(ceil(Float(maxX))))
-                    let sy0 = max(1, Int(floor(Float(minY))))
-                    let sy1 = min(size - 2, Int(ceil(Float(maxY))))
-                    if sx0 <= sx1 && sy0 <= sy1 {
-                        // Estimate clean sclera luminance from brightest low-saturation sclera pixels in this eye
-                        var maxScleraLum: Float = 0.62
-                        for y in sy0...sy1 {
-                            let row = y * size
-                            let fy = Float(y) + 0.5
-                            for x in sx0...sx1 {
-                                let fx = Float(x) + 0.5
-                                if !pointInPoly(fx, fy, eye) { continue }
-                                let idx = row + x
-                                let r = gen[idx], g = gen[plane + idx], b = gen[2 * plane + idx]
-                                let mx = max(r, max(g, b)), mn = min(r, min(g, b))
-                                let sat = mx - mn
-                                let lum = 0.299 * r + 0.587 * g + 0.114 * b
-                                if sat < 0.14 && lum > maxScleraLum && lum < 0.84 {
-                                    maxScleraLum = lum
-                                }
-                            }
-                        }
-                        let scleraTarget = min(max(maxScleraLum * 0.96, 0.62), 0.76)
-
-                        // Lift muddy grey lens-ghost pixels strictly in lower half of sclera where orig was dark lens
-                        let lowerStartY = cy + h * 0.04
-                        for y in sy0...sy1 {
-                            let fy = Float(y) + 0.5
-                            if fy < lowerStartY { continue }
-                            let row = y * size
-                            let yRamp = min(max((fy - lowerStartY) / max(1.5, h * 0.18), 0.0), 1.0)
-                            for x in sx0...sx1 {
-                                let fx = Float(x) + 0.5
-                                if !pointInPoly(fx, fy, eye) { continue }
-                                let idx = row + x
-                                let oLum = 0.299 * orig[idx] + 0.587 * orig[plane + idx] + 0.114 * orig[2 * plane + idx]
-                                if oLum > 0.34 { continue } // Only act where original video had dark lens/shadow
-                                let gR = gen[idx], gG = gen[plane + idx], gB = gen[2 * plane + idx]
-                                let gLum = 0.299 * gR + 0.587 * gG + 0.114 * gB
-                                let gSat = max(gR, max(gG, gB)) - min(gR, min(gG, gB))
-                                // Skip true dark iris/pupil (< 0.25) and warm pinkish skin/waterline (sat >= 0.18)
-                                if gLum <= 0.25 || gLum >= scleraTarget - 0.02 || gSat >= 0.18 { continue }
-                                let irisGuard = min(max((gLum - 0.25) / 0.14, 0.0), 1.0)
-                                let satGuard = 1.0 - min(max((gSat - 0.10) / 0.08, 0.0), 1.0)
-                                let lensDarkW = min(max((0.34 - oLum) / 0.18, 0.0), 1.0)
-                                let dEdge = minDistToPoly(fx, fy, eye)
-                                let edgeGuard = min(max((dEdge - 0.4 * scale) / max(1.0, 1.6 * scale), 0.0), 1.0)
-                                let cleanW = min(0.62, yRamp * irisGuard * satGuard * lensDarkW * edgeGuard * 0.62)
-                                if cleanW <= 0.01 { continue }
-                                let tR = scleraTarget
-                                let tG = scleraTarget * 0.985
-                                let tB = scleraTarget * 0.975
-                                gen[idx]             = gR * (1.0 - cleanW) + tR * cleanW
-                                gen[plane + idx]     = gG * (1.0 - cleanW) + tG * cleanW
-                                gen[2 * plane + idx] = gB * (1.0 - cleanW) + tB * cleanW
-                            }
-                        }
-
-                        // Subtle 1-tap vertical waterline definition right along lower eyelid edge
-                        let wlY0 = max(1, Int(floor(Float(maxY) - 1.4 * scale)))
-                        let wlY1 = min(size - 2, Int(ceil(Float(maxY) + 1.8 * scale)))
-                        if wlY0 <= wlY1 {
-                            for y in wlY0...wlY1 {
-                                let row = y * size
-                                let ym = (y - 1) * size
-                                let yp = (y + 1) * size
-                                for x in sx0...sx1 {
-                                    let dxN = abs((Float(x) + 0.5 - cx) / max(4.0, w * 0.5))
-                                    if dxN > 0.85 { continue }
-                                    let xFade = 1.0 - min(max((dxN - 0.55) / 0.30, 0.0), 1.0)
-                                    let k: Float = 0.20 * xFade
-                                    let idx = row + x
-                                    for c in 0..<3 {
-                                        let off = c * plane
-                                        let cur = gen[off + idx]
-                                        let blurV = 0.5 * (gen[off + ym + x] + gen[off + yp + x])
-                                        gen[off + idx] = min(max(cur + (cur - blurV) * k, 0.0), 1.0)
-                                    }
-                                }
-                            }
-                        }
-                    }
+            for y in y0...y1 {
+                let row = y * size
+                let dy = (Float(y) + 0.5 - cy) / ry
+                for x in x0...x1 {
+                    let dx = (Float(x) + 0.5 - cx) / rx
+                    let r2 = dx * dx + dy * dy
+                    if r2 >= 1.30 { continue }
+                    let i = row + x
+                    let pDelta = (abs(orig[i] - po[i]) +
+                                  abs(orig[plane + i] - po[plane + i]) +
+                                  abs(orig[2 * plane + i] - po[2 * plane + i])) * 0.3333
+                    // Tight motion release: any gaze shift or eyelid motion immediately releases to 100% current frame
+                    let mt = min(max((pDelta - 0.004) / 0.012, 0.0), 1.0)
+                    let mw = mt * mt * (3.0 - 2.0 * mt)
+                    let ew = 1.0 - min(max((sqrt(r2) - 0.55) / 0.58, 0.0), 1.0)
+                    let socketW = ew * ew * (3.0 - 2.0 * ew)
+                    let curA: Float = 0.82 + 0.18 * mw
+                    let effA = 1.0 - (1.0 - curA) * socketW
+                    let invA = 1.0 - effA
+                    gen[i]             = effA * gen[i]             + invA * pg[i]
+                    gen[plane + i]     = effA * gen[plane + i]     + invA * pg[plane + i]
+                    gen[2 * plane + i] = effA * gen[2 * plane + i] + invA * pg[2 * plane + i]
                 }
             }
         }
