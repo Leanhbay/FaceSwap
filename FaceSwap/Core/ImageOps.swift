@@ -1600,11 +1600,11 @@ enum ImageOps {
             if py < inMinY { inMinY = py }; if py > inMaxY { inMaxY = py }
         }
         let innerH = max(0.0, inMaxY - inMinY)
-        // [v25.6] In OFF mode (`!useVideoMouth`), pre-swap lip-proportion warp shifts the real teeth & mouth cavity
-        // cleanly below the fuller source upper lip so HyperSwap + RestoreFormer++ render crisp aligned teeth directly.
-        // Do NOT carve orig's old higher inner-mouth pixels over the swapped source upper lip!
-        // In ON mode (`useVideoMouth == true`), ALWAYS carve the entire outerLipPolygon at native 1080p!
-        if !useVideoMouth { return }
+        // [v31.2] In ON mode (`useVideoMouth == true`), carve the entire outerLipPolygon at native 1080p.
+        // In OFF mode (`!useVideoMouth`), carve ONLY the true inner mouth cavity & teeth strictly inside
+        // `innerLipPolygon` (with upper/lower source-lip edge shields + orig-lip redness exclusion) so the
+        // inner mouth is razor-sharp 1080p instead of blurry 256px HyperSwap smudge!
+        if !useVideoMouth && innerH <= Float(size) * 0.010 { return }
 
         func pointInPoly(_ px: Float, _ py: Float, _ poly: [CGPoint]) -> Bool {
             var inside = false
@@ -1661,8 +1661,8 @@ enum ImageOps {
                 // in useVideoMouth == true, carve the FULL outerLipPolygon smoothly including both mouth corners
                 // (eliminates the discontinuous step jump at u=0.15 / u=0.85!).
                 let u = min(max((px - outMinX) / mouthW, 0.0), 1.0)
-                let cL = min(max((u - 0.15) / 0.09, 0.0), 1.0)
-                let cR = min(max((0.85 - u) / 0.09, 0.0), 1.0)
+                let cL = min(max((u - 0.08) / 0.08, 0.0), 1.0)
+                let cR = min(max((0.92 - u) / 0.08, 0.0), 1.0)
                 let cornerGuard = useVideoMouth ? Float(1.0) : min(cL * cL * (3.0 - 2.0 * cL), cR * cR * (3.0 - 2.0 * cR))
                 if cornerGuard <= 0.01 { continue }
 
@@ -1707,37 +1707,48 @@ enum ImageOps {
                     // Tier 2 (wide-open mouth showing full teeth): only carve strictly BELOW the source upper lip with a 100%
                     //        pink-lip shield across the upper 75% of the inner window so crisp 1080p teeth show cleanly with ZERO split!
                     if !insideIn { continue }
-                    // [v31.1] Lower parted-mouth threshold (0.018) so crisp 1080p teeth pass through during natural talking
-                    // while rosy source upper lip stays 100% shielded by `srcLipShield` + `nonLipW`.
-                    let minOpenFrac: Float = 0.018
+                    // [v31.2] Crisp 1080p Inner-Mouth Cavity & Teeth Passthrough for Source-Lip Mode (`!useVideoMouth`):
+                    // Triggers even on slender parted lips (innerH > 1.0% of crop), lets BOTH dark mouth cavity
+                    // (`oLum < 0.28`) and crisp white/ivory teeth (`oRedness < 0.055`) pass through cleanly,
+                    // while shielding ONLY the top/bottom swapped source lip borders (never blocking center cavity smudges).
+                    let minOpenFrac: Float = 0.010
                     guard innerH > Float(size) * minOpenFrac else { continue }
-                    let topProtect = min(innerH * (livePortraitActive ? 0.28 : 0.22), 3.5 * scale)
-                    let topFade = max(1.3, 1.9 * scale)
+                    let topProtect = min(innerH * (livePortraitActive ? 0.22 : 0.16), 2.5 * scale)
+                    let topFade = max(1.0, 1.4 * scale)
                     let topGate = min(max((py - (inMinY + topProtect - topFade * 0.5)) / topFade, 0.0), 1.0)
                     let topSmooth = topGate * topGate * (3.0 - 2.0 * topGate)
                     if topSmooth <= 0.01 { continue }
 
                     let idx = row + x
                     let oR = orig[idx], oG = orig[plane + idx], oB = orig[2 * plane + idx]
+                    let oLum = 0.299 * oR + 0.587 * oG + 0.114 * oB
                     let oRedness = oR - (oG * 0.55 + oB * 0.45)
-                    let nonLipW = 1.0 - min(max((oRedness - 0.042) / 0.035, 0.0), 1.0)
+                    // Dark cavity shadows (oLum < 0.28) bypass redness exclusion; bright pink orig lips stay excluded
+                    let darkCavityW = 1.0 - min(max((oLum - 0.18) / 0.14, 0.0), 1.0)
+                    let teethNonLipW = 1.0 - min(max((oRedness - 0.050) / 0.038, 0.0), 1.0)
+                    let nonLipW = max(darkCavityW, teethNonLipW)
                     if nonLipW <= 0.01 { continue }
 
-                    // 100% full upper-lip shield across upper 75% of inner mouth: NEVER slice through rosy source upper lip!
+                    // Shield swapped source upper/lower lip borders ONLY (upper 28% / lower 20%),
+                    // leaving the center cavity 100% open to overwrite blurry HyperSwap coral smudges with crisp 1080p cavity/teeth!
                     var srcLipShield: Float = 1.0
-                    if let gBuf = gen, gBuf.count == plane * 3, py < inMinY + innerH * 0.75 {
+                    let inRelY = (py - inMinY) / max(1.0, innerH)
+                    if let gBuf = gen, gBuf.count == plane * 3, (inRelY < 0.28 || inRelY > 0.80) {
                         let gR = gBuf[idx], gG = gBuf[plane + idx], gB = gBuf[2 * plane + idx]
                         let gLum = 0.299 * gR + 0.587 * gG + 0.114 * gB
                         let gRed = gR - (gG * 0.55 + gB * 0.45)
-                        if gLum > 0.26 && gRed > 0.082 {
-                            let sT = min(max((gRed - 0.082) / 0.055, 0.0), 1.0)
-                            srcLipShield = 1.0 - sT * sT * (3.0 - 2.0 * sT)
+                        if gLum > 0.28 && gRed > 0.095 {
+                            let sT = min(max((gRed - 0.095) / 0.055, 0.0), 1.0)
+                            let borderFade: Float = inRelY < 0.28
+                                ? (1.0 - min(max(inRelY / 0.28, 0.0), 1.0))
+                                : min(max((inRelY - 0.80) / 0.20, 0.0), 1.0)
+                            srcLipShield = 1.0 - (sT * sT * (3.0 - 2.0 * sT)) * borderFade
                         }
                     }
                     if srcLipShield <= 0.01 { continue }
 
-                    let openRamp = min(1.0, (innerH / Float(size) - minOpenFrac) / 0.014)
-                    let edgeRamp = min(1.0, dEdge / max(1.0, 1.5 * scale))
+                    let openRamp = min(1.0, (innerH / Float(size) - minOpenFrac) / 0.008)
+                    let edgeRamp = min(1.0, dEdge / max(0.8, 1.2 * scale))
                     rawCarve[ly * bw + lx] = nonLipW * topSmooth * srcLipShield * edgeRamp * cornerGuard * openRamp
                 }
             }
