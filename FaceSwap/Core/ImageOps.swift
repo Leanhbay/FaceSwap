@@ -2862,6 +2862,37 @@ enum ImageOps {
         let hasTemporal = (prevGen != nil && prevGen!.count == plane * 3 && prevOrig != nil && prevOrig!.count == plane * 3)
         let scale = Float(size) / 512.0
 
+        func pointInPoly(_ px: Float, _ py: Float, _ poly: [CGPoint]) -> Bool {
+            var inside = false
+            var j = poly.count - 1
+            for i in 0..<poly.count {
+                let xi = Float(poly[i].x), yi = Float(poly[i].y)
+                let xj = Float(poly[j].x), yj = Float(poly[j].y)
+                if ((yi > py) != (yj > py)) && (px < (xj - xi) * (py - yi) / ((yj - yi) + 1e-6) + xi) {
+                    inside.toggle()
+                }
+                j = i
+            }
+            return inside
+        }
+
+        func minDistToPoly(_ px: Float, _ py: Float, _ poly: [CGPoint]) -> Float {
+            var best2: Float = Float.greatestFiniteMagnitude
+            let n = poly.count
+            for k in 0..<n {
+                let a = poly[k], b = poly[(k + 1) % n]
+                let ax = Float(a.x), ay = Float(a.y)
+                let bx = Float(b.x), by = Float(b.y)
+                let vx = bx - ax, vy = by - ay
+                let len2 = vx * vx + vy * vy
+                let t = len2 > 1e-4 ? min(max(((px - ax) * vx + (py - ay) * vy) / len2, 0.0), 1.0) : 0.0
+                let dx = px - (ax + t * vx), dy = py - (ay + t * vy)
+                let d2 = dx * dx + dy * dy
+                if d2 < best2 { best2 = d2 }
+            }
+            return sqrt(best2)
+        }
+
         for eye in [leftEye, rightEye] {
             guard eye.count >= 4 else { continue }
             var minX = CGFloat.greatestFiniteMagnitude, maxX = -CGFloat.greatestFiniteMagnitude
