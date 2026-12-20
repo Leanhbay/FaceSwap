@@ -2795,8 +2795,10 @@ enum ImageOps {
             let ear: Float = syncedPair ? (0.65 * ownEar + 0.35 * minPairEar) : ownEar
             let cx = Float(minX + maxX) * 0.5
             let cy = Float(minY + maxY) * 0.5
-            let rx = max(5.0 * scale, w * 0.64)
+            let rx = max(5.0 * scale, w * 0.58)
             let ryBlink = max(5.0 * scale, max(h * 0.88, w * 0.22))
+            // Direction toward nasal bridge (inner corner / medial canthus): +1 for viewer-left eye, -1 for viewer-right eye
+            let innerSign: Float = (cx < Float(size) * 0.5) ? 1.0 : -1.0
 
             // [v30.2] Crisp True-Blink Eyelid Passthrough (ear 0.195 -> 0.110 ramps blinkW 0 -> 1.0 decisively)
             // Eliminates muddy 50/50 double-eyelid crease during downcast/blinking frames!
@@ -2804,7 +2806,7 @@ enum ImageOps {
             let blinkW: Float = min(1.0, (bt * bt * (3.0 - 2.0 * bt)) * 1.08)
 
             let padX = Int(ceil(rx * 1.18))
-            let padUp = Int(ceil(ryBlink * 1.12 + 2.2 * scale))
+            let padUp = Int(ceil(ryBlink * 1.12 + 2.0 * scale))
             let padDn = Int(ceil(ryBlink * 1.05))
             let x0 = max(0, Int(floor(cx)) - padX)
             let x1 = min(size - 1, Int(ceil(cx)) + padX)
@@ -2812,8 +2814,9 @@ enum ImageOps {
             let y1 = min(size - 1, Int(ceil(cy)) + padDn)
             if x0 > x1 || y0 > y1 { continue }
 
-            let upperLashY0 = Float(minY) - 2.6 * scale
-            let upperLashY1 = cy - h * 0.06
+            // [v31.4] Keep upper-lash protection strictly along central lash line (never reaching upper eyelid crease or inner corner!)
+            let upperLashY0 = Float(minY) - 1.2 * scale
+            let upperLashY1 = cy - h * 0.08
 
             for y in y0...y1 {
                 let row = y * size
@@ -2826,25 +2829,37 @@ enum ImageOps {
                     let r2 = dxNorm * dxNorm + dyNorm * dyNorm
 
                     var carve: Float = 0.0
-                    if blinkW > 0.01 && r2 < 1.38 {
-                        let ew = 1.0 - min(max((sqrt(r2) - 0.50) / 0.67, 0.0), 1.0)
+                    if blinkW > 0.01 && r2 < 1.32 {
+                        let ew = 1.0 - min(max((sqrt(r2) - 0.48) / 0.67, 0.0), 1.0)
                         let eSmooth = ew * ew * (3.0 - 2.0 * ew)
                         carve = max(carve, blinkW * eSmooth)
                     }
 
-                    // 3A-2: Open/glancing upper lash-line & eyeliner ring crispness protection (dark lashes only)
-                    if fy >= upperLashY0 && fy <= upperLashY1 && abs(dxNorm) <= 1.08 {
-                        let oLum = 0.299 * orig[i] + 0.587 * orig[plane + i] + 0.114 * orig[2 * plane + i]
-                        let gLum = 0.299 * gen[i]  + 0.587 * gen[plane + i]  + 0.114 * gen[2 * plane + i]
-                        let darkExcess = gLum - oLum
-                        if oLum < 0.34 && darkExcess > 0.042 {
-                            let lt = min(max((darkExcess - 0.042) / 0.13, 0.0), 1.0)
-                            let xFade = 1.0 - min(max((abs(dxNorm) - 0.76) / 0.32, 0.0), 1.0)
-                            let yMid = (upperLashY0 + upperLashY1) * 0.5
-                            let yHalf = max(1.6, (upperLashY1 - upperLashY0) * 0.5)
-                            let yFade = 1.0 - min(max((abs(fy - yMid) / yHalf - 0.38) / 0.62, 0.0), 1.0)
-                            let lashCarve = (lt * lt * (3.0 - 2.0 * lt)) * xFade * yFade * 0.62
-                            carve = max(carve, lashCarve)
+                    // [v31.4] 3A-2: Central upper lash-line protection ONLY (0% on inner corner / medial canthus
+                    // and disabled during blinks so orig's dark inner-corner eyeliner NEVER pokes through as a dark hook!)
+                    if blinkW < 0.25 && fy >= upperLashY0 && fy <= upperLashY1 {
+                        let signedInner = dxNorm * innerSign // > 0 means toward inner corner (nose bridge)
+                        if signedInner <= 0.42 && signedInner >= -0.78 {
+                            let oLum = 0.299 * orig[i] + 0.587 * orig[plane + i] + 0.114 * orig[2 * plane + i]
+                            let gLum = 0.299 * gen[i]  + 0.587 * gen[plane + i]  + 0.114 * gen[2 * plane + i]
+                            let darkExcess = gLum - oLum
+                            if oLum < 0.30 && darkExcess > 0.055 {
+                                let lt = min(max((darkExcess - 0.055) / 0.13, 0.0), 1.0)
+                                let xFade: Float
+                                if signedInner > 0.0 {
+                                    // Smoothly drop to 0.0 well before the inner corner (0.14 -> 0.42)
+                                    xFade = 1.0 - min(max((signedInner - 0.14) / 0.28, 0.0), 1.0)
+                                } else {
+                                    // Smoothly drop to 0.0 before outer eyeliner wing (-0.48 -> -0.78)
+                                    xFade = 1.0 - min(max((-signedInner - 0.48) / 0.30, 0.0), 1.0)
+                                }
+                                let yMid = (upperLashY0 + upperLashY1) * 0.5
+                                let yHalf = max(1.4, (upperLashY1 - upperLashY0) * 0.5)
+                                let yFade = 1.0 - min(max((abs(fy - yMid) / yHalf - 0.35) / 0.65, 0.0), 1.0)
+                                let blinkAtten = 1.0 - min(max(blinkW / 0.25, 0.0), 1.0)
+                                let lashCarve = (lt * lt * (3.0 - 2.0 * lt)) * xFade * yFade * blinkAtten * 0.42
+                                carve = max(carve, lashCarve)
+                            }
                         }
                     }
 
